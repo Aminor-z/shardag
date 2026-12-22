@@ -218,6 +218,7 @@ impl<E> std::fmt::Debug for EnvKey<E> {
 }
 
 impl<E> PartialEq for EnvKey<E> {
+    #[inline]
     fn eq(&self, _other: &Self) -> bool {
         true
     }
@@ -226,6 +227,7 @@ impl<E> PartialEq for EnvKey<E> {
 impl<E> Eq for EnvKey<E> {}
 
 impl<E> std::hash::Hash for EnvKey<E> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
 }
 
@@ -345,6 +347,7 @@ pub struct Output<T> {
 }
 
 impl<T> Clone for Output<T> {
+    #[inline]
     fn clone(&self) -> Self {
         *self
     }
@@ -354,6 +357,7 @@ impl<T> Copy for Output<T> {}
 
 impl<T> Output<T> {
     /// Plan/registry plumbing: wrap a producer `TaskId` with a typed marker.
+    #[inline]
     pub const fn new(task: TaskId) -> Self {
         Self {
             task,
@@ -377,6 +381,7 @@ pub struct OutputHandle {
 
 impl OutputHandle {
     /// Plan/registry plumbing: construct a handle from its assigned id and producer.
+    #[inline]
     pub const fn new(id: OutputId, producer: TaskId) -> Self {
         OutputHandle { id, producer }
     }
@@ -442,6 +447,7 @@ impl<T> std::fmt::Debug for TypedOutput<T> {
 }
 
 impl<T> PartialEq for TypedOutput<T> {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.handle == other.handle
     }
@@ -450,6 +456,7 @@ impl<T> PartialEq for TypedOutput<T> {
 impl<T> Eq for TypedOutput<T> {}
 
 impl<T> std::hash::Hash for TypedOutput<T> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.handle.hash(state);
     }
@@ -465,6 +472,7 @@ pub struct TaskRegistration {
 }
 
 impl TaskRegistration {
+    #[inline]
     pub fn output(&self, index: usize) -> OutputHandle {
         self.outputs[index]
     }
@@ -487,6 +495,7 @@ pub struct TaskOutputs {
 }
 
 impl TaskOutputs {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
@@ -498,11 +507,13 @@ impl TaskOutputs {
             && self.named.as_ref().is_none_or(|m| m.is_empty())
     }
 
+    #[inline]
     pub fn single<T: Any + Send + Sync>(value: T) -> Self {
         Self::new().with(DEFAULT_OUTPUT, value)
     }
 
     /// Insert or overwrite a named output.
+    #[inline]
     pub fn with<T: Any + Send + Sync>(mut self, name: &str, value: T) -> Self {
         self.insert(name, Arc::new(value));
         self
@@ -541,10 +552,12 @@ impl TaskOutputs {
     }
 
     /// Executor plumbing: inspect id-addressed outputs for ownership checks.
+    #[inline]
     pub fn id_pairs(&self) -> &[(OutputId, TaskOutput)] {
         &self.by_id
     }
 
+    #[inline]
     pub fn insert(&mut self, name: &str, value: TaskOutput) {
         if name == DEFAULT_OUTPUT {
             self.default = Some(value);
@@ -555,6 +568,7 @@ impl TaskOutputs {
         }
     }
 
+    #[inline]
     pub fn get(&self, name: &str) -> Option<&TaskOutput> {
         if name == DEFAULT_OUTPUT {
             self.default.as_ref()
@@ -573,6 +587,7 @@ impl TaskOutputs {
     }
 
     /// Executor plumbing: decompose outputs without allocating.
+    #[inline]
     pub fn into_parts(self) -> TaskOutputParts {
         (self.default, self.named, self.by_id)
     }
@@ -593,11 +608,13 @@ impl std::fmt::Debug for TaskOutputs {
 }
 
 /// Convenience helper equivalent to [`TaskOutputs::single`].
+#[inline]
 pub fn output<T: Any + Send + Sync>(value: T) -> TaskOutputs {
     TaskOutputs::single(value)
 }
 
 /// Convenience helper for a single named output.
+#[inline]
 pub fn named_output<T: Any + Send + Sync>(name: &str, value: T) -> TaskOutputs {
     TaskOutputs::new().with(name, value)
 }
@@ -610,6 +627,7 @@ pub struct TaskError {
 }
 
 impl TaskError {
+    #[cold]
     pub fn new(message: impl Into<String>) -> Self {
         TaskError {
             message: message.into(),
@@ -617,19 +635,25 @@ impl TaskError {
         }
     }
 
+    #[cold]
     pub fn with_code(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
     }
 
+    #[inline]
     pub fn code(&self) -> Option<&'static str> {
         self.code
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn missing_dependency(id: TaskId) -> Self {
         Self::new(format!("missing output from dependency task {id}"))
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn missing_output(id: TaskId, name: &str) -> Self {
         Self::new(format!("task {id} has no output {name:?}"))
     }
@@ -682,6 +706,7 @@ impl std::fmt::Debug for TaskResult {
 }
 
 impl TaskResult {
+    #[inline]
     pub fn done(outputs: TaskOutputs) -> Self {
         TaskResult::Done(outputs)
     }
@@ -690,17 +715,20 @@ impl TaskResult {
         TaskResult::Prune(PruneReason::new(reason))
     }
 
+    #[cold]
     pub fn failed(message: impl Into<String>) -> Self {
         TaskResult::Failed(TaskError::new(message))
     }
 
     /// Yield at a checkpoint and hand continuation state back to the scheduler.
+    #[inline]
     pub fn yielded(state: impl Any + Send + Sync) -> Self {
         TaskResult::Yield(Box::new(state))
     }
 }
 
 impl From<Result<TaskOutputs, TaskError>> for TaskResult {
+    #[inline]
     fn from(value: Result<TaskOutputs, TaskError>) -> Self {
         match value {
             Ok(outputs) => TaskResult::Done(outputs),
@@ -824,11 +852,13 @@ impl OutputLayout {
     }
 
     /// Exec plumbing: return the unique producer registered for `id`.
+    #[inline]
     pub fn producer_of_id(&self, id: OutputId) -> Option<TaskId> {
         self.id_producers.get(id.index()).copied().flatten()
     }
 
     /// Exec plumbing: check whether `id` is within the compiled id table.
+    #[inline]
     pub fn knows_id(&self, id: OutputId) -> bool {
         id.index() < self.id_slots.len()
     }
@@ -861,11 +891,13 @@ impl OutputLayout {
     }
 
     /// Plan/exec plumbing: look up the slot assigned to `id`.
+    #[inline]
     pub fn slot_for_id(&self, id: OutputId) -> Option<OutputSlot> {
         self.id_slots.get(id.index()).copied().flatten()
     }
 
     /// Plan/exec plumbing: look up the slot assigned to `(task, name)`.
+    #[inline]
     pub fn slot(&self, task: TaskId, name: &str) -> Option<OutputSlot> {
         if task.index() >= self.tasks {
             return None;
@@ -880,11 +912,13 @@ impl OutputLayout {
     }
 
     /// Plan/exec plumbing: number of allocated named output slots.
+    #[inline]
     pub fn named_count(&self) -> usize {
         self.named_count
     }
 
     /// Plan/exec plumbing: number of task default output slots.
+    #[inline]
     pub fn tasks(&self) -> usize {
         self.tasks
     }
@@ -899,6 +933,7 @@ pub struct OutputStore {
 }
 
 impl OutputStore {
+    #[inline]
     pub fn new(tasks: usize, named: usize) -> Self {
         OutputStore {
             defaults: vec![None; tasks],
@@ -934,6 +969,7 @@ impl OutputStore {
 }
 
 impl Default for OutputStore {
+    #[inline]
     fn default() -> Self {
         OutputStore::new(0, 0)
     }
@@ -1180,6 +1216,7 @@ impl TaskContext {
     }
 
     /// Read caller-injected environment state for this run.
+    #[inline]
     pub fn env<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
         self.shared
             .env
@@ -1188,6 +1225,7 @@ impl TaskContext {
     }
 
     /// Read caller-injected environment state using a typed [`EnvKey`].
+    #[inline]
     pub fn env_key<E: Any + Send + Sync>(&self, _key: EnvKey<E>) -> Result<&E, TaskError> {
         self.shared
             .env
@@ -1203,11 +1241,13 @@ impl TaskContext {
     }
 
     /// Read a dependency's default output.
+    #[inline]
     pub fn get<T: Any + Send + Sync>(&self, id: TaskId) -> Result<Arc<T>, TaskError> {
         self.get_named(id, DEFAULT_OUTPUT)
     }
 
     /// Take a dependency's default output out of the store (sole-consumer handoff).
+    #[inline]
     pub fn take<T: Any + Send + Sync>(&self, id: TaskId) -> Result<T, TaskError> {
         self.take_named(id, DEFAULT_OUTPUT)
     }
@@ -1237,6 +1277,7 @@ impl TaskContext {
     }
 
     /// Read a compile-time resolved [`OutputKey`] without repeating string lookup.
+    #[inline]
     pub fn get_key<T: Any + Send + Sync>(&self, key: OutputKey) -> Result<Arc<T>, TaskError> {
         self.get_slot(key.0, || "resolved task output".to_string())
     }
@@ -1299,6 +1340,7 @@ impl TaskContext {
         })
     }
 
+    #[inline]
     fn outputs(&self) -> Result<std::sync::RwLockReadGuard<'_, OutputStore>, TaskError> {
         self.shared
             .outputs
@@ -1306,6 +1348,7 @@ impl TaskContext {
             .map_err(|_| TaskError::new("output store lock poisoned"))
     }
 
+    #[inline]
     pub fn contains(&self, id: TaskId) -> bool {
         self.contains_named(id, DEFAULT_OUTPUT)
     }
@@ -1326,6 +1369,7 @@ impl TaskContext {
     }
 
     /// True if the registration-time [`OutputId`] has a consumer or retain.
+    #[inline]
     pub fn is_consumed_id(&self, id: OutputId) -> bool {
         self.shared
             .layout
@@ -1514,14 +1558,17 @@ impl ExternalTask {
 }
 
 impl DagTask for ExternalTask {
+    #[inline]
     fn name(&self) -> &str {
         &self.name
     }
 
+    #[inline]
     fn exec_kind(&self) -> ExecKind {
         ExecKind::External(self.class)
     }
 
+    #[inline]
     fn external_prepare(&self) -> Option<&ExternalPrepareFn> {
         Some(&self.prepare)
     }

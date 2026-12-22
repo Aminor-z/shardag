@@ -61,17 +61,20 @@ where
     }
 
     /// Execute one run using the graph-owned worker pool.
+    #[inline]
     pub fn run(&self, input: I) -> Result<RunReport, RunError> {
         self.runner
             .run_compiled_with_env(&self.dag, Arc::new(input))
     }
 
     /// Execute one run on an externally owned runner (advanced use).
+    #[inline]
     pub fn run_with(&self, runner: &DagRunner, input: I) -> Result<RunReport, RunError> {
         runner.run_compiled_with_env(&self.dag, Arc::new(input))
     }
 
     /// Execute one run and return a typed output directly.
+    #[inline]
     pub fn run_output<T>(&self, input: I, output: Output<T>) -> Result<T, RunError>
     where
         T: Any + Clone + Send + Sync + 'static,
@@ -92,6 +95,7 @@ where
     E: Any + Send + Sync + 'static,
 {
     /// Execute one run injecting [`GraphEnv`] (both `input` and `env`) into `RunOptions::env`.
+    #[inline]
     pub fn run_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, RunError> {
         let combined = Arc::new(GraphEnv {
             input: Arc::new(input),
@@ -101,6 +105,7 @@ where
     }
 
     /// Execute one run with [`GraphEnv`] and return a typed output directly.
+    #[inline]
     pub fn run_output_with_env<T>(
         &self,
         input: I,

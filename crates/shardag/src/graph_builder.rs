@@ -62,6 +62,7 @@ where
     O: Any + Clone + Send + Sync + 'static,
 {
     /// Execute one run and return the registered output directly.
+    #[inline]
     pub fn run(&self, input: I) -> Result<O, DagError> {
         self.graph
             .run_output(input, self.output)
@@ -69,18 +70,22 @@ where
     }
 
     /// Execute one run and return the full [`RunReport`].
+    #[inline]
     pub fn run_report(&self, input: I) -> Result<RunReport, DagError> {
         self.graph.run(input).map_err(DagError::Run)
     }
 
+    #[inline]
     pub fn dag(&self) -> &CompiledDag {
         self.graph.dag()
     }
 
+    #[inline]
     pub fn runner(&self) -> &DagRunner {
         self.graph.runner()
     }
 
+    #[inline]
     pub fn output_handle(&self) -> Output<O> {
         self.output
     }
@@ -94,6 +99,7 @@ where
 {
     /// Execute one run with a typed shared environment wrapped alongside `input`
     /// in [`GraphEnv<I, E>`], returning the registered output directly.
+    #[inline]
     pub fn run_with_env(&self, input: I, env: Arc<E>) -> Result<O, DagError> {
         self.graph
             .run_output_with_env(input, env, self.output)
@@ -102,6 +108,7 @@ where
 
     /// Execute one run with a typed shared environment wrapped alongside `input`
     /// in [`GraphEnv<I, E>`], returning the full [`RunReport`].
+    #[inline]
     pub fn run_report_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, DagError> {
         self.graph
             .run_with_env(input, env)
@@ -180,10 +187,12 @@ where
         }
     }
 
+    #[inline]
     pub fn registry(&self) -> &DagRegistry {
         &self.registry
     }
 
+    #[inline]
     pub fn registry_mut(&mut self) -> &mut DagRegistry {
         &mut self.registry
     }
@@ -550,6 +559,7 @@ where
             .map_err(DagError::Registry)
     }
 
+    #[inline]
     pub fn output<T>(&self, group: &DagTaskGroup) -> Output<T> {
         group.output()
     }
@@ -580,11 +590,13 @@ where
     O: Any + Clone + Send + Sync + 'static,
 {
     /// Run from a borrowed slice; only the shard input is cloned internally.
+    #[inline]
     pub fn run_slice(&self, input: &[T]) -> Result<O, DagError> {
         self.run(input.to_vec())
     }
 
     /// Run from shared input, cloning the vector at the boundary.
+    #[inline]
     pub fn run_shared(&self, input: Arc<Vec<T>>) -> Result<O, DagError> {
         self.run((*input).clone())
     }

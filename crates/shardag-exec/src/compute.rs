@@ -132,6 +132,7 @@ struct Padded<T>(T);
 
 impl<T> std::ops::Deref for Padded<T> {
     type Target = T;
+    #[inline]
     fn deref(&self) -> &T {
         &self.0
     }
@@ -218,6 +219,7 @@ impl Lane {
 
     /// Shards of any currently claimable stage. Zero means either the dispatch
     /// is done or the next stage barrier has not turned over yet.
+    #[inline]
     fn claimable(&self) -> usize {
         if self.aborted.load(Ordering::Acquire) {
             return 0;
@@ -247,6 +249,7 @@ impl Lane {
     /// `fetch_add` on a per-stage cursor is unique by construction, so no CAS
     /// retry loop is needed. Stage `s` may only be claimed once every shard of
     /// stage `s-1` completed (`completed >= s*shards`) — the stage barrier.
+    #[inline]
     fn claim(&self) -> Option<(usize, usize)> {
         if self.aborted.load(Ordering::Acquire) {
             return None;
@@ -328,12 +331,18 @@ pub struct ComputeExecutor {
     handles: Vec<thread::JoinHandle<()>>,
 }
 
-fn pool_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+#[cold]
+#[inline(never)]
+fn recover_poisoned<T>(poisoned: std::sync::PoisonError<T>) -> T {
+    poisoned.into_inner()
 }
 
+#[inline]
+fn pool_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(recover_poisoned)
+}
+
+#[inline]
 fn caller_trace_slot() -> usize {
     thread_local! {
         static TRACE_SLOT: usize = {
@@ -349,6 +358,8 @@ fn shared_slot(shared: &PoolShared, worker: Option<usize>) -> usize {
     worker.unwrap_or_else(caller_trace_slot) & shared.shard_mask
 }
 
+#[cold]
+#[inline(never)]
 fn flush_trace(shared: &PoolShared, slot: usize, local: &mut Vec<ComputeSpan>) {
     if local.is_empty() {
         return;
@@ -361,6 +372,8 @@ fn flush_trace(shared: &PoolShared, slot: usize, local: &mut Vec<ComputeSpan>) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn wake_external_shared(shared: &PoolShared) {
     if shared.has_wake_hook.load(Ordering::Acquire) {
         let hook = pool_lock(&shared.wake_hook).clone();
@@ -404,6 +417,7 @@ fn wake_caller(lane: &Lane) {
 struct LaneReader<'a>(&'a AtomicUsize);
 
 impl<'a> LaneReader<'a> {
+    #[inline]
     fn new(counter: &'a AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self(counter)
@@ -411,6 +425,7 @@ impl<'a> LaneReader<'a> {
 }
 
 impl Drop for LaneReader<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
@@ -425,6 +440,7 @@ thread_local! {
 struct DispatchDepthGuard;
 
 impl DispatchDepthGuard {
+    #[inline]
     fn enter() -> Self {
         LOCAL_DISPATCH_DEPTH.with(|depth| depth.set(depth.get() + 1));
         Self
@@ -432,6 +448,7 @@ impl DispatchDepthGuard {
 }
 
 impl Drop for DispatchDepthGuard {
+    #[inline]
     fn drop(&mut self) {
         LOCAL_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
@@ -441,6 +458,7 @@ impl Drop for DispatchDepthGuard {
 ///
 /// Scheduler task bodies use this to avoid treating their own fork/join as a
 /// preemption request (that would deadlock the dispatch).
+#[inline]
 pub fn local_dispatch_active() -> bool {
     LOCAL_DISPATCH_DEPTH.with(|depth| depth.get() > 0)
 }
@@ -598,6 +616,7 @@ impl ComputeExecutor {
     ///
     /// The unified scheduler uses this as a liveness gate: an idle scheduler
     /// worker must not park while claimable compute work exists.
+    #[inline]
     pub fn has_available_work(&self) -> bool {
         if self.shared.stop.load(Ordering::Acquire) {
             return false;
@@ -649,6 +668,7 @@ impl ComputeExecutor {
     }
 
     /// Run at most one unclaimed shard, then return to the external scheduler.
+    #[inline]
     pub fn try_help_one(&self, worker: usize) -> bool {
         self.try_help_limited(worker, 1)
     }
@@ -886,15 +906,10 @@ impl ComputeExecutor {
         lane.job.store(std::ptr::null_mut(), Ordering::Release);
         lane.runner.store(std::ptr::null_mut(), Ordering::Release);
         if lane.aborted.load(Ordering::Acquire) {
-            let payload = pool_lock(&lane.panic).take();
-            if let Some(payload) = payload {
-                resume_unwind(payload);
-            }
+            resume_lane_panic(lane);
         }
         if let Some(worker) = died {
-            panic!(
-                "ComputeExecutor 并行池 worker {worker} 已退出，无法完成本次任务（parts={parts}）"
-            );
+            panic_worker_died(worker, parts);
         }
     }
 
@@ -905,6 +920,56 @@ impl ComputeExecutor {
             .map(|c| c.load(Ordering::Relaxed))
             .sum()
     }
+}
+
+#[cold]
+#[inline(never)]
+fn record_panic(lane: &Lane, payload: Box<dyn std::any::Any + Send>) {
+    // Abort the rest of the dispatch first: a stage body that panicked must
+    // not let the next stage run on half-written state.
+    lane.aborted.store(true, Ordering::Release);
+    let mut panic_slot = pool_lock(&lane.panic);
+    if panic_slot.is_none() {
+        *panic_slot = Some(payload);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resume_lane_panic(lane: &Lane) {
+    let payload = pool_lock(&lane.panic).take();
+    if let Some(payload) = payload {
+        resume_unwind(payload);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn panic_worker_died(worker: usize, parts: usize) -> ! {
+    panic!(
+        "ComputeExecutor 并行池 worker {worker} 已退出，无法完成本次任务（parts={parts}）"
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn record_compute_span(
+    trace: TraceJob,
+    lane_index: usize,
+    shard: usize,
+    worker: Option<usize>,
+    start: Duration,
+    local_trace: &mut Vec<ComputeSpan>,
+) {
+    let end = trace.origin.elapsed();
+    local_trace.push(ComputeSpan {
+        parent: trace.parent,
+        lane: lane_index,
+        shard,
+        worker,
+        start,
+        end,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -926,25 +991,11 @@ fn run_shard(
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
     let _ = catch_unwind(AssertUnwindSafe(|| f(shard, stage))).map_err(|payload| {
-        // Abort the rest of the dispatch first: a stage body that panicked must
-        // not let the next stage run on half-written state.
         panicked = true;
-        lane.aborted.store(true, Ordering::Release);
-        let mut panic_slot = pool_lock(&lane.panic);
-        if panic_slot.is_none() {
-            *panic_slot = Some(payload);
-        }
+        record_panic(lane, payload);
     });
     if let (Some(trace), Some(start)) = (job.trace, trace_start) {
-        let end = trace.origin.elapsed();
-        local_trace.push(ComputeSpan {
-            parent: trace.parent,
-            lane: lane_index,
-            shard,
-            worker,
-            start,
-            end,
-        });
+        record_compute_span(trace, lane_index, shard, worker, start, local_trace);
     }
     let done = lane.completed.fetch_add(1, Ordering::Release) + 1;
     let shards = lane.shards_relaxed();
@@ -1068,7 +1119,7 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
             drop(
                 sh.publish_cv
                     .wait_timeout(guard, POOL_PARK_SLICE)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    .unwrap_or_else(recover_poisoned),
             );
             sh.publish_sleepers.fetch_sub(1, Ordering::AcqRel);
             spins = 0;

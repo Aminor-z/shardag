@@ -64,6 +64,7 @@ struct Padded<T>(T);
 
 impl<T> std::ops::Deref for Padded<T> {
     type Target = T;
+    #[inline]
     fn deref(&self) -> &T {
         &self.0
     }
@@ -259,6 +260,7 @@ impl ForkJoin {
         }
     }
 
+    #[inline]
     pub fn parts(&self) -> usize {
         self.compute
             .as_ref()
@@ -415,17 +417,10 @@ impl ForkJoin {
             // 死亡扫描不便宜（每个参与者一次原子读），先看 `any_dead` 快速位。
             if self.shared.any_dead.load(Ordering::Relaxed)
                 && (spins % 512 == 0 || spins >= MAIN_SPIN)
+                && let Some(worker) = scan_dead_if_fatal(&self.shared, parts)
             {
-                let dead = (0..parts)
-                    .filter(|w| self.shared.dead[*w].load(Ordering::Acquire))
-                    .count();
-                if dead > 0 {
-                    let remaining = self.shared.remaining.load(Ordering::Acquire);
-                    if remaining <= dead {
-                        died = (0..parts).find(|w| self.shared.dead[*w].load(Ordering::Acquire));
-                        break;
-                    }
-                }
+                died = Some(worker);
+                break;
             }
             if spins < MAIN_SPIN {
                 spins += 1;
@@ -434,36 +429,18 @@ impl ForkJoin {
             }
             // 完成信号由「最后一个完成者」置位并 notify_one，所以这里不会
             // 靠固定超时兜底（超时只用于死亡检测的粒度）。
-            let mut done = lock(&self.shared.done);
-            if !*done {
-                let (guard, _) = self
-                    .shared
-                    .finish
-                    .wait_timeout(done, PARK_SLICE)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                done = guard;
-            }
-            if *done {
-                drop(done);
-                if self.shared.remaining.load(Ordering::Acquire) == 0 {
-                    break;
-                }
+            if park_for_finish(&self.shared) {
+                break;
             }
         }
         if let Some(worker) = died {
             if self.shared.aborted.load(Ordering::Acquire) {
-                let payload = lock(&self.shared.panic).take();
-                if let Some(payload) = payload {
-                    resume_unwind(payload);
-                }
+                maybe_resume_panic(&self.shared);
             }
             return Err(ForkJoinError::WorkerDied { worker, parts });
         }
         if self.shared.aborted.load(Ordering::Acquire) {
-            let payload = lock(&self.shared.panic).take();
-            if let Some(payload) = payload {
-                resume_unwind(payload);
-            }
+            maybe_resume_panic(&self.shared);
         }
         Ok(())
     }
@@ -483,11 +460,95 @@ impl Drop for ForkJoin {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn recover_poisoned<T>(poisoned: std::sync::PoisonError<T>) -> T {
+    poisoned.into_inner()
+}
+
 /// 取锁但不因中毒而 panic：worker 死亡留下的中毒锁仍应可用。
+#[inline]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(recover_poisoned)
+}
+
+#[cold]
+#[inline(never)]
+fn scan_dead_if_fatal(sh: &Shared, parts: usize) -> Option<usize> {
+    let dead = (0..parts)
+        .filter(|w| sh.dead[*w].load(Ordering::Acquire))
+        .count();
+    if dead > 0 && sh.remaining.load(Ordering::Acquire) <= dead {
+        return (0..parts).find(|w| sh.dead[*w].load(Ordering::Acquire));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn any_worker_dead(sh: &Shared, parts: usize) -> bool {
+    (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire))
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_resume_panic(sh: &Shared) {
+    let payload = lock(&sh.panic).take();
+    if let Some(payload) = payload {
+        resume_unwind(payload);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_worker_panic(sh: &Shared, payload: Box<dyn std::any::Any + Send>) {
+    let mut slot = lock(&sh.panic);
+    if slot.is_none() {
+        *slot = Some(payload);
+    }
+    // 先置中止位再唤醒屏障等待者：所有参与者都必须走同一
+    // 条 abort 路径，绝不能让存活者继续下一个 stage（那会
+    // 在 stage 0 的半提交状态上继续写）。
+    sh.aborted.store(true, Ordering::Release);
+    {
+        let _guard = lock(&sh.stage);
+        sh.stage_cv.notify_all();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn park_for_finish(sh: &Shared) -> bool {
+    let mut done = lock(&sh.done);
+    if !*done {
+        let (guard, _) = sh
+            .finish
+            .wait_timeout(done, PARK_SLICE)
+            .unwrap_or_else(recover_poisoned);
+        done = guard;
+    }
+    if *done {
+        drop(done);
+        if sh.remaining.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn park_worker(sh: &Shared, seen: u64) {
+    let guard = lock(&sh.sleepers_lock);
+    sh.sleepers.fetch_add(1, Ordering::AcqRel);
+    fence(Ordering::SeqCst);
+    if sh.epoch.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
+        let _ = sh
+            .cv
+            .wait_timeout(guard, Duration::from_millis(2))
+            .unwrap_or_else(recover_poisoned);
+    }
+    sh.sleepers.fetch_sub(1, Ordering::Release);
 }
 
 /// 测试/故障注入：被点名的 worker 在下一个安全点 panic 退出。
@@ -504,6 +565,8 @@ struct WorkerExit {
 }
 
 impl Drop for WorkerExit {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         self.shared.dead[self.worker].store(true, Ordering::Release);
         self.shared.any_dead.store(true, Ordering::Release);
@@ -534,7 +597,7 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
             return !sh.aborted.load(Ordering::Acquire);
         }
         if (sh.any_dead.load(Ordering::Relaxed) || spins % 512 == 0)
-            && (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire))
+            && any_worker_dead(sh, parts)
         {
             return false;
         }
@@ -543,36 +606,40 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
             std::hint::spin_loop();
             continue;
         }
-        let mut guard = lock(&sh.stage);
-        loop {
-            if sh.aborted.load(Ordering::Acquire) {
-                return false;
-            }
-            if sh.barrier.load(Ordering::Acquire) >= target {
-                return !sh.aborted.load(Ordering::Acquire);
-            }
-            if sh.any_dead.load(Ordering::Relaxed)
-                && (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire))
-            {
-                return false;
-            }
-            sh.stage_sleepers.fetch_add(1, Ordering::AcqRel);
-            fence(Ordering::SeqCst);
-            if sh.aborted.load(Ordering::Acquire) {
-                sh.stage_sleepers.fetch_sub(1, Ordering::Release);
-                return false;
-            }
-            if sh.barrier.load(Ordering::Acquire) >= target {
-                sh.stage_sleepers.fetch_sub(1, Ordering::Release);
-                return !sh.aborted.load(Ordering::Acquire);
-            }
-            let (next, _) = sh
-                .stage_cv
-                .wait_timeout(guard, PARK_SLICE)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sh.stage_sleepers.fetch_sub(1, Ordering::Release);
-            guard = next;
+        return barrier_wait_slow(sh, parts, target);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn barrier_wait_slow(sh: &Shared, parts: usize, target: usize) -> bool {
+    let mut guard = lock(&sh.stage);
+    loop {
+        if sh.aborted.load(Ordering::Acquire) {
+            return false;
         }
+        if sh.barrier.load(Ordering::Acquire) >= target {
+            return !sh.aborted.load(Ordering::Acquire);
+        }
+        if sh.any_dead.load(Ordering::Relaxed) && any_worker_dead(sh, parts) {
+            return false;
+        }
+        sh.stage_sleepers.fetch_add(1, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        if sh.aborted.load(Ordering::Acquire) {
+            sh.stage_sleepers.fetch_sub(1, Ordering::Release);
+            return false;
+        }
+        if sh.barrier.load(Ordering::Acquire) >= target {
+            sh.stage_sleepers.fetch_sub(1, Ordering::Release);
+            return !sh.aborted.load(Ordering::Acquire);
+        }
+        let (next, _) = sh
+            .stage_cv
+            .wait_timeout(guard, PARK_SLICE)
+            .unwrap_or_else(recover_poisoned);
+        sh.stage_sleepers.fetch_sub(1, Ordering::Release);
+        guard = next;
     }
 }
 
@@ -580,14 +647,21 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
 ///
 /// 只有「本 stage 的最后一个完成者」才进锁 `notify_all`：否则阶段边界上 16 个
 /// worker 会各自抢一次屏障锁（实测这就是 w16 小任务反而变慢的主因）。
+#[inline]
 fn barrier_release(sh: &Shared, parts: usize) {
     let count = sh.barrier.fetch_add(1, Ordering::AcqRel) + 1;
     if count % parts == 0 {
-        fence(Ordering::SeqCst);
-        if sh.stage_sleepers.load(Ordering::Acquire) > 0 {
-            let _guard = lock(&sh.stage);
-            sh.stage_cv.notify_all();
-        }
+        barrier_notify_waiters(sh);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn barrier_notify_waiters(sh: &Shared) {
+    fence(Ordering::SeqCst);
+    if sh.stage_sleepers.load(Ordering::Acquire) > 0 {
+        let _guard = lock(&sh.stage);
+        sh.stage_cv.notify_all();
     }
 }
 
@@ -620,18 +694,7 @@ fn worker(w: usize, sh: Arc<Shared>) {
                         }
                         let result = catch_unwind(AssertUnwindSafe(|| f(w, stage)));
                         if let Err(payload) = result {
-                            let mut slot = lock(&sh.panic);
-                            if slot.is_none() {
-                                *slot = Some(payload);
-                            }
-                            // 先置中止位再唤醒屏障等待者：所有参与者都必须走同一
-                            // 条 abort 路径，绝不能让存活者继续下一个 stage（那会
-                            // 在 stage 0 的半提交状态上继续写）。
-                            sh.aborted.store(true, Ordering::Release);
-                            {
-                                let _guard = lock(&sh.stage);
-                                sh.stage_cv.notify_all();
-                            }
+                            record_worker_panic(&sh, payload);
                             break;
                         }
                         if sh.aborted.load(Ordering::Acquire) {
@@ -659,16 +722,7 @@ fn worker(w: usize, sh: Arc<Shared>) {
             spins += 1;
             std::hint::spin_loop();
         } else {
-            let guard = lock(&sh.sleepers_lock);
-            sh.sleepers.fetch_add(1, Ordering::AcqRel);
-            fence(Ordering::SeqCst);
-            if sh.epoch.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
-                let _ = sh
-                    .cv
-                    .wait_timeout(guard, Duration::from_millis(2))
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-            sh.sleepers.fetch_sub(1, Ordering::Release);
+            park_worker(&sh, seen);
         }
     }
 }

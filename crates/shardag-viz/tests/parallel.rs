@@ -518,7 +518,7 @@ fn from_report_returns_some_for_external_only_run() {
     });
     let timeline = DagTimeline::from_report(&report).expect("external-only timeline");
     assert_eq!(timeline.external_spans.len(), 1);
-    assert_eq!(timeline.elapsed, Duration::from_millis(7));
+    assert_eq!(timeline.elapsed, report.elapsed.max(Duration::from_millis(7)));
     assert!(timeline.tasks.is_empty());
 }
 

@@ -24,6 +24,7 @@ impl ShardLayout {
     ///
     /// A total of zero is valid and produces zero shards; `shard_len` must be
     /// non-zero so range arithmetic never divides by zero.
+    #[inline]
     pub fn new(total: u32, shard_len: u32) -> Self {
         assert!(shard_len > 0, "shard_len must be > 0");
         Self { total, shard_len }
@@ -51,19 +52,23 @@ impl ShardLayout {
         Self::new(total, shard_len)
     }
 
+    #[inline]
     pub fn total(&self) -> u32 {
         self.total
     }
 
+    #[inline]
     pub fn shard_len(&self) -> u32 {
         self.shard_len
     }
 
+    #[inline]
     pub fn shard_count(&self) -> u32 {
         self.total.div_ceil(self.shard_len)
     }
 
     /// Return the stable range for `index`, or `None` for an out-of-range shard.
+    #[inline]
     pub fn range(&self, index: u32) -> Option<ShardRange> {
         let start = index.checked_mul(self.shard_len)?;
         if start >= self.total {
@@ -114,22 +119,27 @@ impl RangePlan {
         }
     }
 
+    #[inline]
     pub fn from_layout(layout: ShardLayout) -> Self {
         Self { layout }
     }
 
+    #[inline]
     pub fn layout(self) -> ShardLayout {
         self.layout
     }
 
+    #[inline]
     pub fn total(self) -> u32 {
         self.layout.total()
     }
 
+    #[inline]
     pub fn active_shards(self) -> u32 {
         self.layout.shard_count()
     }
 
+    #[inline]
     pub fn is_active(self, index: u32) -> bool {
         index < self.active_shards()
     }
@@ -149,10 +159,12 @@ pub struct ShardRange {
 }
 
 impl ShardRange {
+    #[inline]
     pub fn len(&self) -> u32 {
         self.end.saturating_sub(self.start)
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.start >= self.end
     }
@@ -192,23 +204,28 @@ impl<T> RangeSlice<T> {
             .collect()
     }
 
+    #[inline]
     pub fn range(&self) -> ShardRange {
         self.range
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[inline]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: source slice outlives this range and sibling ranges are disjoint.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
+    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: `&mut self` guarantees exclusive access to this disjoint subrange.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
@@ -232,6 +249,7 @@ pub struct ShardCursor {
 }
 
 impl ShardCursor {
+    #[inline]
     pub fn new(spec: ShardLayout) -> Self {
         Self {
             spec,
@@ -239,15 +257,18 @@ impl ShardCursor {
         }
     }
 
+    #[inline]
     pub fn spec(&self) -> ShardLayout {
         self.spec
     }
 
+    #[inline]
     pub fn reset(&mut self, spec: ShardLayout) {
         self.spec = spec;
         self.next = AtomicU64::new(0);
     }
 
+    #[inline]
     pub fn claim(&self) -> Option<ShardRange> {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
         if index > u64::from(u32::MAX) {
@@ -269,6 +290,7 @@ pub struct ShardClaimer {
 }
 
 impl ShardClaimer {
+    #[inline]
     pub fn new(spec: ShardLayout) -> Self {
         Self {
             spec: AtomicU64::new(Self::pack(spec)),
@@ -276,25 +298,30 @@ impl ShardClaimer {
         }
     }
 
+    #[inline]
     fn pack(spec: ShardLayout) -> u64 {
         (u64::from(spec.total) << 32) | u64::from(spec.shard_len)
     }
 
+    #[inline]
     fn unpack(bits: u64) -> ShardLayout {
         ShardLayout::new((bits >> 32) as u32, (bits & u64::from(u32::MAX)) as u32)
     }
 
+    #[inline]
     pub fn spec(&self) -> ShardLayout {
         Self::unpack(self.spec.load(Ordering::Relaxed))
     }
 
     /// Install a new layout and restart the claim sequence at a step boundary.
+    #[inline]
     pub fn reset(&self, spec: ShardLayout) {
         self.spec.store(Self::pack(spec), Ordering::Relaxed);
         self.next.0.store(0, Ordering::Relaxed);
     }
 
     /// Claim the next shard. `None` means every shard has been claimed.
+    #[inline]
     pub fn claim(&self) -> Option<ShardRange> {
         let spec = self.spec();
         let index = self.next.0.fetch_add(1, Ordering::Relaxed);
@@ -322,6 +349,7 @@ pub trait Sharded {
 }
 
 impl<T> ShardView for ShardColumnsView<'_, T> {
+    #[inline]
     fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
@@ -333,10 +361,12 @@ impl<T> Sharded for ShardColumns<T> {
     where
         Self: 'a;
 
+    #[inline]
     fn shard_count(&self) -> u32 {
         self.layout.shard_count()
     }
 
+    #[inline]
     fn view(&self, index: u32) -> Option<Self::View<'_>> {
         ShardColumns::view(self, index)
     }
@@ -406,26 +436,32 @@ impl<T> ShardColumns<T> {
         })
     }
 
+    #[inline]
     pub fn layout(&self) -> ShardLayout {
         self.layout
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
+    #[inline]
     pub fn ordinals(&self) -> &[u32] {
         &self.ordinals
     }
 
+    #[inline]
     pub fn values(&self) -> &[T] {
         &self.values
     }
 
+    #[inline]
     pub fn view(&self, index: u32) -> Option<ShardColumnsView<'_, T>> {
         if index >= self.layout.shard_count() {
             return None;
@@ -464,32 +500,39 @@ pub struct ShardColumnsView<'a, T> {
 }
 
 impl<'a, T> ShardColumnsView<'a, T> {
+    #[inline]
     pub fn range(&self) -> ShardRange {
         self.range
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.values.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
 
+    #[inline]
     pub fn ordinals(&self) -> &'a [u32] {
         self.ordinals
     }
 
+    #[inline]
     pub fn values(&self) -> &'a [T] {
         self.values
     }
 
+    #[inline]
     pub fn get(&self, index: usize) -> Option<(u32, &'a T)> {
         let ordinal = *self.ordinals.get(index)?;
         let value = self.values.get(index)?;
         Some((ordinal, value))
     }
 
+    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (u32, &'a T)> + '_ {
         self.ordinals.iter().copied().zip(self.values.iter())
     }
@@ -513,10 +556,12 @@ impl<T> ShardParts<T> {
         }
     }
 
+    #[inline]
     pub fn spec(&self) -> ShardLayout {
         self.spec
     }
 
+    #[inline]
     pub fn insert(&mut self, shard: ShardPart<T>) -> Result<(), ShardLayoutError> {
         let (range, value) = shard;
         let slot = range.index as usize;

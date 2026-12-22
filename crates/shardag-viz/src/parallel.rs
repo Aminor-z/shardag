@@ -107,6 +107,7 @@ pub struct ExternalTraceStats {
 }
 
 /// Decompose one [`ExternalSpan`] into `(queue_wait, device_service, wake_delay, total)`.
+#[inline]
 pub(crate) fn external_span_durations(span: &ExternalSpan) -> (Duration, Duration, Duration, Duration) {
     let (queue_wait, device_service) = match span.started_at {
         Some(started) => (
@@ -190,6 +191,7 @@ pub struct DagParallelStats {
 impl DagParallelStats {
     /// Total time covered by the concurrency histogram; equals the run's
     /// `elapsed` for a well-formed timeline.
+    #[inline]
     pub fn concurrency_histogram_sum(&self) -> Duration {
         self.concurrency_histogram
             .iter()
@@ -199,6 +201,7 @@ impl DagParallelStats {
     }
 
     /// Time spent with at most `level` tasks active.
+    #[inline]
     pub fn time_at_or_below_concurrency(&self, level: usize) -> Duration {
         self.concurrency_histogram
             .iter()
@@ -210,6 +213,7 @@ impl DagParallelStats {
 
     /// Build metrics from a `Profiled` report. `Fast` runs have empty timings
     /// and return `None`.
+    #[inline]
     pub fn from_report(report: &RunReport, workers: usize) -> Option<Self> {
         Self::from_timings(
             &report.timings,
@@ -791,6 +795,7 @@ impl DagTimeline {
     }
 
     /// Tasks active at `at`. Boundaries are half-open; `at == end` is empty.
+    #[inline]
     pub fn active_at(&self, at: Duration) -> &[TaskId] {
         let index = self.segments.partition_point(|segment| segment.end <= at);
         self.segments
@@ -800,6 +805,7 @@ impl DagTimeline {
     }
 
     /// Workers active at `at`.
+    #[inline]
     pub fn active_workers_at(&self, at: Duration) -> &[usize] {
         let index = self.segments.partition_point(|segment| segment.end <= at);
         self.segments
@@ -809,6 +815,7 @@ impl DagTimeline {
     }
 
     /// Look up the first task record by id using binary search over sorted tasks.
+    #[inline]
     pub fn task(&self, id: TaskId) -> Option<&DagTimelineTask> {
         let index = self.tasks.partition_point(|task| task.id < id);
         self.tasks.get(index).filter(|task| task.id == id)
@@ -1059,10 +1066,31 @@ impl DagParallelProfile {
 
     /// Record one `Profiled` run. A `Fast`/empty run returns `None` and does not
     /// advance the run count.
+    #[inline]
     pub fn record(&mut self, report: &RunReport, workers: usize) -> Option<DagParallelStats> {
         let stats = DagParallelStats::from_report(report, workers)?;
         self.record_stats(&stats);
         Some(stats)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_for_workers(&mut self, workers: usize) {
+        self.workers = workers;
+        self.worker_busy = vec![Duration::ZERO; workers];
+        self.worker_tasks = vec![0; workers];
+        self.samples.clear();
+        self.total_elapsed = Duration::ZERO;
+        self.total_busy = Duration::ZERO;
+        self.total_critical_path = Duration::ZERO;
+        self.total_wait = Duration::ZERO;
+        self.total_capacity = Duration::ZERO;
+        self.total_idle_time = Duration::ZERO;
+        self.total_scheduler_idle_capacity = Duration::ZERO;
+        self.total_low_parallelism_capacity = Duration::ZERO;
+        self.total_histogram.clear();
+        self.runs = 0;
+        self.idle_runs = 0;
     }
 
     /// Record already-computed stats. Useful for deterministic tests.
@@ -1072,21 +1100,7 @@ impl DagParallelProfile {
     /// automatically reset so metrics from incompatible pool sizes are never mixed.
     pub fn record_stats(&mut self, stats: &DagParallelStats) {
         if self.runs == 0 || self.workers != stats.workers {
-            self.workers = stats.workers;
-            self.worker_busy = vec![Duration::ZERO; stats.workers];
-            self.worker_tasks = vec![0; stats.workers];
-            self.samples.clear();
-            self.total_elapsed = Duration::ZERO;
-            self.total_busy = Duration::ZERO;
-            self.total_critical_path = Duration::ZERO;
-            self.total_wait = Duration::ZERO;
-            self.total_capacity = Duration::ZERO;
-            self.total_idle_time = Duration::ZERO;
-            self.total_scheduler_idle_capacity = Duration::ZERO;
-            self.total_low_parallelism_capacity = Duration::ZERO;
-            self.total_histogram.clear();
-            self.runs = 0;
-            self.idle_runs = 0;
+            self.reset_for_workers(stats.workers);
         }
         self.runs += 1;
         if stats.tasks == 0 {
@@ -1123,6 +1137,7 @@ impl DagParallelProfile {
         }
     }
 
+    #[inline]
     pub fn runs(&self) -> u64 {
         self.runs
     }
@@ -1334,6 +1349,19 @@ fn concurrency_sweep(
     (idle_time, longest_idle, histogram)
 }
 
+#[cold]
+#[inline(never)]
+fn critical_path_duration_sparse(timings: &[TaskTiming], critical_path: &[TaskId]) -> Duration {
+    let mut durations = HashMap::with_capacity(timings.len());
+    for timing in timings {
+        durations.insert(timing.id, timing.duration);
+    }
+    critical_path
+        .iter()
+        .filter_map(|id| durations.get(id).copied())
+        .fold(Duration::ZERO, Duration::saturating_add)
+}
+
 fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> Duration {
     if critical_path.is_empty() {
         return Duration::ZERO;
@@ -1349,14 +1377,7 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
             total.saturating_add(timing.duration)
         });
     let raw = if max_id > timings.len().saturating_mul(4) {
-        let mut durations = HashMap::with_capacity(timings.len());
-        for timing in timings {
-            durations.insert(timing.id, timing.duration);
-        }
-        critical_path
-            .iter()
-            .filter_map(|id| durations.get(id).copied())
-            .fold(Duration::ZERO, Duration::saturating_add)
+        critical_path_duration_sparse(timings, critical_path)
     } else {
         let mut durations = vec![Duration::ZERO; max_id + 1];
         for timing in timings {
@@ -1370,6 +1391,7 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
     raw.min(total_busy)
 }
 
+#[inline]
 fn ratio(value: Duration, total: Duration) -> f32 {
     if total.is_zero() {
         0.0
@@ -1378,6 +1400,7 @@ fn ratio(value: Duration, total: Duration) -> f32 {
     }
 }
 
+#[inline]
 fn serial_fraction(workers: usize, elapsed: Duration, busy: Duration) -> f32 {
     if workers <= 1 || elapsed.is_zero() {
         return 0.0;
@@ -1389,6 +1412,7 @@ fn serial_fraction(workers: usize, elapsed: Duration, busy: Duration) -> f32 {
     (((workers as f32 / speedup) - 1.0) / (workers as f32 - 1.0)).clamp(0.0, 1.0)
 }
 
+#[inline]
 fn mul_duration(value: Duration, factor: usize) -> Duration {
     if factor == 0 {
         return Duration::ZERO;
@@ -1397,6 +1421,7 @@ fn mul_duration(value: Duration, factor: usize) -> Duration {
     Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
 }
 
+#[inline]
 fn sorted_percentile_f32(values: &[f32], percentile: f32) -> f32 {
     if values.is_empty() {
         return 0.0;

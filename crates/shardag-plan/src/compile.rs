@@ -56,6 +56,7 @@ pub struct CompiledDag {
 }
 
 impl Clone for CompiledDag {
+    #[inline]
     fn clone(&self) -> Self {
         CompiledDag {
             plan: Arc::clone(&self.plan),
@@ -108,102 +109,127 @@ impl CompiledDag {
         &self.plan
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.plan.tasks.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.plan.tasks.is_empty()
     }
 
+    #[inline]
     pub fn has_external(&self) -> bool {
         self.plan.has_external
     }
 
+    #[inline]
     pub fn external_task_count(&self) -> usize {
         self.plan.external_task_count
     }
 
+    #[inline]
     pub fn task_exec_kind(&self, id: TaskId) -> ExecKind {
         self.plan.tasks[id.index()].exec_kind()
     }
 
+    #[inline]
     pub fn is_external(&self, id: TaskId) -> bool {
         self.plan.tasks[id.index()].is_external()
     }
 
+    #[inline]
     pub fn name(&self, id: TaskId) -> &str {
         self.plan.tasks[id.index()].name()
     }
 
+    #[inline]
     pub fn task_key(&self, id: TaskId) -> &str {
         &self.plan.task_keys[id.index()]
     }
 
+    #[inline]
     pub fn task_id(&self, key: &str) -> Option<TaskId> {
         self.plan.task_ids.get(key).copied()
     }
 
+    #[inline]
     pub fn output_key(&self, task: TaskId, name: &str) -> Option<OutputKey> {
         self.plan.layout.slot(task, name).map(OutputKey::from_slot)
     }
 
+    #[inline]
     pub fn scheduler_priority(&self, id: TaskId) -> u8 {
         self.plan.priorities[id.index()]
     }
 
+    #[inline]
     pub fn bottom_level(&self, id: TaskId) -> u32 {
         self.plan.bottom_levels[id.index()]
     }
 
+    #[inline]
     pub fn task_phase(&self, id: TaskId) -> Option<TaskPhase> {
         self.plan.task_phases[id.index()]
     }
 
+    #[inline]
     pub fn phase_barriers(&self) -> bool {
         self.plan.phase_barriers
     }
 
+    #[inline]
     pub fn conflict_phase_barriers(&self) -> bool {
         self.plan.conflict_phase_barriers
     }
 
+    #[inline]
     pub fn writes(&self, id: TaskId) -> &[WriteScope] {
         &self.plan.writes[id.index()]
     }
 
+    #[inline]
     pub fn reads(&self, id: TaskId) -> &[String] {
         &self.plan.reads[id.index()]
     }
 
+    #[inline]
     pub fn dependencies(&self, id: TaskId) -> &[TaskId] {
         &self.plan.deps[id.index()]
     }
 
+    #[inline]
     pub fn dependency_outputs(&self, id: TaskId) -> &[(TaskId, String)] {
         &self.plan.dep_outputs[id.index()]
     }
 
+    #[inline]
     pub fn topological_order(&self) -> &[TaskId] {
         &self.plan.topo_order
     }
 
+    #[inline]
     pub fn levels(&self) -> &[Vec<TaskId>] {
         &self.plan.levels
     }
 
+    #[inline]
     pub fn resource_names(&self) -> &[String] {
         &self.plan.resource_names
     }
 
+    #[inline]
     pub fn task_resources(&self, id: TaskId) -> &[ResourceId] {
         &self.plan.resource_use[id.index()]
     }
 
+    #[inline]
     pub fn declared_outputs(&self, id: TaskId) -> &[String] {
         &self.plan.declared_outputs[id.index()]
     }
 
+    #[inline]
     pub fn consumer_count_id(&self, id: OutputId) -> u32 {
         self.plan
             .layout
@@ -212,10 +238,12 @@ impl CompiledDag {
             .unwrap_or(0)
     }
 
+    #[inline]
     pub fn output_name(&self, id: OutputId) -> Option<&str> {
         self.plan.id_names.get(id.index()).map(String::as_str)
     }
 
+    #[inline]
     pub fn consumer_count(&self, producer: TaskId, output: &str) -> u32 {
         self.plan
             .layout
@@ -224,6 +252,7 @@ impl CompiledDag {
             .unwrap_or(0)
     }
 
+    #[inline]
     pub fn output_is_consumed(&self, producer: TaskId, output: &str) -> bool {
         self.plan
             .layout
@@ -231,6 +260,7 @@ impl CompiledDag {
             .is_some_and(|slot| self.plan.liveness.consumed(slot))
     }
 
+    #[inline]
     pub fn diagnostics(&self) -> &PlanDiagnostics {
         &self.plan.diagnostics
     }

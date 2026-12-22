@@ -220,16 +220,19 @@ impl RunReport {
         }
     }
 
+    #[inline]
     pub fn get<T: Any + Send + Sync>(&self, id: TaskId) -> Option<Arc<T>> {
         self.get_named(id, DEFAULT_OUTPUT)
     }
 
     /// Typed output lookup; callers should pass the handle returned by a task
     /// registration instead of a bare `TaskId`.
+    #[inline]
     pub fn get_output<T: Any + Send + Sync>(&self, output: Output<T>) -> Option<Arc<T>> {
         self.get(output.task())
     }
 
+    #[inline]
     pub fn get_named<T: Any + Send + Sync>(&self, id: TaskId, name: &str) -> Option<Arc<T>> {
         self.get_slot(self.layout.slot(id, name)?)
     }
@@ -264,20 +267,24 @@ impl RunReport {
 
     /// Read a compile-time resolved output location. This is the no-string
     /// path for callers that cache the handle at graph build time.
+    #[inline]
     pub fn get_key<T: Any + Send + Sync>(&self, key: OutputKey) -> Option<Arc<T>> {
         self.get_slot(key.slot())
     }
 
     /// Hot path: read directly by registration-time [`OutputId`], avoiding string lookup.
+    #[inline]
     pub fn get_id<T: Any + Send + Sync>(&self, id: OutputId) -> Option<Arc<T>> {
         self.get_slot(self.layout.slot_for_id(id)?)
     }
 
     /// Strongly-typed hot path: read directly by [`TypedOutput`], avoiding string lookup.
+    #[inline]
     pub fn get_typed<T: Any + Send + Sync>(&self, output: TypedOutput<T>) -> Option<Arc<T>> {
         self.get_id(output.id())
     }
 
+    #[inline]
     fn get_slot<T: Any + Send + Sync>(&self, slot: OutputSlot) -> Option<Arc<T>> {
         self.outputs
             .get(slot)
@@ -296,16 +303,19 @@ impl RunReport {
     }
 
     /// Per-task timings (populated only in `Profiled` mode with `collect_timings`).
+    #[inline]
     pub fn timings(&self) -> &[TaskTiming] {
         &self.timings
     }
 
     /// Observed worker scheduler phase spans (populated only when traced).
+    #[inline]
     pub fn worker_spans(&self) -> &[WorkerSpan] {
         &self.worker_spans
     }
 
     /// Observed external device/IO node spans (populated only in `Profiled` mode).
+    #[inline]
     pub fn external_spans(&self) -> &[ExternalSpan] {
         &self.external_spans
     }
@@ -429,6 +439,7 @@ impl std::fmt::Display for RunError {
 impl std::error::Error for RunError {}
 
 impl RunError {
+    #[cold]
     pub fn failed_task(&self) -> Option<TaskId> {
         match self {
             RunError::TaskFailed { failure, .. } => Some(failure.id),

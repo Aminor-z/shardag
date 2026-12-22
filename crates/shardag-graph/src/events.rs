@@ -64,6 +64,7 @@ impl<T> std::fmt::Debug for EventTopic<T> {
 }
 
 impl<T> PartialEq for EventTopic<T> {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.event == other.event && self.key == other.key
     }
@@ -72,6 +73,7 @@ impl<T> PartialEq for EventTopic<T> {
 impl<T> Eq for EventTopic<T> {}
 
 impl<T> std::hash::Hash for EventTopic<T> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.event.hash(state);
         self.key.hash(state);
@@ -88,6 +90,7 @@ pub struct EventStore {
 }
 
 impl EventStore {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
@@ -110,6 +113,7 @@ impl EventStore {
         }
     }
 
+    #[inline]
     pub fn get(&self, event: &str, key: &str) -> Option<&BTreeMap<TaskId, TaskOutput>> {
         self.values.get(event)?.get(key)
     }
@@ -124,10 +128,12 @@ pub struct SymbolHandle {
 }
 
 impl SymbolHandle {
+    #[inline]
     pub const fn id(self) -> u32 {
         self.id
     }
 
+    #[inline]
     pub const fn generation(self) -> u32 {
         self.generation
     }
@@ -183,6 +189,7 @@ impl<T> std::fmt::Debug for TypedSymbol<T> {
 }
 
 impl<T> PartialEq for TypedSymbol<T> {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.handle == other.handle
     }
@@ -191,6 +198,7 @@ impl<T> PartialEq for TypedSymbol<T> {
 impl<T> Eq for TypedSymbol<T> {}
 
 impl<T> std::hash::Hash for TypedSymbol<T> {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.handle.hash(state);
     }
@@ -283,14 +291,17 @@ impl EventBus {
         })
     }
 
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    #[inline]
     pub fn max_new_keys_per_step(&self) -> usize {
         self.max_new_keys_per_step
     }
 
+    #[inline]
     pub fn ttl_steps(&self) -> u64 {
         self.ttl_steps
     }
@@ -302,20 +313,24 @@ impl EventBus {
     }
 
     /// Number of keys newly interned during the current step.
+    #[inline]
     pub fn new_keys_this_step(&self) -> usize {
         self.new_this_step
     }
 
     /// Number of intern requests rejected due to quota or capacity.
+    #[inline]
     pub fn deferred(&self) -> usize {
         self.deferred
     }
 
     /// Total number of keys reaped by TTL expiration.
+    #[inline]
     pub fn reaped(&self) -> u64 {
         self.reaped
     }
 
+    #[inline]
     pub fn step(&self) -> u64 {
         self.step
     }
@@ -349,12 +364,10 @@ impl EventBus {
             return Ok(handle);
         }
         if self.new_this_step >= self.max_new_keys_per_step {
-            self.deferred += 1;
-            return Err(EventBusError::NewKeyQuotaExceeded);
+            return Err(self.defer_quota());
         }
         if self.live_keys() >= self.capacity && self.free.is_empty() {
-            self.deferred += 1;
-            return Err(EventBusError::CapacityExceeded);
+            return Err(self.defer_capacity());
         }
         let name: Arc<str> = Arc::from(key);
         let (id, generation) = if let Some(id) = self.free.pop() {
@@ -387,16 +400,43 @@ impl EventBus {
         Ok(&self.keys[handle.id as usize].name)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn unknown_symbol(id: u32) -> EventBusError {
+        EventBusError::UnknownSymbol { id }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stale_symbol(handle: SymbolHandle) -> EventBusError {
+        EventBusError::StaleSymbol {
+            id: handle.id,
+            generation: handle.generation,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn defer_quota(&mut self) -> EventBusError {
+        self.deferred += 1;
+        EventBusError::NewKeyQuotaExceeded
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn defer_capacity(&mut self) -> EventBusError {
+        self.deferred += 1;
+        EventBusError::CapacityExceeded
+    }
+
+    #[inline]
     fn check(&self, handle: SymbolHandle) -> Result<(), EventBusError> {
         let entry = self
             .keys
             .get(handle.id as usize)
-            .ok_or(EventBusError::UnknownSymbol { id: handle.id })?;
+            .ok_or_else(|| Self::unknown_symbol(handle.id))?;
         if !entry.live || entry.generation != handle.generation {
-            return Err(EventBusError::StaleSymbol {
-                id: handle.id,
-                generation: handle.generation,
-            });
+            return Err(Self::stale_symbol(handle));
         }
         Ok(())
     }
@@ -431,18 +471,20 @@ impl EventBus {
         for (producer, value) in values {
             let typed = Arc::clone(value)
                 .downcast::<T>()
-                .map_err(|_| EventBusError::UnknownSymbol { id: handle.id })?;
+                .map_err(|_| Self::unknown_symbol(handle.id))?;
             out.push((*producer, typed));
         }
         Ok(out)
     }
 
     /// Intern a dynamic key and wrap it in a [`TypedSymbol<T>`].
+    #[inline]
     pub fn intern_typed<T>(&mut self, key: &str) -> Result<TypedSymbol<T>, EventBusError> {
         self.intern(key).map(TypedSymbol::new)
     }
 
     /// Publish a strongly-typed payload for `(symbol, producer)`.
+    #[inline]
     pub fn publish_typed<T: Any + Send + Sync>(
         &mut self,
         symbol: TypedSymbol<T>,
@@ -453,6 +495,7 @@ impl EventBus {
     }
 
     /// Read all strongly-typed payloads published for `symbol` in deterministic `TaskId` order.
+    #[inline]
     pub fn read_typed<T: Any + Send + Sync>(
         &self,
         symbol: TypedSymbol<T>,
@@ -461,11 +504,13 @@ impl EventBus {
     }
 
     /// Number of distinct symbol keys with payloads published in the current step.
+    #[inline]
     pub fn published_count(&self) -> usize {
         self.payloads.len()
     }
 
     /// End the current step and discard all transient payloads.
+    #[inline]
     pub fn end_step(&mut self) {
         self.payloads.clear();
     }

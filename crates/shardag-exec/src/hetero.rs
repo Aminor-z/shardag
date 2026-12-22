@@ -60,6 +60,7 @@ pub struct ExternalResult {
 }
 
 impl ExternalResult {
+    #[inline]
     pub fn ok(req: &ExternalSubmission, outputs: TaskOutputs) -> Self {
         Self {
             request_id: req.request_id,
@@ -70,6 +71,7 @@ impl ExternalResult {
         }
     }
 
+    #[inline]
     pub fn err(req: &ExternalSubmission, error: TaskError) -> Self {
         Self {
             request_id: req.request_id,
@@ -195,6 +197,7 @@ impl ExternalRouter {
         self
     }
 
+    #[inline]
     pub fn route(&self, class: DeviceClass) -> Option<Arc<dyn ExternalBackend>> {
         let found = match class {
             DeviceClass::Gpu => self.fixed[0].as_ref(),
@@ -207,15 +210,13 @@ impl ExternalRouter {
 
     pub fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
         let Some(backend) = self.route(req.class) else {
-            return Err(
-                TaskError::new(format!("no external backend registered for {:?}", req.class))
-                    .with_code("no_external_backend"),
-            );
+            return Err(no_external_backend_error(req.class));
         };
         backend.submit(req, sink)
     }
 
     /// Best-effort cancel routed directly to the backend serving `class`.
+    #[cold]
     pub fn cancel_class(&self, class: DeviceClass, request_id: u64) {
         if let Some(backend) = self.route(class) {
             backend.cancel(request_id);
@@ -223,6 +224,7 @@ impl ExternalRouter {
     }
 
     /// Best-effort cancel broadcast to all registered backends and default.
+    #[cold]
     pub fn cancel(&self, request_id: u64) {
         for backend in self.fixed.iter().flatten() {
             backend.cancel(request_id);
@@ -235,6 +237,7 @@ impl ExternalRouter {
         }
     }
 
+    #[cold]
     pub fn shutdown(&self) {
         for backend in self.fixed.iter().flatten() {
             backend.shutdown();
@@ -407,10 +410,7 @@ fn threaded_external_worker<F>(
                 if guard.shutdown {
                     return;
                 }
-                guard = state
-                    .1
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = state.1.wait(guard).unwrap_or_else(recover_poisoned);
             }
         };
 
@@ -444,27 +444,14 @@ impl ExternalBackend for ThreadedExternalBackend {
     fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
         let mut guard = lock(&self.state.0);
         if guard.shutdown {
-            return Err(TaskError::new("external backend shut down").with_code("external_shutdown"));
+            return Err(err_external_shutdown());
         }
         if guard.queued_count >= guard.queue_capacity {
-            return Err(
-                TaskError::new("external backend queue full").with_code("external_queue_full")
-            );
+            return Err(err_external_queue_full());
         }
         // Compact cancelled tombstones only when physical storage hits capacity.
         if guard.queue.len() >= guard.queue_capacity {
-            let state = &mut *guard;
-            state.queue.retain(|(queued_req, _)| {
-                if matches!(
-                    state.statuses.get(&queued_req.request_id),
-                    Some(ReqStatus::Queued)
-                ) {
-                    true
-                } else {
-                    state.statuses.remove(&queued_req.request_id);
-                    false
-                }
-            });
+            compact_cancelled_tombstones(&mut guard);
         }
         let id = req.request_id;
         guard.statuses.insert(id, ReqStatus::Queued);
@@ -475,6 +462,7 @@ impl ExternalBackend for ThreadedExternalBackend {
         Ok(())
     }
 
+    #[cold]
     fn cancel(&self, request_id: u64) {
         let mut guard = lock(&self.state.0);
         if let Some(status) = guard.statuses.get_mut(&request_id) {
@@ -491,6 +479,7 @@ impl ExternalBackend for ThreadedExternalBackend {
         }
     }
 
+    #[cold]
     fn shutdown(&self) {
         {
             let mut guard = lock(&self.state.0);
@@ -553,7 +542,7 @@ impl ManualExternalBackend {
             let (next, _) = self
                 .cv
                 .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(recover_poisoned);
             guard = next;
         }
         guard.submitted.clone()
@@ -670,6 +659,7 @@ impl ExternalBackend for ManualExternalBackend {
         Ok(())
     }
 
+    #[cold]
     fn cancel(&self, request_id: u64) {
         let mut guard = lock(&self.state);
         guard.cancelled.push(request_id);
@@ -683,6 +673,7 @@ impl ExternalBackend for ManualExternalBackend {
         self.cv.notify_all();
     }
 
+    #[cold]
     fn shutdown(&self) {
         let mut guard = lock(&self.state);
         guard.shutdown = true;
@@ -788,6 +779,7 @@ impl<Req, Resp> ExternalQueue<Req, Resp> {
         &self.backend
     }
 
+    #[cold]
     pub fn shutdown(&self) {
         self.backend.shutdown();
     }
@@ -897,10 +889,7 @@ fn pipelined_worker<Req, Resp, F>(
                     guard.in_flight += 1;
                     break req;
                 }
-                guard = state
-                    .1
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = state.1.wait(guard).unwrap_or_else(recover_poisoned);
             }
         };
 
@@ -965,12 +954,14 @@ where
         guard.requests.len() + guard.in_flight
     }
 
+    #[cold]
     fn shutdown(&self) {
         self.shutdown_inner();
     }
 }
 
 impl<Req, Resp> ThreadedPipelinedBackend<Req, Resp> {
+    #[cold]
     fn shutdown_inner(&self) {
         {
             let mut guard = lock(&self.state.0);
@@ -990,8 +981,48 @@ impl<Req, Resp> Drop for ThreadedPipelinedBackend<Req, Resp> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn no_external_backend_error(class: DeviceClass) -> TaskError {
+    TaskError::new(format!("no external backend registered for {class:?}"))
+        .with_code("no_external_backend")
+}
+
+#[cold]
+#[inline(never)]
+fn err_external_shutdown() -> TaskError {
+    TaskError::new("external backend shut down").with_code("external_shutdown")
+}
+
+#[cold]
+#[inline(never)]
+fn err_external_queue_full() -> TaskError {
+    TaskError::new("external backend queue full").with_code("external_queue_full")
+}
+
+#[cold]
+#[inline(never)]
+fn compact_cancelled_tombstones(state: &mut ThreadedExternalState) {
+    state.queue.retain(|(queued_req, _)| {
+        if matches!(
+            state.statuses.get(&queued_req.request_id),
+            Some(ReqStatus::Queued)
+        ) {
+            true
+        } else {
+            state.statuses.remove(&queued_req.request_id);
+            false
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn recover_poisoned<T>(poisoned: std::sync::PoisonError<T>) -> T {
+    poisoned.into_inner()
+}
+
+#[inline]
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(recover_poisoned)
 }

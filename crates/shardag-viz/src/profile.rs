@@ -60,6 +60,7 @@ pub struct DagGroupStats {
 }
 
 impl DagGroupStats {
+    #[inline]
     pub fn mean(&self) -> Duration {
         if self.runs == 0 {
             Duration::ZERO
@@ -146,6 +147,7 @@ impl NodeAccumulator {
         }
     }
 
+    #[inline]
     fn record(&mut self, duration: Duration, wait: Duration, capacity: usize) {
         self.runs += 1;
         self.total += duration;
@@ -253,16 +255,19 @@ impl DagProfile {
         }
     }
 
+    #[inline]
     pub fn sample_capacity(&self) -> usize {
         self.sample_capacity
     }
 
+    #[inline]
     pub fn runs(&self) -> u64 {
         self.runs
     }
 
     /// Record one DAG run. Reports without timings still advance `runs`,
     /// without fabricating per-node timing entries.
+    #[inline]
     pub fn record(&mut self, report: &RunReport) {
         self.runs += 1;
         for timing in &report.timings {

@@ -34,6 +34,7 @@ pub struct StageLoad {
 }
 
 impl StageLoad {
+    #[inline]
     pub fn new(items: u32, state_shard_len: u32, cost: ItemCost) -> Self {
         Self {
             items,
@@ -43,6 +44,7 @@ impl StageLoad {
         }
     }
 
+    #[inline]
     pub fn with_min_items_per_shard(mut self, min_items: u32) -> Self {
         self.min_items_per_shard = min_items.max(1);
         self
@@ -58,6 +60,7 @@ pub struct StagePolicy {
 }
 
 impl StagePolicy {
+    #[inline]
     pub fn new(max_tasks: usize) -> Self {
         Self {
             max_tasks: max_tasks.max(1),
@@ -66,11 +69,13 @@ impl StagePolicy {
         }
     }
 
+    #[inline]
     pub fn with_serial_threshold(mut self, items_per_worker: u32) -> Self {
         self.serial_below_items_per_worker = items_per_worker.max(1);
         self
     }
 
+    #[inline]
     pub fn with_access(mut self, access: StageAccess) -> Self {
         self.access = access;
         self
@@ -78,6 +83,7 @@ impl StagePolicy {
 }
 
 impl Default for StagePolicy {
+    #[inline]
     fn default() -> Self {
         Self::new(1)
     }
@@ -94,6 +100,7 @@ pub struct ParallelPlan {
 
 impl ParallelPlan {
     /// Derive a plan from `load`, runtime `workers`, and `policy`.
+    #[inline]
     pub fn for_load(load: StageLoad, workers: usize, policy: StagePolicy) -> Self {
         let slot_cap = policy.max_tasks.max(1);
         if load.items == 0 {

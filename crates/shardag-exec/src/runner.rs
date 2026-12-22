@@ -563,7 +563,27 @@ fn take_external(rt: &mut Runtime, request_id: u64, generation: u32) -> Option<I
     Some(entry)
 }
 
+#[inline]
 fn peek_earliest_deadline(rt: &mut Runtime) -> Option<Instant> {
+    let &Reverse((dl, req_id)) = rt.external_deadlines.peek()?;
+    let (slot, generation) = unpack_request_id(req_id);
+    let live = rt
+        .in_flight_external
+        .get(slot as usize)
+        .and_then(Option::as_ref)
+        .is_some_and(|e| {
+            e.request_id == req_id && e.generation == generation && e.deadline == Some(dl)
+        });
+    if live {
+        return Some(dl);
+    }
+    peek_earliest_deadline_slow(rt)
+}
+
+#[cold]
+#[inline(never)]
+fn peek_earliest_deadline_slow(rt: &mut Runtime) -> Option<Instant> {
+    rt.external_deadlines.pop();
     while let Some(&Reverse((dl, req_id))) = rt.external_deadlines.peek() {
         let (slot, generation) = unpack_request_id(req_id);
         let live = rt
@@ -692,7 +712,7 @@ impl DagRunner {
             .shared
             .compute
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&executor));
+            .unwrap_or_else(recover_poisoned) = Some(Arc::clone(&executor));
         self.shared.has_compute.store(true, Ordering::Release);
         {
             let handles = lock(&self.handles);
@@ -730,7 +750,7 @@ impl DagRunner {
             .shared
             .external_router
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(router);
+            .unwrap_or_else(recover_poisoned) = Some(router);
     }
 
     /// Register or replace the [`ExternalBackend`] for a single [`DeviceClass`].
@@ -742,7 +762,7 @@ impl DagRunner {
             .shared
             .external_router
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(recover_poisoned);
         let mut router = slot
             .as_ref()
             .map(|existing| (**existing).clone())
@@ -996,7 +1016,7 @@ impl DagRunner {
                 .done
                 .1
                 .wait_timeout(done, slice)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(recover_poisoned);
             done = guard;
         }
         drop(done);
@@ -1027,6 +1047,8 @@ impl DagRunner {
         Ok(report)
     }
 
+    #[cold]
+    #[inline(never)]
     fn publish_greedy_hints(&self, plan: Arc<CompiledPlan>, report: &RunReport) {
         if report.timings.is_empty() || greedy_disabled() {
             return;
@@ -1138,7 +1160,7 @@ impl DagRunner {
                 .shared
                 .leases_cv
                 .wait_timeout(leases, slice)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(recover_poisoned);
             leases = guard;
         }
     }
@@ -1265,6 +1287,8 @@ fn push_external_span<const PROFILED: bool>(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn drain_cancels(rt: &mut Runtime) -> Vec<(DeviceClass, u64)> {
     if rt.awaiting_external == 0 {
         return Vec::new();
@@ -1281,6 +1305,8 @@ fn drain_cancels(rt: &mut Runtime) -> Vec<(DeviceClass, u64)> {
     to_cancel
 }
 
+#[cold]
+#[inline(never)]
 fn send_cancels(router: Option<&Arc<ExternalRouter>>, to_cancel: Vec<(DeviceClass, u64)>) {
     if to_cancel.is_empty() {
         return;
@@ -1293,6 +1319,8 @@ fn send_cancels(router: Option<&Arc<ExternalRouter>>, to_cancel: Vec<(DeviceClas
     }
 }
 
+#[cold]
+#[inline(never)]
 fn cancel_in_flight_external(job: &Job) {
     if !job.plan.has_external() {
         return;
@@ -1467,13 +1495,13 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                             let (next, _) = slot
                                 .1
                                 .wait_timeout(guard, dl - now)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                .unwrap_or_else(recover_poisoned);
                             guard = next;
                         } else {
                             guard = slot
                                 .1
                                 .wait(guard)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                .unwrap_or_else(recover_poisoned);
                         }
                     }
                 }
@@ -1776,7 +1804,7 @@ fn collect_report<const PROFILED: bool>(
         &mut *job
             .outputs
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            .unwrap_or_else(recover_poisoned),
     );
     (
         Ok(RunReport {
@@ -1901,7 +1929,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                     let guard = shared
                         .cv
                         .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .unwrap_or_else(recover_poisoned);
                     shared.pool_waiters.fetch_sub(1, Ordering::AcqRel);
                     let wait_ended = if PROFILED && wait_started.is_some() {
                         Some(Instant::now())
@@ -2041,6 +2069,8 @@ impl<'a> RunningTask<'a> {
 }
 
 impl Drop for RunningTask<'_> {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         if !self.counted {
             return;
@@ -2381,6 +2411,8 @@ fn complete_external_request<const PROFILED: bool>(
     send_cancels(job.external_router.as_ref(), to_cancel);
 }
 
+#[cold]
+#[inline(never)]
 fn expire_external_deadlines<const PROFILED: bool>(
     job: &Arc<Job>,
     rt: &mut Runtime,
@@ -2947,7 +2979,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                             .state
                             .1
                             .wait_timeout(rt, deadline - now)
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            .unwrap_or_else(recover_poisoned);
                         rt = guard;
                         rt.waiting_job_workers = rt.waiting_job_workers.saturating_sub(1);
                         let wake_ts = flusher.record::<PROFILED>(WorkerPhase::JobWait, wait_started);
@@ -2963,7 +2995,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     .state
                     .1
                     .wait(rt)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .unwrap_or_else(recover_poisoned);
                 rt = guard;
                 rt.waiting_job_workers = rt.waiting_job_workers.saturating_sub(1);
                 let wake_ts = flusher.record::<PROFILED>(WorkerPhase::JobWait, wait_started);
@@ -2987,12 +3019,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         }
 
         if let Some(shim) = job.options.order_shim {
-            let bits =
-                mix64(shim.seed ^ (job.state.0.lock().map(|rt| rt.order_counter).unwrap_or(0)));
-            if shim.delay_mask & bits != 0 {
-                std::thread::yield_now();
-                std::thread::yield_now();
-            }
+            perturb_order_delay(job, shim);
         }
 
         let dispatch_started = trace_now::<PROFILED>(job);
@@ -3206,6 +3233,8 @@ fn handle_failure(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn propagate_skip(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId, reason: SkipReason) {
     let mut stack: Vec<TaskId> = plan.dependents()[id.index()].iter().rev().copied().collect();
     while let Some(next) = stack.pop() {
@@ -3383,7 +3412,7 @@ fn validate_and_write_outputs(
     if store_default.is_some() || !store_slots.is_empty() {
         let mut store = outputs
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(recover_poisoned);
         if let Some(value) = store_default
             && let Some(prev) = store.defaults[id.index()].replace(value)
         {
@@ -3473,7 +3502,7 @@ fn drop_released_outputs(
     {
         let mut store = outputs
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(recover_poisoned);
         for &producer in release_defaults {
             if let Some(val) = store.defaults[producer.index()].take() {
                 garbage.push(val);
@@ -3559,9 +3588,7 @@ fn take_ready(
         let bucket = &mut rt.ready[level];
         let id = match shim {
             Some(shim) if bucket.len() > 1 => {
-                rt.order_counter = rt.order_counter.wrapping_add(1);
-                let index = (mix64(shim.seed ^ rt.order_counter) % bucket.len() as u64) as usize;
-                bucket.remove(index).expect("index within len")
+                take_ready_perturbed(bucket, &mut rt.order_counter, shim)
             }
             _ => bucket.pop_front().expect("bit set implies non-empty bucket"),
         };
@@ -3619,10 +3646,37 @@ pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Polling granularity while waiting on `job.done` or leases.
 const POLL_SLICE: Duration = Duration::from_millis(5);
 
+#[cold]
+#[inline(never)]
+fn recover_poisoned<T>(poisoned: std::sync::PoisonError<T>) -> T {
+    poisoned.into_inner()
+}
+
+#[cold]
+#[inline(never)]
+fn perturb_order_delay(job: &Job, shim: OrderShim) {
+    let bits = mix64(shim.seed ^ (job.state.0.lock().map(|rt| rt.order_counter).unwrap_or(0)));
+    if shim.delay_mask & bits != 0 {
+        std::thread::yield_now();
+        std::thread::yield_now();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn take_ready_perturbed(
+    bucket: &mut VecDeque<TaskId>,
+    order_counter: &mut u64,
+    shim: OrderShim,
+) -> TaskId {
+    *order_counter = order_counter.wrapping_add(1);
+    let index = (mix64(shim.seed ^ *order_counter) % bucket.len() as u64) as usize;
+    bucket.remove(index).expect("index within len")
+}
+
+#[inline]
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(recover_poisoned)
 }
 
 fn read_compute(shared: &PoolShared) -> Option<Arc<ComputeExecutor>> {
@@ -3632,7 +3686,7 @@ fn read_compute(shared: &PoolShared) -> Option<Arc<ComputeExecutor>> {
     shared
         .compute
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(recover_poisoned)
         .clone()
 }
 
@@ -3640,7 +3694,7 @@ fn read_external_router(shared: &PoolShared) -> Option<Arc<ExternalRouter>> {
     shared
         .external_router
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(recover_poisoned)
         .clone()
 }
 

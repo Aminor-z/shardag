@@ -14,32 +14,38 @@ pub enum DagError {
 }
 
 impl DagError {
+    #[cold]
     pub fn registry(error: RegistryError) -> Self {
         Self::Registry(error)
     }
 
+    #[cold]
     pub fn runner(error: DagRunnerError) -> Self {
         Self::Runner(error)
     }
 
+    #[cold]
     pub fn run(error: RunError) -> Self {
         Self::Run(error)
     }
 }
 
 impl From<RegistryError> for DagError {
+    #[cold]
     fn from(value: RegistryError) -> Self {
         Self::Registry(value)
     }
 }
 
 impl From<DagRunnerError> for DagError {
+    #[cold]
     fn from(value: DagRunnerError) -> Self {
         Self::Runner(value)
     }
 }
 
 impl From<RunError> for DagError {
+    #[cold]
     fn from(value: RunError) -> Self {
         Self::Run(value)
     }
