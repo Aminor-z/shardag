@@ -12,8 +12,8 @@ pub mod task;
 
 pub use events::{EventBus, EventBusError, EventStore, SymbolHandle};
 pub use graph::{
-    Dag, DagBuilder, DagPruneReason, EventEmit, EventJoin, EventMode, GraphError, RangedScope,
-    TaskAccess, TaskPhase, WriteScope,
+    Dag, DagBuilder, DagParts, DagPruneReason, EventEmit, EventJoin, EventMode, GraphError,
+    RangedScope, TaskAccess, TaskPhase, WriteScope,
 };
 pub use modules::{DagModules, ModuleInfo, ModuleRegistry};
 pub use registry::{

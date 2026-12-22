@@ -32,7 +32,7 @@
 //! 到的分片数 epoch 必须与它观察到的 epoch 完全相等才执行，否则说明它是落后的
 //! 旁观者，直接跳过并重新读 epoch。
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -59,6 +59,16 @@ const PARTS_MASK: u64 = (1 << PARTS_BITS) - 1;
 /// 任何 worker 执行（`w < 0` 恒假）。
 const MAX_EPOCH: u64 = 1 << (64 - PARTS_BITS);
 
+#[repr(align(64))]
+struct Padded<T>(T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct Job {
     f: *const (dyn Fn(usize, usize) + Sync),
     stages: usize,
@@ -71,26 +81,29 @@ struct Shared {
     run_parts: AtomicU64,
     job: AtomicPtr<()>,
     /// 本次派发尚未完成的参与者数（含所有 stage）。
-    remaining: AtomicUsize,
+    remaining: Padded<AtomicUsize>,
     /// 屏障：已完成的 stage 次数（跨 worker 累计）。
-    barrier: AtomicUsize,
+    barrier: Padded<AtomicUsize>,
     /// 本次派发已中止（某个 stage body panic）：所有参与者都跳过剩余 stage，
     /// 只递减 `remaining`。下一次派发开始时清零。
-    aborted: AtomicBool,
+    aborted: Padded<AtomicBool>,
     /// 该 worker 的线程已经退出（正常停止或 panic）；`run` 据此拒绝无限等待。
     dead: Vec<AtomicBool>,
+    /// 快速哨兵：只有任一 worker 退出后才扫描 `dead[..]`。
+    any_dead: AtomicBool,
     /// 测试/故障注入：下一个循环让该 worker panic 退出。
     fault: Vec<AtomicBool>,
     stop: AtomicBool,
     panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// 条件变量等待者计数；只为「没有等待者时跳过 `notify_all`」而存在。
-    sleepers: Mutex<usize>,
+    sleepers: Padded<AtomicUsize>,
+    sleepers_lock: Mutex<()>,
     /// stage 屏障的等待锁；屏障等待必须**睡着等**，不能自旋 —— 阶段之间往往
     /// 有毫秒级的不平衡，早完成的 worker 自旋会和还在干活的 worker 抢核。
     stage: Mutex<()>,
     stage_cv: Condvar,
     /// 屏障等待者计数（只在 >0 时才需要 `notify_all`）。
-    stage_sleepers: AtomicUsize,
+    stage_sleepers: Padded<AtomicUsize>,
     /// 任务完成标志 + 条件变量：最后一个参与者置位并按需唤醒主线程。
     /// 只有「最后一个完成者」和「主线程」碰这把锁，不与 worker 数量成比例。
     done: Mutex<bool>,
@@ -161,17 +174,19 @@ impl ForkJoin {
             epoch: AtomicU64::new(0),
             run_parts: AtomicU64::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
-            remaining: AtomicUsize::new(0),
-            barrier: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
+            remaining: Padded(AtomicUsize::new(0)),
+            barrier: Padded(AtomicUsize::new(0)),
+            aborted: Padded(AtomicBool::new(false)),
             dead: (0..parts).map(|_| AtomicBool::new(false)).collect(),
+            any_dead: AtomicBool::new(false),
             fault: (0..parts).map(|_| AtomicBool::new(false)).collect(),
             stop: AtomicBool::new(false),
             panic: Mutex::new(None),
-            sleepers: Mutex::new(0),
+            sleepers: Padded(AtomicUsize::new(0)),
+            sleepers_lock: Mutex::new(()),
             stage: Mutex::new(()),
             stage_cv: Condvar::new(),
-            stage_sleepers: AtomicUsize::new(0),
+            stage_sleepers: Padded(AtomicUsize::new(0)),
             done: Mutex::new(false),
             finish: Condvar::new(),
             run_lock: Mutex::new(()),
@@ -189,10 +204,9 @@ impl ForkJoin {
                 Err(err) => {
                     shared.stop.store(true, Ordering::Release);
                     {
-                        let mut s = lock(&shared.sleepers);
-                        *s = 0;
+                        let _g = lock(&shared.sleepers_lock);
+                        shared.cv.notify_all();
                     }
-                    shared.cv.notify_all();
                     for handle in handles {
                         handle.thread().unpark();
                         let _ = handle.join();
@@ -219,17 +233,19 @@ impl ForkJoin {
             epoch: AtomicU64::new(0),
             run_parts: AtomicU64::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
-            remaining: AtomicUsize::new(0),
-            barrier: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
+            remaining: Padded(AtomicUsize::new(0)),
+            barrier: Padded(AtomicUsize::new(0)),
+            aborted: Padded(AtomicBool::new(false)),
             dead: Vec::new(),
+            any_dead: AtomicBool::new(false),
             fault: Vec::new(),
             stop: AtomicBool::new(false),
             panic: Mutex::new(None),
-            sleepers: Mutex::new(0),
+            sleepers: Padded(AtomicUsize::new(0)),
+            sleepers_lock: Mutex::new(()),
             stage: Mutex::new(()),
             stage_cv: Condvar::new(),
-            stage_sleepers: AtomicUsize::new(0),
+            stage_sleepers: Padded(AtomicUsize::new(0)),
             done: Mutex::new(false),
             finish: Condvar::new(),
             run_lock: Mutex::new(()),
@@ -382,13 +398,13 @@ impl ForkJoin {
             .store((epoch << PARTS_BITS) | parts as u64, Ordering::Release);
         // Release 发布：看到本 epoch 的 worker 一定能看到本次的 job / run_parts。
         self.shared.epoch.store(epoch, Ordering::Release);
-        // 一次 futex 唤醒所有睡着的 worker；没人睡就完全不进内核。
-        {
-            let mut sleepers = lock(&self.shared.sleepers);
-            if *sleepers > 0 {
-                *sleepers = 0;
-                self.shared.cv.notify_all();
-            }
+        // Dekker 屏障：防止「发布 epoch 与读取 sleepers」和「worker 递增 sleepers
+        // 与重读 epoch」同时重排导致丢唤醒。
+        fence(Ordering::SeqCst);
+        // 一次 futex 唤醒所有睡着的 worker；没人睡就完全不进内核也不拿锁。
+        if self.shared.sleepers.load(Ordering::Acquire) > 0 {
+            let _g = lock(&self.shared.sleepers_lock);
+            self.shared.cv.notify_all();
         }
         let mut spins = 0u32;
         let mut died: Option<usize> = None;
@@ -396,9 +412,10 @@ impl ForkJoin {
             if self.shared.remaining.load(Ordering::Acquire) == 0 {
                 break;
             }
-            // 死亡扫描不便宜（每个参与者一次原子读），只在每 512 次自旋
-            // 以及入睡前做，别把自旋预算耗在死亡检测上。
-            if spins % 512 == 0 || spins >= MAIN_SPIN {
+            // 死亡扫描不便宜（每个参与者一次原子读），先看 `any_dead` 快速位。
+            if self.shared.any_dead.load(Ordering::Relaxed)
+                && (spins % 512 == 0 || spins >= MAIN_SPIN)
+            {
                 let dead = (0..parts)
                     .filter(|w| self.shared.dead[*w].load(Ordering::Acquire))
                     .count();
@@ -434,15 +451,19 @@ impl ForkJoin {
             }
         }
         if let Some(worker) = died {
+            if self.shared.aborted.load(Ordering::Acquire) {
+                let payload = lock(&self.shared.panic).take();
+                if let Some(payload) = payload {
+                    resume_unwind(payload);
+                }
+            }
+            return Err(ForkJoinError::WorkerDied { worker, parts });
+        }
+        if self.shared.aborted.load(Ordering::Acquire) {
             let payload = lock(&self.shared.panic).take();
             if let Some(payload) = payload {
                 resume_unwind(payload);
             }
-            return Err(ForkJoinError::WorkerDied { worker, parts });
-        }
-        let payload = lock(&self.shared.panic).take();
-        if let Some(payload) = payload {
-            resume_unwind(payload);
         }
         Ok(())
     }
@@ -452,10 +473,9 @@ impl Drop for ForkJoin {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         {
-            let mut s = lock(&self.shared.sleepers);
-            *s = 0;
+            let _g = lock(&self.shared.sleepers_lock);
+            self.shared.cv.notify_all();
         }
-        self.shared.cv.notify_all();
         for h in self.handles.drain(..) {
             h.thread().unpark();
             let _ = h.join();
@@ -486,6 +506,7 @@ struct WorkerExit {
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         self.shared.dead[self.worker].store(true, Ordering::Release);
+        self.shared.any_dead.store(true, Ordering::Release);
     }
 }
 
@@ -512,7 +533,9 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
         if sh.barrier.load(Ordering::Acquire) >= target {
             return !sh.aborted.load(Ordering::Acquire);
         }
-        if (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire)) {
+        if (sh.any_dead.load(Ordering::Relaxed) || spins % 512 == 0)
+            && (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire))
+        {
             return false;
         }
         if spins < BARRIER_SPIN {
@@ -528,15 +551,26 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
             if sh.barrier.load(Ordering::Acquire) >= target {
                 return !sh.aborted.load(Ordering::Acquire);
             }
-            if (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire)) {
+            if sh.any_dead.load(Ordering::Relaxed)
+                && (0..parts).any(|w| sh.dead[w].load(Ordering::Acquire))
+            {
                 return false;
             }
-            sh.stage_sleepers.fetch_add(1, Ordering::SeqCst);
+            sh.stage_sleepers.fetch_add(1, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            if sh.aborted.load(Ordering::Acquire) {
+                sh.stage_sleepers.fetch_sub(1, Ordering::Release);
+                return false;
+            }
+            if sh.barrier.load(Ordering::Acquire) >= target {
+                sh.stage_sleepers.fetch_sub(1, Ordering::Release);
+                return !sh.aborted.load(Ordering::Acquire);
+            }
             let (next, _) = sh
                 .stage_cv
                 .wait_timeout(guard, PARK_SLICE)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sh.stage_sleepers.fetch_sub(1, Ordering::SeqCst);
+            sh.stage_sleepers.fetch_sub(1, Ordering::Release);
             guard = next;
         }
     }
@@ -548,9 +582,12 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
 /// worker 会各自抢一次屏障锁（实测这就是 w16 小任务反而变慢的主因）。
 fn barrier_release(sh: &Shared, parts: usize) {
     let count = sh.barrier.fetch_add(1, Ordering::AcqRel) + 1;
-    if count % parts == 0 && sh.stage_sleepers.load(Ordering::SeqCst) > 0 {
-        let _guard = lock(&sh.stage);
-        sh.stage_cv.notify_all();
+    if count % parts == 0 {
+        fence(Ordering::SeqCst);
+        if sh.stage_sleepers.load(Ordering::Acquire) > 0 {
+            let _guard = lock(&sh.stage);
+            sh.stage_cv.notify_all();
+        }
     }
 }
 
@@ -622,16 +659,16 @@ fn worker(w: usize, sh: Arc<Shared>) {
             spins += 1;
             std::hint::spin_loop();
         } else {
-            let mut sleepers = lock(&sh.sleepers);
+            let guard = lock(&sh.sleepers_lock);
+            sh.sleepers.fetch_add(1, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
             if sh.epoch.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
-                *sleepers += 1;
-                let (guard, _) = sh
+                let _ = sh
                     .cv
-                    .wait_timeout(sleepers, Duration::from_millis(2))
+                    .wait_timeout(guard, Duration::from_millis(2))
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                sleepers = guard;
-                *sleepers = sleepers.saturating_sub(1);
             }
+            sh.sleepers.fetch_sub(1, Ordering::Release);
         }
     }
 }

@@ -26,9 +26,18 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
   --claim:#99f6e4;--claim-line:#14b8a6;--dispatch:#bae6fd;--dispatch-line:#0ea5e9;
   --finalize:#fbcfe8;--finalize-line:#ec4899;--lease:#e9d5ff;--lease-line:#a855f7;
   --lockwait:#fecaca;--lockwait-line:#f87171;--jobhandoff:#c7d2fe;--jobhandoff-line:#6366f1;
-  --wake:#fde047;--wake-line:#eab308;--critical:#ef4444;--bar:#3b82f6;--dep:#94a3b8;
+  --wake:#fde047;--wake-line:#eab308;--critical:#dc2626;--bar:#2563eb;--dep:#94a3b8;
   --skipcheck:#fde68a;--skipcheck-line:#d97706;--computeprobe:#dbeafe;--computeprobe-line:#3b82f6;
   --scheduledout:#e2e8f0;--scheduledout-line:#94a3b8;
+  --compute-0:#0284c7;--compute-0-line:#0369a1;
+  --compute-1:#b45309;--compute-1-line:#92400e;
+  --caller:#15803d;--caller-line:#166534;
+  --ext-gpu:#7c3aed;--ext-gpu-line:#5b21b6;
+  --ext-disk:#0f766e;--ext-disk-line:#115e59;
+  --ext-net:#c2410c;--ext-net-line:#9a3412;
+  --ext-custom:#be185d;--ext-custom-line:#9d174d;
+  --ext-wake:#fde047;--ext-wake-line:#ca8a04;
+  --bar-label:#ffffff;
 }
 @media (prefers-color-scheme: dark){
   .timeline{
@@ -41,9 +50,18 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
     --claim:#0f3d3a;--claim-line:#2dd4bf;--dispatch:#0c3347;--dispatch-line:#38bdf8;
     --finalize:#4a1e35;--finalize-line:#f472b6;--lease:#3b1e57;--lease-line:#c084fc;
     --lockwait:#4a1a1a;--lockwait-line:#fb7185;--jobhandoff:#26295e;--jobhandoff-line:#818cf8;
-    --wake:#4a3a06;--wake-line:#facc15;--critical:#f87171;--bar:#60a5fa;--dep:#64748b;
+    --wake:#713f12;--wake-line:#facc15;--critical:#b91c1c;--bar:#1d4ed8;--dep:#64748b;
     --skipcheck:#5b3a08;--skipcheck-line:#f59e0b;--computeprobe:#1e3a5f;--computeprobe-line:#60a5fa;
     --scheduledout:#26313f;--scheduledout-line:#64748b;
+    --compute-0:#0369a1;--compute-0-line:#38bdf8;
+    --compute-1:#b45309;--compute-1-line:#fbbf24;
+    --caller:#15803d;--caller-line:#4ade80;
+    --ext-gpu:#6d28d9;--ext-gpu-line:#a78bfa;
+    --ext-disk:#0f766e;--ext-disk-line:#2dd4bf;
+    --ext-net:#c2410c;--ext-net-line:#fb923c;
+    --ext-custom:#9d174d;--ext-custom-line:#f472b6;
+    --ext-wake:#854d0e;--ext-wake-line:#facc15;
+    --bar-label:#f8fafc;
   }
 }
 .timeline text{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;fill:var(--ink)}
@@ -73,13 +91,18 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
 .timeline .grid{stroke:var(--grid);stroke-dasharray:2 3}
 .timeline .bar{fill:var(--bar);fill-opacity:.9}
 .timeline .critical{fill:var(--critical);fill-opacity:.95}
-.timeline .bar-label{fill:#ffffff;font-size:9px}
+.timeline .bar-label{fill:var(--bar-label);font-size:9px}
 .timeline .muted{fill:var(--muted);font-size:10px}
 .timeline .dep{fill:none;stroke:var(--dep);stroke-opacity:.55;stroke-width:1.2}
 .timeline .dep-critical{fill:none;stroke:var(--critical);stroke-opacity:.82;stroke-width:1.8}
-.timeline .compute-0{fill:#0ea5e9;fill-opacity:.78}
-.timeline .compute-1{fill:#f59e0b;fill-opacity:.78}
-.timeline .caller{fill:#22c55e;fill-opacity:.78}
+.timeline .compute-0{fill:var(--compute-0);fill-opacity:.92;stroke:var(--compute-0-line)}
+.timeline .compute-1{fill:var(--compute-1);fill-opacity:.92;stroke:var(--compute-1-line)}
+.timeline .caller{fill:var(--caller);fill-opacity:.92;stroke:var(--caller-line)}
+.timeline .ext-service-gpu{fill:var(--ext-gpu);fill-opacity:.92;stroke:var(--ext-gpu-line);stroke-width:1}
+.timeline .ext-service-disk{fill:var(--ext-disk);fill-opacity:.92;stroke:var(--ext-disk-line);stroke-width:1}
+.timeline .ext-service-net{fill:var(--ext-net);fill-opacity:.92;stroke:var(--ext-net-line);stroke-width:1}
+.timeline .ext-service-custom{fill:var(--ext-custom);fill-opacity:.92;stroke:var(--ext-custom-line);stroke-width:1}
+.timeline .ext-wake{fill:var(--ext-wake);fill-opacity:.8;stroke:var(--ext-wake-line);stroke-width:.8}
 .timeline .section{font-weight:600;font-size:12px;fill:var(--ink)}
 .timeline .legend-panel{fill:var(--panel);stroke:var(--panel-line);stroke-width:1}
 .timeline .legend-group{fill:var(--muted);font-size:9px;font-weight:600;letter-spacing:.08em}
@@ -120,15 +143,55 @@ pub(crate) fn short_label(name: &str, max_chars: usize) -> String {
     }
 }
 
-/// Format a duration for SVG labels and tooltips (`0.000ms`, `1.234ms`, or `12.345µs`).
+/// Format a duration for SVG labels and tooltips across `ns`, `µs`, `ms`, `s`, and `m s`.
 pub(crate) fn svg_time(duration: Duration) -> String {
     if duration.is_zero() {
-        "0.000ms".to_string()
-    } else if duration.as_millis() > 0 {
+        "0ms".to_string()
+    } else if duration.as_secs() >= 60 {
+        let total_secs = duration.as_secs();
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        let frac_ms = duration.subsec_millis();
+        if frac_ms == 0 {
+            format!("{mins}m {secs}s")
+        } else {
+            format!("{mins}m {secs}.{frac_ms:03}s")
+        }
+    } else if duration.as_secs() >= 1 {
+        format!("{:.3}s", duration.as_secs_f64())
+    } else if duration.as_millis() >= 1 {
         format!("{:.3}ms", duration.as_secs_f64() * 1000.0)
-    } else {
+    } else if duration.as_micros() >= 1 {
         format!("{:.3}µs", duration.as_secs_f64() * 1_000_000.0)
+    } else {
+        format!("{}ns", duration.as_nanos())
     }
+}
+
+/// Pick a clean round tick step (1, 2, or 5 × 10ⁿ ns) near `total / target_ticks`.
+pub(crate) fn nice_tick_step(total: Duration, target_ticks: usize) -> Duration {
+    let total_ns = total.as_nanos();
+    if total_ns == 0 || target_ticks == 0 {
+        return Duration::ZERO;
+    }
+    let raw = (total_ns as f64) / (target_ticks as f64);
+    if !raw.is_finite() || raw <= 1.0 {
+        return Duration::from_nanos(1);
+    }
+    let exp = raw.log10().floor();
+    let base = 10f64.powf(exp);
+    let frac = raw / base;
+    let nice = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let step_ns = (nice * base).round().max(1.0);
+    Duration::from_nanos(step_ns.min(u64::MAX as f64) as u64)
 }
 
 /// A single swatch + label entry in an SVG legend row.
@@ -137,22 +200,31 @@ pub(crate) struct LegendItem {
     pub label: &'static str,
     pub color: &'static str,
     pub stroke: Option<&'static str>,
+    /// Optional CSS class applied to the swatch so light/dark themes stay synchronized with bars.
+    pub class: Option<&'static str>,
 }
 
 /// Emit a horizontal legend row (wrapping to the next line when `width` is exceeded).
+///
+/// Returns the bottom `y` coordinate of the last rendered row so callers can size
+/// the surrounding legend panel dynamically without overlap.
 pub(crate) fn write_legend_row(
     svg: &mut String,
     x: f64,
     y: f64,
     width: f64,
     items: &[LegendItem],
-) {
+) -> f64 {
     const SWATCH_W: f64 = 14.0;
     const SWATCH_H: f64 = 9.0;
     const LABEL_OFFSET: f64 = 19.0;
     const CHAR_WIDTH: f64 = 5.8;
-    const ITEM_GAP: f64 = 20.0;
+    const ITEM_GAP: f64 = 18.0;
     const ROW_HEIGHT: f64 = 16.0;
+
+    if items.is_empty() {
+        return y;
+    }
 
     let mut cursor_x = x;
     let mut cursor_y = y;
@@ -166,28 +238,52 @@ pub(crate) fn write_legend_row(
         }
         let rect_y = cursor_y - 8.0;
         let escaped = xml_escape(item.label);
-        match item.stroke {
-            Some(stroke) => {
-                writeln!(
-                    svg,
-                    r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" stroke="{stroke}" class="legend-swatch"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
-                    item.color,
-                    cursor_x + LABEL_OFFSET,
-                )
-                .expect("string write");
+        if let Some(class) = item.class {
+            match item.stroke {
+                Some(stroke) => {
+                    writeln!(
+                        svg,
+                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" stroke="{stroke}" class="legend-swatch {class}"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
+                        item.color,
+                        cursor_x + LABEL_OFFSET,
+                    )
+                    .expect("string write");
+                }
+                None => {
+                    writeln!(
+                        svg,
+                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" class="legend-swatch {class}"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
+                        item.color,
+                        cursor_x + LABEL_OFFSET,
+                    )
+                    .expect("string write");
+                }
             }
-            None => {
-                writeln!(
-                    svg,
-                    r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" class="legend-swatch"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
-                    item.color,
-                    cursor_x + LABEL_OFFSET,
-                )
-                .expect("string write");
+        } else {
+            match item.stroke {
+                Some(stroke) => {
+                    writeln!(
+                        svg,
+                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" stroke="{stroke}" class="legend-swatch"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
+                        item.color,
+                        cursor_x + LABEL_OFFSET,
+                    )
+                    .expect("string write");
+                }
+                None => {
+                    writeln!(
+                        svg,
+                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" class="legend-swatch"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
+                        item.color,
+                        cursor_x + LABEL_OFFSET,
+                    )
+                    .expect("string write");
+                }
             }
         }
         cursor_x += item_width;
     }
+    cursor_y + 3.0
 }
 
 /// Return `(fill, stroke)` hex colors for a worker/compute/scheduler phase name.
@@ -216,5 +312,38 @@ pub(crate) fn phase_color(name: &str) -> (&'static str, &'static str) {
         "jobhandoff" | "job_handoff" | "handoff" => ("#c7d2fe", "#6366f1"),
         "wake" => ("#fde047", "#eab308"),
         _ => ("#e2e8f0", "#94a3b8"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_time_formats_all_scales() {
+        assert_eq!(svg_time(Duration::ZERO), "0ms");
+        assert_eq!(svg_time(Duration::from_nanos(500)), "500ns");
+        assert_eq!(svg_time(Duration::from_nanos(1_500)), "1.500µs");
+        assert_eq!(svg_time(Duration::from_micros(2_345)), "2.345ms");
+        assert_eq!(svg_time(Duration::from_millis(1_500)), "1.500s");
+        assert_eq!(svg_time(Duration::from_secs(65)), "1m 5s");
+        assert_eq!(svg_time(Duration::from_millis(65_250)), "1m 5.250s");
+    }
+
+    #[test]
+    fn nice_tick_step_chooses_round_steps() {
+        assert_eq!(nice_tick_step(Duration::ZERO, 10), Duration::ZERO);
+        assert_eq!(
+            nice_tick_step(Duration::from_millis(18), 10),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            nice_tick_step(Duration::from_millis(100), 10),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            nice_tick_step(Duration::from_micros(35), 10),
+            Duration::from_micros(5)
+        );
     }
 }

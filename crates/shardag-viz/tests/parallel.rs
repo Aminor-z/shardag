@@ -364,3 +364,95 @@ fn worker_coverage_folds_sub_epsilon_timestamp_gaps() {
     assert_eq!(stats.unaccounted_spans, 0);
     assert_eq!(stats.per_worker[0].unaccounted, Duration::ZERO);
 }
+
+#[test]
+fn parallel_stats_sweep_matches_timeline_idle_and_histogram() {
+    let timings = vec![
+        timing(0, 0, 0, 10),
+        timing(1, 1, 5, 10),
+        timing(2, 0, 20, 5),
+        timing(3, 1, 20, 10),
+        timing(4, 2, 22, 3),
+        timing(5, 0, 40, 0),
+    ];
+    let elapsed = Duration::from_millis(45);
+    let timeline = DagTimeline::from_timings(&timings, elapsed).expect("timeline");
+    let stats =
+        DagParallelStats::from_timings(&timings, &[0, 3], elapsed, 3, 3).expect("stats");
+    assert_eq!(stats.idle_time, timeline.idle_time());
+    assert_eq!(stats.longest_idle, timeline.longest_idle());
+    assert_eq!(
+        stats.concurrency_histogram,
+        timeline.concurrency_histogram()
+    );
+    assert_eq!(stats.concurrency_histogram_sum(), elapsed);
+}
+
+#[test]
+fn timeline_task_binary_search_and_sparse_ids_work() {
+    let timings = vec![
+        timing(100_000, 0, 0, 5),
+        timing(200_000, 1, 5, 10),
+        timing(100_000, 0, 10, 4),
+    ];
+    let timeline =
+        DagTimeline::from_timings(&timings, Duration::from_millis(15)).expect("timeline");
+    let t = timeline.task(100_000).expect("task");
+    assert_eq!(t.attempt, 1);
+    assert_eq!(t.attempts, 2);
+    assert_eq!(t.start, Duration::ZERO);
+    assert!(timeline.task(150_000).is_none());
+
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[100_000, 200_000],
+        Duration::from_millis(15),
+        2,
+        2,
+    )
+    .expect("stats");
+    assert_eq!(stats.critical_path, Duration::from_millis(14));
+}
+
+#[test]
+fn from_report_returns_some_for_external_only_run() {
+    use shardag_exec::{ExternalSpan, RunReport};
+    use shardag_graph::{DagBuilder, DeviceClass, output};
+    use shardag_plan::CompiledDag;
+    use shardag_exec::{DagRunner, RunOptions};
+
+    let mut builder = DagBuilder::new();
+    let a = builder.add("A", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::new(1).unwrap();
+    let mut report: RunReport = runner
+        .run_compiled_with(&compiled, RunOptions::default())
+        .expect("run");
+    assert!(report.timings.is_empty());
+    assert!(DagTimeline::from_report(&report).is_none());
+
+    report.external_spans.push(ExternalSpan {
+        task: a,
+        class: DeviceClass::Gpu,
+        submitted_at: Duration::from_millis(1),
+        started_at: Some(Duration::from_millis(2)),
+        completed_at: Duration::from_millis(6),
+        woken_at: Duration::from_millis(7),
+        succeeded: true,
+    });
+    let timeline = DagTimeline::from_report(&report).expect("external-only timeline");
+    assert_eq!(timeline.external_spans.len(), 1);
+    assert_eq!(timeline.elapsed, Duration::from_millis(7));
+    assert!(timeline.tasks.is_empty());
+}
+
+#[test]
+fn with_worker_spans_handles_sparse_worker_ids() {
+    let timings = vec![timing(0, 0, 0, 5), timing(1, 50, 5, 5)];
+    let timeline = DagTimeline::from_timings(&timings, Duration::from_millis(10))
+        .expect("timeline")
+        .with_worker_spans(&[]);
+    let workers: std::collections::BTreeSet<usize> =
+        timeline.worker_spans.iter().map(|s| s.worker).collect();
+    assert_eq!(workers.into_iter().collect::<Vec<_>>(), vec![0, 50]);
+}

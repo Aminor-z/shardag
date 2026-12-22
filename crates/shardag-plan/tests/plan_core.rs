@@ -191,3 +191,59 @@ fn dynamic_graphs_enforce_boundary_cache_conflict_quota_and_generations() {
     assert!(matches!(dyn_graphs.get(ha), Err(DynamicError::GraphClosed { .. })));
     assert!(Arc::ptr_eq(dyn_graphs.get(ha2).unwrap(), &g2));
 }
+
+#[test]
+fn from_dag_owned_matches_compile_and_exposes_precomputed_metadata() {
+    let mut b = DagBuilder::new();
+    b.set_auto_priority(true);
+    let a = b.add_with_resources("A", &[], &["r2", "r1"], |_| Ok(output(1u32)));
+    let c = b.add_with_skip("C", &[a], |_| Ok(output(2u32)), |_| false, || output(0u32));
+    b.emit_event(a, "ev", "k");
+    b.join_event(c, "ev", "k");
+
+    let dag = b.build().unwrap();
+    let borrowed = CompiledDag::compile(&dag);
+    let owned = CompiledDag::from_dag_owned(dag);
+
+    assert_eq!(owned.diagnostics(), borrowed.diagnostics());
+    assert_eq!(owned.levels(), borrowed.levels());
+    assert_eq!(owned.resource_names(), borrowed.resource_names());
+    assert_eq!(owned.task_resources(a), borrowed.task_resources(a));
+    assert_eq!(owned.plan().priorities(), borrowed.plan().priorities());
+    assert_eq!(owned.plan().priorities_arc().as_slice(), borrowed.plan().priorities());
+    assert_eq!(owned.plan().event_emits(), borrowed.plan().event_emits());
+    assert_eq!(owned.plan().event_emits_arc().as_slice(), borrowed.plan().event_emits());
+    assert_eq!(owned.plan().initial_indegree(), &[0, 1]);
+    assert!(owned.plan().has_events());
+    assert!(owned.plan().has_skip_policies());
+}
+
+#[test]
+fn dynamic_graphs_respect_activation_step_and_key_order_with_quota() {
+    let mut b = DagBuilder::new();
+    b.add("t", |_| Ok(output(1u32)));
+    let g = Arc::new(CompiledDag::from_dag_owned(b.build().unwrap()));
+
+    let mut dg = DynamicGraphs::new(4, 1).unwrap();
+    dg.begin_step(1);
+    dg.register(GraphKey::new("step1/b"), Arc::clone(&g), 1).unwrap();
+    dg.register(GraphKey::new("step2/a"), Arc::clone(&g), 2).unwrap();
+    dg.register(GraphKey::new("step1/a"), Arc::clone(&g), 1).unwrap();
+    dg.register(GraphKey::new("step0/z"), Arc::clone(&g), 0).unwrap();
+
+    // Due at step 1: step0/z, step1/a, step1/b; quota=1 activates step0/z, defers 2.
+    let act1 = dg.activate_due();
+    assert_eq!(act1.len(), 1);
+    assert_eq!(act1[0].0.as_str(), "step0/z");
+    assert_eq!(dg.deferred(), 2);
+    assert_eq!(dg.pending_count(), 3);
+    assert_eq!(dg.live_count(), 1);
+
+    // Step 2: due order is step1/a, step1/b, step2/a; quota=1 activates step1/a, defers 2.
+    dg.begin_step(2);
+    let act2 = dg.activate_due();
+    assert_eq!(act2[0].0.as_str(), "step1/a");
+    assert_eq!(dg.deferred(), 4);
+    assert_eq!(dg.pending_count(), 2);
+    assert_eq!(dg.live_count(), 2);
+}

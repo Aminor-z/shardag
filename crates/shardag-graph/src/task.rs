@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -76,6 +76,14 @@ impl ExternalSubmitRequest {
         Self {
             class,
             payload,
+            deadline: None,
+        }
+    }
+
+    pub fn typed<T: Send + Sync + 'static>(class: DeviceClass, payload: T) -> Self {
+        Self {
+            class,
+            payload: Arc::new(payload),
             deadline: None,
         }
     }
@@ -484,7 +492,7 @@ impl OutputKey {
 /// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing so runtime
 /// reads and writes use direct slice indexing instead of string maps.
 pub struct OutputLayout {
-    named: Vec<Option<BTreeMap<String, usize>>>,
+    named: Vec<Option<HashMap<String, usize>>>,
     id_slots: Vec<Option<OutputSlot>>,
     id_producers: Vec<Option<TaskId>>,
     named_count: usize,
@@ -535,19 +543,13 @@ impl OutputLayout {
         if name == DEFAULT_OUTPUT {
             unreachable!("default output does not belong in the named layer");
         }
-        if let Some(slot) = self
-            .named
-            .get(task)
-            .and_then(|map| map.as_ref())
-            .and_then(|map| map.get(name))
-        {
-            return *slot;
+        let map = self.named[task].get_or_insert_with(HashMap::new);
+        if let Some(&slot) = map.get(name) {
+            return slot;
         }
         let slot = self.named_count;
         self.named_count += 1;
-        self.named[task]
-            .get_or_insert_with(BTreeMap::new)
-            .insert(name.to_string(), slot);
+        map.insert(name.to_string(), slot);
         slot
     }
 
@@ -689,8 +691,12 @@ pub fn validate_task_outputs(
             )));
         }
     }
-    let mut seen = BTreeSet::new();
-    for (output_id, _) in values.id_pairs() {
+    let id_pairs = values.id_pairs();
+    let use_set = id_pairs.len() > 8;
+    let mut small = [0 as OutputId; 8];
+    let mut small_len = 0usize;
+    let mut large = BTreeSet::new();
+    for (output_id, _) in id_pairs {
         if !layout.knows_id(*output_id) {
             return Err(TaskError::new(format!("unknown output id {output_id}")));
         }
@@ -702,7 +708,16 @@ pub fn validate_task_outputs(
             }
             _ => {}
         }
-        if !seen.insert(*output_id) {
+        let duplicate = if use_set {
+            !large.insert(*output_id)
+        } else if small[..small_len].contains(output_id) {
+            true
+        } else {
+            small[small_len] = *output_id;
+            small_len += 1;
+            false
+        };
+        if duplicate {
             return Err(TaskError::new(format!(
                 "task {task} wrote output {output_id} more than once"
             )));

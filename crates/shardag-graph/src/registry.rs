@@ -1649,6 +1649,10 @@ impl DagRegistry {
         &self.names
     }
 
+    pub fn task_key(&self, task: TaskId) -> Option<&str> {
+        self.builder.task_key(task)
+    }
+
     pub fn task_count(&self) -> usize {
         self.builder.len()
     }

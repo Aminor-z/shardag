@@ -138,3 +138,31 @@ fn profile_aggregates_named_shard_groups() {
     assert!(group.mean() > Duration::ZERO);
     assert!(snapshot.group("missing").is_none());
 }
+
+#[test]
+fn profile_reset_clears_stats_and_percentiles_remain_exact() {
+    let mut builder = DagBuilder::new();
+    builder.add("A", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::profiled(1).unwrap();
+    let options = RunOptions {
+        collect_timings: true,
+        ..RunOptions::default()
+    };
+    let mut profile = DagProfile::new(&compiled, 16);
+    for _ in 0..5 {
+        let report = runner.run_compiled_with(&compiled, options.clone()).unwrap();
+        profile.record(&report);
+    }
+    let snap = profile.snapshot();
+    assert_eq!(snap.nodes[0].runs, 5);
+    assert!(snap.nodes[0].p50 <= snap.nodes[0].p99);
+    assert!(snap.nodes[0].p99 <= snap.nodes[0].max);
+
+    profile.reset();
+    assert_eq!(profile.runs(), 0);
+    let empty = profile.snapshot();
+    assert_eq!(empty.nodes[0].runs, 0);
+    assert_eq!(empty.nodes[0].p50, Duration::ZERO);
+    assert_eq!(empty.nodes[0].p99, Duration::ZERO);
+}

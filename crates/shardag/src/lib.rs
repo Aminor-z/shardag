@@ -49,10 +49,12 @@ pub use shardag_exec::{
 // Layer 4: shardag-viz (optional, default-enabled)
 #[cfg(feature = "viz")]
 pub use shardag_viz::parallel::{
-    ComputeParentStats, DagParallelProfile, DagParallelSnapshot, DagParallelStats, DagTimeline,
-    ExternalClassStats, ExternalTraceStats, summarize_compute_trace,
+    ComputeParentStats, DagParallelProfile, DagParallelSample, DagParallelSnapshot,
+    DagParallelStats, DagTimeline, DagTimelineSegment, DagTimelineTask, DagWorkerStat,
+    ExternalClassStats, ExternalTraceStats, WorkerTraceStats, WorkerTraceWorkerStat,
+    summarize_compute_trace,
 };
 #[cfg(feature = "viz")]
 pub use shardag_viz::profile::{DagGroupStats, DagNodeStats, DagProfile, DagProfileSnapshot};
 #[cfg(feature = "viz")]
-pub use shardag_viz::svg::{SvgOptions, render_timeline_svg};
+pub use shardag_viz::svg::{SvgOptions, render_run_svg, render_timeline_svg};

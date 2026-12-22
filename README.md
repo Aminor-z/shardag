@@ -13,11 +13,11 @@ Pure-`std`, zero-dependency, deterministic sharded DAG execution engine for Rust
                 └────────────┬────────────┘
          ┌───────────┬───────┴────────┬───────────┐
          ▼           ▼                ▼           ▼
-  shardag-graph  shardag-plan   shardag-exec  shardag-viz (opt)
-  - DAG / tasks  - CompiledDag  - DagRunner   - DagProfile
-  - sharding     - diagnostics  - ComputeExec - DagParallelStats
-  - stage plan   - DynamicGraph - hetero I/O  - DagTimeline
-  - EventBus                    - ForkJoin    - 3-lane Gantt SVG
+  shardag-graph  shardag-plan    shardag-exec  shardag-viz (opt)
+  - DAG / tasks  - CompiledDag   - DagRunner   - DagProfile
+  - sharding     - diagnostics   - ComputeExec - DagParallelStats
+  - stage plan   - DynamicGraphs - hetero I/O  - DagTimeline
+  - EventBus                     - ForkJoin    - 3-lane Gantt SVG
 ```
 
 ## Key Features
@@ -52,6 +52,25 @@ fn main() -> Result<(), DagError> {
     let run = graph.compile_run::<u32>(2, Output::new(out))?;
     assert_eq!(run.run(5)?, 30);
     Ok(())
+}
+```
+
+### Profiling & Gantt SVG Export
+
+```rust
+use shardag::prelude::*;
+
+fn export_profiled_svg(graph: DagGraph<()>) -> Result<Option<String>, DagError> {
+    let compiled = graph.compile_profiled(4)?;
+    let report = compiled
+        .runner()
+        .run_compiled_with(compiled.dag(), RunOptions::profiled())?;
+    Ok(render_run_svg(
+        &report,
+        compiled.dag(),
+        Vec::new(),
+        Some("shardag timeline"),
+    ))
 }
 ```
 

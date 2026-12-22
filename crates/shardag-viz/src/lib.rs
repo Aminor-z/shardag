@@ -12,4 +12,4 @@ pub use parallel::{
     summarize_compute_trace,
 };
 pub use profile::{DagGroupStats, DagNodeStats, DagProfile, DagProfileSnapshot};
-pub use svg::{SvgOptions, render_timeline_svg};
+pub use svg::{SvgOptions, render_run_svg, render_timeline_svg};

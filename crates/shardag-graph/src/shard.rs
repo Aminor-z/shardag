@@ -65,17 +65,28 @@ impl ShardLayout {
 
     /// Return the stable range for `index`, or `None` for an out-of-range shard.
     pub fn range(&self, index: u32) -> Option<ShardRange> {
-        if index >= self.shard_count() {
+        let start = index.checked_mul(self.shard_len)?;
+        if start >= self.total {
             return None;
         }
-        let start = index.saturating_mul(self.shard_len);
         let end = start.saturating_add(self.shard_len).min(self.total);
         Some(ShardRange { index, start, end })
     }
 
     /// Iterate all ranges in stable order.
     pub fn ranges(&self) -> impl Iterator<Item = ShardRange> + '_ {
-        (0..self.shard_count()).filter_map(move |index| self.range(index))
+        let mut index = 0u32;
+        let mut start = 0u32;
+        std::iter::from_fn(move || {
+            if start >= self.total {
+                return None;
+            }
+            let end = start.saturating_add(self.shard_len).min(self.total);
+            let range = ShardRange { index, start, end };
+            index += 1;
+            start = end;
+            Some(range)
+        })
     }
 }
 
@@ -246,18 +257,22 @@ impl ShardCursor {
     }
 }
 
+#[repr(align(64))]
+#[derive(Debug)]
+struct Padded<T>(T);
+
 /// Shared, resettable shard claimer for a group of long-lived work tasks.
 #[derive(Debug)]
 pub struct ShardClaimer {
     spec: AtomicU64,
-    next: AtomicU64,
+    next: Padded<AtomicU64>,
 }
 
 impl ShardClaimer {
     pub fn new(spec: ShardLayout) -> Self {
         Self {
             spec: AtomicU64::new(Self::pack(spec)),
-            next: AtomicU64::new(0),
+            next: Padded(AtomicU64::new(0)),
         }
     }
 
@@ -276,13 +291,13 @@ impl ShardClaimer {
     /// Install a new layout and restart the claim sequence at a step boundary.
     pub fn reset(&self, spec: ShardLayout) {
         self.spec.store(Self::pack(spec), Ordering::Relaxed);
-        self.next.store(0, Ordering::Relaxed);
+        self.next.0.store(0, Ordering::Relaxed);
     }
 
     /// Claim the next shard. `None` means every shard has been claimed.
     pub fn claim(&self) -> Option<ShardRange> {
         let spec = self.spec();
-        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        let index = self.next.0.fetch_add(1, Ordering::Relaxed);
         if index > u64::from(u32::MAX) {
             return None;
         }

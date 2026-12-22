@@ -5,14 +5,16 @@
 //! Everything in this module is derived from existing [`TaskTiming`],
 //! [`WorkerSpan`], [`ComputeSpan`], and [`ExternalSpan`] records. No timer or
 //! counter is added to the `Fast` execution path. [`DagParallelStats::from_report`]
-//! and [`DagTimeline::from_report`] return `None` for a `Fast` run (empty
-//! timings), so callers can keep the "statistics disabled" state explicit.
+//! [`DagTimeline::from_report`] return `None` for a `Fast` run (when timings,
+//! worker spans, and external spans are all empty), so callers can keep the
+//! "statistics disabled" state explicit.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use shardag_exec::{ComputeSpan, ExternalSpan, RunReport, TaskTiming, WorkerPhase, WorkerSpan};
 use shardag_graph::{DeviceClass, TaskId};
+use shardag_plan::CompiledDag;
 
 /// Per-outer-task summary of `ComputeExecutor` shard spans.
 ///
@@ -290,19 +292,7 @@ impl DagParallelStats {
             ratio(extra, ideal_extra).clamp(0.0, 1.0)
         };
 
-        let timeline = DagTimeline::from_timings(timings, elapsed);
-        let idle_time = timeline
-            .as_ref()
-            .map(DagTimeline::idle_time)
-            .unwrap_or_default();
-        let longest_idle = timeline
-            .as_ref()
-            .map(DagTimeline::longest_idle)
-            .unwrap_or_default();
-        let concurrency_histogram = timeline
-            .as_ref()
-            .map(DagTimeline::concurrency_histogram)
-            .unwrap_or_default();
+        let (idle_time, longest_idle, concurrency_histogram) = concurrency_sweep(timings, elapsed);
         let scheduler_idle_capacity = mul_duration(idle_time, workers);
         let low_parallelism_capacity = capacity
             .saturating_sub(busy)
@@ -472,11 +462,42 @@ pub struct DagTimeline {
 
 impl DagTimeline {
     /// Build an ID-only timeline from a `Profiled` report.
+    ///
+    /// Returns `Some` whenever any of `report.timings`, `report.worker_spans`,
+    /// or `report.external_spans` is non-empty.
     pub fn from_report(report: &RunReport) -> Option<Self> {
-        Self::from_timings(&report.timings, report.elapsed).map(|timeline| {
-            timeline
-                .with_worker_spans(&report.worker_spans)
-                .with_external_spans(&report.external_spans)
+        if report.timings.is_empty()
+            && report.worker_spans.is_empty()
+            && report.external_spans.is_empty()
+        {
+            return None;
+        }
+        let base = Self::from_timings(&report.timings, report.elapsed).unwrap_or(Self {
+            elapsed: report.elapsed,
+            tasks: Vec::new(),
+            segments: Vec::new(),
+            worker_spans: Vec::new(),
+            external_spans: Vec::new(),
+        });
+        Some(
+            base.with_worker_spans(&report.worker_spans)
+                .with_external_spans(&report.external_spans),
+        )
+    }
+
+    /// Build a timeline with task names populated from `dag`.
+    pub fn from_report_for_dag(report: &RunReport, dag: &CompiledDag) -> Option<Self> {
+        Self::from_report_with_names(report, |id| {
+            if id < dag.len() {
+                let name = dag.name(id);
+                if !name.is_empty() {
+                    name
+                } else {
+                    dag.task_key(id)
+                }
+            } else {
+                ""
+            }
         })
     }
 
@@ -486,7 +507,8 @@ impl DagTimeline {
     /// wider gaps are classified from the surrounding phase and only genuinely
     /// unexplained scheduler holes remain `Unaccounted`.
     pub fn with_worker_spans(mut self, worker_spans: &[WorkerSpan]) -> Self {
-        let mut spans = worker_spans.to_vec();
+        let mut spans = Vec::with_capacity(worker_spans.len() + self.tasks.len());
+        spans.extend_from_slice(worker_spans);
         for task in &self.tasks {
             if task.end <= task.start {
                 continue;
@@ -498,17 +520,25 @@ impl DagTimeline {
                 end: task.end,
             });
         }
-        let max_worker = spans.iter().map(|span| span.worker).max().unwrap_or(0);
-        let mut covered: Vec<WorkerSpan> = Vec::with_capacity(spans.len() + max_worker + 1);
-        for worker in 0..=max_worker {
-            let mut intervals: Vec<&WorkerSpan> = spans
-                .iter()
-                .filter(|span| span.worker == worker && span.end > span.start)
-                .collect();
-            intervals.sort_by_key(|span| (span.start, span.end));
+        if spans.is_empty() {
+            self.worker_spans.clear();
+            return self;
+        }
+        spans.sort_unstable_by_key(|span| (span.worker, span.start, span.end));
+        let mut gaps: Vec<WorkerSpan> = Vec::new();
+        let mut group_start = 0;
+        while group_start < spans.len() {
+            let worker = spans[group_start].worker;
+            let mut group_end = group_start + 1;
+            while group_end < spans.len() && spans[group_end].worker == worker {
+                group_end += 1;
+            }
             let mut cursor = Duration::ZERO;
             let mut last_phase: Option<WorkerPhase> = None;
-            for span in intervals {
+            for span in &spans[group_start..group_end] {
+                if span.end <= span.start {
+                    continue;
+                }
                 let gap = span.start.saturating_sub(cursor);
                 if gap > TRACE_GAP_EPSILON {
                     let phase = match last_phase {
@@ -523,7 +553,7 @@ impl DagTimeline {
                         _ => WorkerPhase::Unaccounted,
                     };
                     if gap > Duration::ZERO {
-                        covered.push(WorkerSpan {
+                        gaps.push(WorkerSpan {
                             worker,
                             phase,
                             start: cursor,
@@ -551,7 +581,7 @@ impl DagTimeline {
                     _ => WorkerPhase::JobHandoff,
                 };
                 if tail > Duration::ZERO {
-                    covered.push(WorkerSpan {
+                    gaps.push(WorkerSpan {
                         worker,
                         phase,
                         start: cursor,
@@ -559,14 +589,24 @@ impl DagTimeline {
                     });
                 }
             }
+            group_start = group_end;
         }
-        covered.extend(spans);
-        covered.sort_by(|a, b| {
-            a.worker
-                .cmp(&b.worker)
-                .then(a.start.cmp(&b.start))
-                .then(a.end.cmp(&b.end))
-        });
+        let mut covered = Vec::with_capacity(spans.len() + gaps.len());
+        let mut i = 0;
+        let mut j = 0;
+        while i < spans.len() && j < gaps.len() {
+            let a = (spans[i].worker, spans[i].start, spans[i].end);
+            let b = (gaps[j].worker, gaps[j].start, gaps[j].end);
+            if a <= b {
+                covered.push(spans[i].clone());
+                i += 1;
+            } else {
+                covered.push(gaps[j].clone());
+                j += 1;
+            }
+        }
+        covered.extend(spans.into_iter().skip(i));
+        covered.extend(gaps.into_iter().skip(j));
         self.worker_spans = covered;
         self
     }
@@ -631,17 +671,19 @@ impl DagTimeline {
     }
 
     /// Build a timeline and attach task names resolved by `name`.
-    pub fn from_report_with_names<F>(report: &RunReport, mut name: F) -> Option<Self>
+    pub fn from_report_with_names<F, S>(report: &RunReport, mut name: F) -> Option<Self>
     where
-        F: FnMut(TaskId) -> String,
+        F: FnMut(TaskId) -> S,
+        S: AsRef<str>,
     {
         let mut timeline = Self::from_report(report)?;
         for task in &mut timeline.tasks {
             let resolved = name(task.id);
-            task.name = Some(if resolved.is_empty() {
+            let s = resolved.as_ref();
+            task.name = Some(if s.is_empty() {
                 format!("task#{}", task.id)
             } else {
-                resolved
+                s.to_string()
             });
         }
         Some(timeline)
@@ -668,22 +710,21 @@ impl DagTimeline {
                 }
             })
             .collect();
-        let mut attempts_by_id: HashMap<TaskId, Vec<(Duration, usize)>> = HashMap::new();
-        for (index, task) in tasks.iter().enumerate() {
-            attempts_by_id
-                .entry(task.id)
-                .or_default()
-                .push((task.start, index));
-        }
-        for records in attempts_by_id.values_mut() {
-            records.sort_unstable();
-            let total = records.len() as u32;
-            for (ordinal, &(_, index)) in records.iter().enumerate() {
-                tasks[index].attempt = ordinal as u32 + 1;
-                tasks[index].attempts = total;
+        tasks.sort_unstable_by_key(|task| (task.id, task.start, task.end, task.worker));
+        let mut run_start = 0;
+        while run_start < tasks.len() {
+            let id = tasks[run_start].id;
+            let mut run_end = run_start + 1;
+            while run_end < tasks.len() && tasks[run_end].id == id {
+                run_end += 1;
             }
+            let total = (run_end - run_start) as u32;
+            for (ordinal, task) in tasks[run_start..run_end].iter_mut().enumerate() {
+                task.attempt = ordinal as u32 + 1;
+                task.attempts = total;
+            }
+            run_start = run_end;
         }
-        tasks.sort_by_key(|task| task.id);
 
         let mut events = Vec::with_capacity(tasks.len() * 2);
         for (index, task) in tasks.iter().enumerate() {
@@ -701,10 +742,11 @@ impl DagTimeline {
                 task: index,
             });
         }
-        events.sort_by(|a, b| {
+        events.sort_unstable_by(|a, b| {
             a.at.cmp(&b.at)
                 .then_with(|| b.is_end.cmp(&a.is_end))
                 .then_with(|| tasks[a.task].id.cmp(&tasks[b.task].id))
+                .then_with(|| a.task.cmp(&b.task))
         });
 
         let span = tasks.iter().fold(elapsed, |span, task| span.max(task.end));
@@ -766,9 +808,10 @@ impl DagTimeline {
             .map_or(&[], |segment| segment.active_workers.as_slice())
     }
 
-    /// Look up a task record by id.
+    /// Look up the first task record by id using binary search over sorted tasks.
     pub fn task(&self, id: TaskId) -> Option<&DagTimelineTask> {
-        self.tasks.iter().find(|task| task.id == id)
+        let index = self.tasks.partition_point(|task| task.id < id);
+        self.tasks.get(index).filter(|task| task.id == id)
     }
 
     /// Maximum number of tasks active at once.
@@ -874,32 +917,23 @@ impl DagTimeline {
 
     /// Time spent at each exact concurrency level, sorted by level.
     pub fn concurrency_histogram(&self) -> Vec<(usize, Duration)> {
-        let mut histogram: Vec<(usize, Duration)> = Vec::new();
+        let mut counts: Vec<Duration> = Vec::new();
         for segment in &self.segments {
             let duration = segment.end.saturating_sub(segment.start);
             if duration.is_zero() {
                 continue;
             }
-            if let Some(last) = histogram.last_mut()
-                && last.0 == segment.active.len()
-            {
-                last.1 = last.1.saturating_add(duration);
-                continue;
+            let level = segment.active.len();
+            if counts.len() <= level {
+                counts.resize(level + 1, Duration::ZERO);
             }
-            histogram.push((segment.active.len(), duration));
+            counts[level] = counts[level].saturating_add(duration);
         }
-        histogram.sort_by_key(|(level, _)| *level);
-        let mut merged: Vec<(usize, Duration)> = Vec::with_capacity(histogram.len());
-        for (level, duration) in histogram {
-            if let Some(last) = merged.last_mut()
-                && last.0 == level
-            {
-                last.1 = last.1.saturating_add(duration);
-                continue;
-            }
-            merged.push((level, duration));
-        }
-        merged
+        counts
+            .into_iter()
+            .enumerate()
+            .filter(|(_, duration)| !duration.is_zero())
+            .collect()
     }
 
     /// Human-readable active task names at `at`; unnamed tasks use `"task"`.
@@ -1032,6 +1066,10 @@ impl DagParallelProfile {
     }
 
     /// Record already-computed stats. Useful for deterministic tests.
+    ///
+    /// Note: if `stats.workers` differs from the previously recorded worker count,
+    /// all accumulated totals, per-worker counters, histograms, and samples are
+    /// automatically reset so metrics from incompatible pool sizes are never mixed.
     pub fn record_stats(&mut self, stats: &DagParallelStats) {
         if self.runs == 0 || self.workers != stats.workers {
             self.workers = stats.workers;
@@ -1115,6 +1153,12 @@ impl DagParallelProfile {
             critical_utilization.push(sample.critical_path_utilization);
             max_concurrency = max_concurrency.max(sample.max_concurrency);
         }
+        worker_utilization.sort_unstable_by(f32::total_cmp);
+        critical_utilization.sort_unstable_by(f32::total_cmp);
+        let p50_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.50);
+        let p99_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.99);
+        let p50_critical_path_utilization = sorted_percentile_f32(&critical_utilization, 0.50);
+        let p99_critical_path_utilization = sorted_percentile_f32(&critical_utilization, 0.99);
         let per_worker = (0..self.workers)
             .map(|worker| DagWorkerStat {
                 worker,
@@ -1154,10 +1198,10 @@ impl DagParallelProfile {
                 .clamp(0.0, 1.0)
             },
             max_concurrency,
-            p50_worker_utilization: percentile_f32(&mut worker_utilization.clone(), 0.50),
-            p99_worker_utilization: percentile_f32(&mut worker_utilization, 0.99),
-            p50_critical_path_utilization: percentile_f32(&mut critical_utilization.clone(), 0.50),
-            p99_critical_path_utilization: percentile_f32(&mut critical_utilization, 0.99),
+            p50_worker_utilization,
+            p99_worker_utilization,
+            p50_critical_path_utilization,
+            p99_critical_path_utilization,
             total_idle_time: self.total_idle_time,
             total_scheduler_idle_capacity: self.total_scheduler_idle_capacity,
             total_low_parallelism_capacity: self.total_low_parallelism_capacity,
@@ -1217,22 +1261,109 @@ pub struct DagParallelSnapshot {
     pub per_worker: Vec<DagWorkerStat>,
 }
 
+fn concurrency_sweep(
+    timings: &[TaskTiming],
+    elapsed: Duration,
+) -> (Duration, Duration, Vec<(usize, Duration)>) {
+    let mut events: Vec<(Duration, i8)> = Vec::with_capacity(timings.len() * 2);
+    let mut span = elapsed;
+    for timing in timings {
+        let start = timing.started_at;
+        let end = start.saturating_add(timing.duration);
+        span = span.max(end);
+        if end > start {
+            events.push((start, 1));
+            events.push((end, -1));
+        }
+    }
+    // End (-1) sorts before start (+1) at equal timestamps, matching half-open [start, end).
+    events.sort_unstable();
+
+    let mut active = 0usize;
+    let mut previous = Duration::ZERO;
+    let mut idle_time = Duration::ZERO;
+    let mut longest_idle = Duration::ZERO;
+    let mut current_idle = Duration::ZERO;
+    let mut counts: Vec<Duration> = Vec::new();
+
+    let mut index = 0;
+    while index < events.len() {
+        let at = events[index].0;
+        if at > previous {
+            let duration = at.saturating_sub(previous);
+            if counts.len() <= active {
+                counts.resize(active + 1, Duration::ZERO);
+            }
+            counts[active] = counts[active].saturating_add(duration);
+            if active == 0 {
+                idle_time = idle_time.saturating_add(duration);
+                current_idle = current_idle.saturating_add(duration);
+                longest_idle = longest_idle.max(current_idle);
+            } else {
+                current_idle = Duration::ZERO;
+            }
+        }
+        while index < events.len() && events[index].0 == at {
+            if events[index].1 < 0 {
+                active = active.saturating_sub(1);
+            } else {
+                active += 1;
+            }
+            index += 1;
+        }
+        previous = at;
+    }
+    if previous < span {
+        let duration = span.saturating_sub(previous);
+        if counts.len() <= active {
+            counts.resize(active + 1, Duration::ZERO);
+        }
+        counts[active] = counts[active].saturating_add(duration);
+        if active == 0 {
+            idle_time = idle_time.saturating_add(duration);
+            current_idle = current_idle.saturating_add(duration);
+            longest_idle = longest_idle.max(current_idle);
+        }
+    }
+
+    let histogram = counts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, duration)| !duration.is_zero())
+        .collect();
+    (idle_time, longest_idle, histogram)
+}
+
 fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> Duration {
     if critical_path.is_empty() {
         return Duration::ZERO;
     }
     let max_id = timings.iter().map(|timing| timing.id).max().unwrap_or(0);
-    let mut durations = vec![Duration::ZERO; max_id + 1];
-    for timing in timings {
-        durations[timing.id] = timing.duration;
-    }
-    critical_path
+    let total_busy = timings
         .iter()
-        .filter_map(|id| durations.get(*id).copied())
-        .fold(Duration::ZERO, Duration::saturating_add)
-        .min(timings.iter().fold(Duration::ZERO, |total, timing| {
+        .fold(Duration::ZERO, |total, timing| {
             total.saturating_add(timing.duration)
-        }))
+        });
+    let raw = if max_id > timings.len().saturating_mul(4) {
+        let mut durations = HashMap::with_capacity(timings.len());
+        for timing in timings {
+            durations.insert(timing.id, timing.duration);
+        }
+        critical_path
+            .iter()
+            .filter_map(|id| durations.get(id).copied())
+            .fold(Duration::ZERO, Duration::saturating_add)
+    } else {
+        let mut durations = vec![Duration::ZERO; max_id + 1];
+        for timing in timings {
+            durations[timing.id] = timing.duration;
+        }
+        critical_path
+            .iter()
+            .filter_map(|id| durations.get(*id).copied())
+            .fold(Duration::ZERO, Duration::saturating_add)
+    };
+    raw.min(total_busy)
 }
 
 fn ratio(value: Duration, total: Duration) -> f32 {
@@ -1262,11 +1393,10 @@ fn mul_duration(value: Duration, factor: usize) -> Duration {
     Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
 }
 
-fn percentile_f32(values: &mut [f32], percentile: f32) -> f32 {
+fn sorted_percentile_f32(values: &[f32], percentile: f32) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.total_cmp(b));
     let index = ((values.len() - 1) as f32 * percentile).round() as usize;
     values[index.min(values.len() - 1)]
 }

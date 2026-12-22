@@ -2,14 +2,16 @@
 //! heterogeneous external device/IO nodes without blocking CPU workers.
 
 use std::any::Any;
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use shardag_graph::{
-    Dag, DeviceClass, EventStore, ExecKind, OutputSlot, OutputStore, PruneReason, TaskContext,
-    TaskContinuation, TaskError, TaskId, TaskOutputs, TaskResult, validate_and_record_outputs,
+    Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PruneReason, TaskContext,
+    TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
+    validate_task_outputs,
 };
 use shardag_plan::{CompiledDag, CompiledPlan};
 
@@ -21,6 +23,8 @@ use crate::report::{
     ExternalSpan, Failure, PrunedTask, RunError, RunReport, SkipReason, SkippedTask, TaskTiming,
     WorkerPhase, WorkerSpan,
 };
+
+type PoolSpanBuffer = Mutex<Vec<(Instant, Instant, WorkerPhase)>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DagRunnerError {
@@ -108,6 +112,16 @@ impl RunOptions {
             ..RunOptions::default()
         }
     }
+
+    pub fn profiled() -> Self {
+        RunOptions {
+            collect_timings: true,
+            collect_worker_trace: true,
+            failure_policy: FailurePolicy::AbortRun,
+            env: None,
+            order_shim: None,
+        }
+    }
 }
 
 pub struct DagRunner {
@@ -116,6 +130,8 @@ pub struct DagRunner {
     shared: Arc<PoolShared>,
     run_lock: Mutex<()>,
     handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    scratch: Mutex<Option<RuntimeScratch>>,
+    empty_events: Arc<Mutex<EventStore>>,
 }
 
 struct PriorityHint {
@@ -126,6 +142,10 @@ struct PriorityHint {
 struct PoolShared {
     state: Mutex<PoolState>,
     cv: Condvar,
+    /// Number of workers currently blocked in `cv.wait`.
+    pool_waiters: AtomicUsize,
+    /// Fast flag avoiding `compute.read()` when no compute executor is attached.
+    has_compute: AtomicBool,
     /// Unified CPU plane: optional lane-only [`ComputeExecutor`] whose shards
     /// are executed by idle DAG workers.
     compute: RwLock<Option<Arc<ComputeExecutor>>>,
@@ -134,10 +154,10 @@ struct PoolShared {
     /// Previous `Profiled` run's weighted bottom-level priority hint, keyed by
     /// `Arc<CompiledPlan>` identity.
     hint: Mutex<Option<PriorityHint>>,
-    /// Set when the current job requested scheduler tracing.
+    /// Set when the current `Profiled` job requested scheduler tracing.
     trace_workers: AtomicBool,
-    /// Parked/compute intervals recorded while workers are between jobs.
-    pool_spans: Arc<Mutex<Vec<(usize, Instant, Instant, WorkerPhase)>>>,
+    /// Per-worker parked/compute intervals recorded while workers are between jobs.
+    pool_spans: Arc<Vec<PoolSpanBuffer>>,
     /// Currently published job (weak handle used by compute wake hook).
     active_job: Mutex<Option<Weak<Job>>>,
     /// Number of workers holding an `Arc<Job>` lease.
@@ -177,12 +197,27 @@ struct PoolState {
 }
 
 struct InFlightExternal {
+    request_id: u64,
     task: TaskId,
     class: DeviceClass,
     generation: u32,
     submit_worker: usize,
-    submitted_at: Instant,
+    submitted_at: Option<Instant>,
     deadline: Option<Instant>,
+}
+
+struct RuntimeScratch {
+    indegree: Vec<u32>,
+    ready: Vec<VecDeque<TaskId>>,
+    blocked: Vec<VecDeque<TaskId>>,
+    resource_owner: Vec<Option<TaskId>>,
+    default_consumer_counts: Vec<u32>,
+    named_consumer_counts: Vec<u32>,
+    state: Vec<TaskState>,
+    continuations: Vec<Option<TaskContinuation>>,
+    in_flight_external: Vec<Option<InFlightExternal>>,
+    free_external: Vec<u32>,
+    external_deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
 }
 
 struct Job {
@@ -195,8 +230,8 @@ struct Job {
     start: Instant,
     /// Per-worker trace buffers (avoids cross-worker mutex contention).
     worker_spans: Vec<Mutex<Vec<WorkerSpan>>>,
-    /// Pool-level parked/compute intervals shared with workers outside `work_job`.
-    pool_spans: Arc<Mutex<Vec<(usize, Instant, Instant, WorkerPhase)>>>,
+    /// Per-worker pool-level parked/compute intervals shared with workers outside `work_job`.
+    pool_spans: Arc<Vec<PoolSpanBuffer>>,
     done: (Mutex<bool>, Condvar),
 }
 
@@ -210,20 +245,107 @@ impl Job {
         preempt: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         priority_hints: Option<Arc<Vec<u8>>>,
-        pool_spans: Arc<Mutex<Vec<(usize, Instant, Instant, WorkerPhase)>>>,
+        pool_spans: Arc<Vec<PoolSpanBuffer>>,
+        empty_events: &Arc<Mutex<EventStore>>,
+        scratch: Option<RuntimeScratch>,
         workers: usize,
     ) -> Self {
         let n = plan.tasks().len();
+        let res_len = plan.resource_names().len();
         let priorities = match priority_hints {
-            Some(hints) if hints.len() == n => (*hints).clone(),
-            _ => plan.priorities().to_vec(),
+            Some(hints) if hints.len() == n => hints,
+            _ => Arc::clone(plan.priorities_arc()),
         };
-        let indegree: Vec<u32> = plan.deps().iter().map(|d| d.len() as u32).collect();
+
+        let (
+            mut indegree,
+            mut ready,
+            mut blocked,
+            mut resource_owner,
+            mut default_consumer_counts,
+            mut named_consumer_counts,
+            mut state,
+            mut continuations,
+            mut in_flight_external,
+            mut free_external,
+            mut external_deadlines,
+        ) = match scratch {
+            Some(s) => (
+                s.indegree,
+                s.ready,
+                s.blocked,
+                s.resource_owner,
+                s.default_consumer_counts,
+                s.named_consumer_counts,
+                s.state,
+                s.continuations,
+                s.in_flight_external,
+                s.free_external,
+                s.external_deadlines,
+            ),
+            None => (
+                Vec::with_capacity(n),
+                Vec::with_capacity(256),
+                Vec::with_capacity(res_len),
+                Vec::with_capacity(res_len),
+                Vec::with_capacity(n),
+                Vec::with_capacity(plan.named_consumer_counts().len()),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::new(),
+                Vec::new(),
+                BinaryHeap::new(),
+            ),
+        };
+
+        indegree.clear();
+        indegree.extend_from_slice(plan.initial_indegree());
+
+        if ready.len() != 256 {
+            ready.resize_with(256, VecDeque::new);
+        }
+        for bucket in &mut ready {
+            bucket.clear();
+        }
+
+        for list in &mut blocked {
+            list.clear();
+        }
+        blocked.resize_with(res_len, VecDeque::new);
+
+        resource_owner.clear();
+        resource_owner.resize(res_len, None);
+
+        default_consumer_counts.clear();
+        default_consumer_counts.extend_from_slice(plan.default_consumer_counts());
+
+        named_consumer_counts.clear();
+        named_consumer_counts.extend_from_slice(plan.named_consumer_counts());
+
+        state.clear();
+        state.resize(n, TaskState::Pending);
+
+        for slot in &mut continuations {
+            *slot = None;
+        }
+        continuations.resize_with(n, || None);
+
+        in_flight_external.clear();
+        free_external.clear();
+        external_deadlines.clear();
+
         let outputs = Arc::new(RwLock::new(OutputStore::new(
             plan.layout().tasks(),
             plan.layout().named_count(),
         )));
-        let events = Arc::new(Mutex::new(EventStore::default()));
+        let (events, event_emits) = if plan.has_events() {
+            (
+                Arc::new(Mutex::new(EventStore::default())),
+                plan.event_emits_arc().as_ref().clone(),
+            )
+        } else {
+            (Arc::clone(empty_events), Vec::new())
+        };
         let context = TaskContext::new(
             Arc::clone(&outputs),
             events,
@@ -232,41 +354,43 @@ impl Job {
             options.env.clone(),
             Arc::clone(&cancel),
             preempt,
-            plan.event_emits().to_vec(),
+            event_emits,
         );
-        let mut ready = Vec::with_capacity(256);
-        ready.resize_with(256, VecDeque::new);
+
         let mut ready_bits = [0u64; 4];
         for &id in plan.initial_ready() {
             let level = priorities[id] as usize;
             ready[level].push_back(id);
             ready_bits[level / 64] |= 1u64 << (level % 64);
         }
+
+        let collect_timings = profiled && options.collect_timings;
+        let trace_workers = profiled && options.collect_worker_trace;
         let runtime = Runtime {
             indegree,
             priorities,
             ready,
             ready_bits,
-            blocked: vec![VecDeque::new(); plan.resource_names().len()],
+            blocked,
             running: 0,
+            waiting_job_workers: 0,
             awaiting_external: 0,
-            next_request_id: 1,
-            in_flight_external: BTreeMap::new(),
-            external_spans: Vec::with_capacity(if profiled
-                && options.collect_timings
-                && plan.has_external()
-            {
+            next_ext_gen: 1,
+            in_flight_external,
+            free_external,
+            external_deadlines,
+            external_spans: Vec::with_capacity(if collect_timings && plan.has_external() {
                 plan.external_task_count()
             } else {
                 0
             }),
             max_concurrency: 0,
-            resource_owner: vec![None; plan.resource_names().len()],
-            default_consumer_counts: plan.default_consumer_counts().to_vec(),
-            named_consumer_counts: plan.named_consumer_counts().to_vec(),
+            resource_owner,
+            default_consumer_counts,
+            named_consumer_counts,
             released_outputs: 0,
-            state: vec![TaskState::Pending; n],
-            continuations: (0..n).map(|_| None).collect(),
+            state,
+            continuations,
             completed: Vec::with_capacity(n),
             skipped: Vec::new(),
             skipped_nodes: Vec::new(),
@@ -274,14 +398,10 @@ impl Job {
             pruned: Vec::new(),
             failures: Vec::new(),
             aborted: false,
-            timings: Vec::with_capacity(if profiled && options.collect_timings {
-                n
-            } else {
-                0
-            }),
+            timings: Vec::with_capacity(if collect_timings { n } else { 0 }),
             order_counter: 0,
         };
-        let worker_spans = if options.collect_worker_trace {
+        let worker_spans = if trace_workers {
             (0..workers).map(|_| Mutex::new(Vec::new())).collect()
         } else {
             Vec::new()
@@ -301,9 +421,18 @@ impl Job {
     }
 
     fn finish(&self) {
-        let mut done = lock(&self.done.0);
-        *done = true;
-        self.done.1.notify_all();
+        let notify = {
+            let mut done = lock(&self.done.0);
+            if *done {
+                false
+            } else {
+                *done = true;
+                true
+            }
+        };
+        if notify {
+            self.done.1.notify_all();
+        }
     }
 }
 
@@ -320,14 +449,17 @@ enum TaskState {
 
 struct Runtime {
     indegree: Vec<u32>,
-    priorities: Vec<u8>,
+    priorities: Arc<Vec<u8>>,
     ready: Vec<VecDeque<TaskId>>,
     ready_bits: [u64; 4],
     blocked: Vec<VecDeque<TaskId>>,
     running: usize,
+    waiting_job_workers: usize,
     awaiting_external: usize,
-    next_request_id: u64,
-    in_flight_external: BTreeMap<u64, InFlightExternal>,
+    next_ext_gen: u32,
+    in_flight_external: Vec<Option<InFlightExternal>>,
+    free_external: Vec<u32>,
+    external_deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
     external_spans: Vec<ExternalSpan>,
     max_concurrency: usize,
     resource_owner: Vec<Option<TaskId>>,
@@ -345,6 +477,108 @@ struct Runtime {
     aborted: bool,
     timings: Vec<TaskTiming>,
     order_counter: u64,
+}
+
+impl Runtime {
+    fn take_scratch(&mut self) -> RuntimeScratch {
+        let mut ready = std::mem::take(&mut self.ready);
+        for bucket in &mut ready {
+            bucket.clear();
+        }
+        let mut blocked = std::mem::take(&mut self.blocked);
+        for list in &mut blocked {
+            list.clear();
+        }
+        let mut continuations = std::mem::take(&mut self.continuations);
+        for slot in &mut continuations {
+            *slot = None;
+        }
+        let mut in_flight_external = std::mem::take(&mut self.in_flight_external);
+        in_flight_external.clear();
+        let mut free_external = std::mem::take(&mut self.free_external);
+        free_external.clear();
+        let mut external_deadlines = std::mem::take(&mut self.external_deadlines);
+        external_deadlines.clear();
+        RuntimeScratch {
+            indegree: std::mem::take(&mut self.indegree),
+            ready,
+            blocked,
+            resource_owner: std::mem::take(&mut self.resource_owner),
+            default_consumer_counts: std::mem::take(&mut self.default_consumer_counts),
+            named_consumer_counts: std::mem::take(&mut self.named_consumer_counts),
+            state: std::mem::take(&mut self.state),
+            continuations,
+            in_flight_external,
+            free_external,
+            external_deadlines,
+        }
+    }
+}
+
+#[inline]
+fn pack_request_id(slot: u32, generation: u32) -> u64 {
+    ((generation as u64) << 32) | (slot as u64)
+}
+
+#[inline]
+fn unpack_request_id(request_id: u64) -> (u32, u32) {
+    (request_id as u32, (request_id >> 32) as u32)
+}
+
+fn insert_external(rt: &mut Runtime, mut entry: InFlightExternal) -> (u64, u32, bool) {
+    let prev_earliest = peek_earliest_deadline(rt);
+    let slot = if let Some(slot) = rt.free_external.pop() {
+        slot
+    } else {
+        let slot = rt.in_flight_external.len() as u32;
+        rt.in_flight_external.push(None);
+        slot
+    };
+    let generation = rt.next_ext_gen;
+    rt.next_ext_gen = rt.next_ext_gen.wrapping_add(1).max(1);
+    let request_id = pack_request_id(slot, generation);
+    entry.request_id = request_id;
+    entry.generation = generation;
+    let deadline = entry.deadline;
+    rt.in_flight_external[slot as usize] = Some(entry);
+    rt.awaiting_external += 1;
+    let mut earlier = false;
+    if let Some(dl) = deadline {
+        rt.external_deadlines.push(Reverse((dl, request_id)));
+        earlier = prev_earliest.is_none_or(|prev| dl < prev);
+    }
+    (request_id, generation, earlier)
+}
+
+fn take_external(rt: &mut Runtime, request_id: u64, generation: u32) -> Option<InFlightExternal> {
+    let (slot, _) = unpack_request_id(request_id);
+    let idx = slot as usize;
+    let entry_ref = rt.in_flight_external.get(idx)?.as_ref()?;
+    if entry_ref.request_id != request_id || entry_ref.generation != generation {
+        return None;
+    }
+    let entry = rt.in_flight_external[idx].take()?;
+    rt.free_external.push(slot);
+    rt.awaiting_external = rt.awaiting_external.saturating_sub(1);
+    Some(entry)
+}
+
+fn peek_earliest_deadline(rt: &mut Runtime) -> Option<Instant> {
+    while let Some(&Reverse((dl, req_id))) = rt.external_deadlines.peek() {
+        let (slot, generation) = unpack_request_id(req_id);
+        let live = rt
+            .in_flight_external
+            .get(slot as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| {
+                e.request_id == req_id && e.generation == generation && e.deadline == Some(dl)
+            });
+        if live {
+            return Some(dl);
+        }
+        rt.external_deadlines.pop();
+    }
+    None
 }
 
 impl DagRunner {
@@ -377,11 +611,13 @@ impl DagRunner {
                 shutdown: false,
             }),
             cv: Condvar::new(),
+            pool_waiters: AtomicUsize::new(0),
+            has_compute: AtomicBool::new(false),
             compute: RwLock::new(None),
             external_router: RwLock::new(None),
             hint: Mutex::new(None),
             trace_workers: AtomicBool::new(false),
-            pool_spans: Arc::new(Mutex::new(Vec::new())),
+            pool_spans: Arc::new((0..workers).map(|_| Mutex::new(Vec::new())).collect()),
             active_job: Mutex::new(None),
             leases: Mutex::new(LeaseState::default()),
             leases_cv: Condvar::new(),
@@ -429,6 +665,8 @@ impl DagRunner {
             shared,
             run_lock: Mutex::new(()),
             handles: Mutex::new(handles),
+            scratch: Mutex::new(None),
+            empty_events: Arc::new(Mutex::new(EventStore::default())),
         })
     }
 
@@ -455,6 +693,7 @@ impl DagRunner {
             .compute
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&executor));
+        self.shared.has_compute.store(true, Ordering::Release);
         {
             let handles = lock(&self.handles);
             for handle in handles.iter() {
@@ -464,15 +703,23 @@ impl DagRunner {
         let shared = Arc::clone(&self.shared);
         executor.set_wake_hook(Arc::new(move || {
             // Lock order: `pool.state -> active_job -> job.state.0`.
-            let _state = lock(&shared.state);
+            let state = lock(&shared.state);
             let job = lock(&shared.active_job)
                 .as_ref()
                 .and_then(Weak::upgrade);
-            if let Some(job) = job {
-                let _ready = lock(&job.state.0);
+            let notify_job = if let Some(ref job) = job {
+                lock(&job.state.0).waiting_job_workers > 0
+            } else {
+                false
+            };
+            let notify_pool = shared.pool_waiters.load(Ordering::Acquire) > 0;
+            drop(state);
+            if notify_job && let Some(job) = job {
                 job.state.1.notify_all();
             }
-            shared.cv.notify_all();
+            if notify_pool {
+                shared.cv.notify_all();
+            }
         }));
         executor.set_preempt_target(Arc::clone(&self.shared.preempt));
     }
@@ -577,11 +824,12 @@ impl DagRunner {
         env: Arc<dyn Any + Send + Sync>,
         collect_timings: bool,
     ) -> Result<RunReport, RunError> {
+        let enable = self.mode == DagRunnerMode::Profiled && collect_timings;
         self.run_compiled_with(
             compiled,
             RunOptions {
-                collect_timings,
-                collect_worker_trace: collect_timings,
+                collect_timings: enable,
+                collect_worker_trace: enable,
                 failure_policy: FailurePolicy::AbortRun,
                 env: Some(env),
                 order_shim: None,
@@ -604,10 +852,11 @@ impl DagRunner {
         env: Arc<dyn Any + Send + Sync>,
         collect_timings: bool,
     ) -> Result<RunReport, RunError> {
+        let enable = self.mode == DagRunnerMode::Profiled && collect_timings;
         self.run_compiled_serial_with(
             compiled,
             RunOptions {
-                collect_timings,
+                collect_timings: enable,
                 collect_worker_trace: false,
                 failure_policy: FailurePolicy::AbortRun,
                 env: Some(env),
@@ -631,7 +880,12 @@ impl DagRunner {
             return Ok(RunReport::empty());
         }
         let profiled = self.mode == DagRunnerMode::Profiled;
-        let router = read_external_router(&self.shared);
+        let router = if compiled.has_external() {
+            read_external_router(&self.shared)
+        } else {
+            None
+        };
+        let scratch = lock(&self.scratch).take();
         let job = Arc::new(Job::new(
             Arc::clone(compiled.plan()),
             options,
@@ -641,16 +895,22 @@ impl DagRunner {
             Arc::clone(&self.shared.cancel),
             None,
             Arc::clone(&self.shared.pool_spans),
+            &self.empty_events,
+            scratch,
             self.workers,
         ));
         match self.mode {
             DagRunnerMode::Fast => run_job_serial::<false>(&job),
             DagRunnerMode::Profiled => run_job_serial::<true>(&job),
         }
-        match self.mode {
-            DagRunnerMode::Fast => collect_report::<false>(&job),
-            DagRunnerMode::Profiled => collect_report::<true>(&job),
+        let (result, reclaimed) = match self.mode {
+            DagRunnerMode::Fast => collect_report::<false>(&job, true),
+            DagRunnerMode::Profiled => collect_report::<true>(&job, true),
+        };
+        if let Some(scratch) = reclaimed {
+            *lock(&self.scratch) = Some(scratch);
         }
+        result
     }
 
     pub fn run_compiled_with(
@@ -691,6 +951,7 @@ impl DagRunner {
         } else {
             None
         };
+        let scratch = lock(&self.scratch).take();
         let job = Arc::new(Job::new(
             Arc::clone(compiled.plan()),
             options,
@@ -700,6 +961,8 @@ impl DagRunner {
             Arc::clone(&self.shared.cancel),
             priority_hints,
             Arc::clone(&self.shared.pool_spans),
+            &self.empty_events,
+            scratch,
             self.workers,
         ));
         self.begin_run(Some(&job))?;
@@ -714,6 +977,7 @@ impl DagRunner {
             let live = self.live_workers();
             if live == 0 {
                 drop(done);
+                self.clear_current(&job);
                 cancel_in_flight_external(&job);
                 return Err(RunError::WorkerDied { live });
             }
@@ -737,16 +1001,7 @@ impl DagRunner {
         }
         drop(done);
 
-        {
-            let mut state = lock(&self.shared.state);
-            if state
-                .current
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &job))
-            {
-                state.current = None;
-            }
-        }
+        self.clear_current(&job);
 
         let aborted = lock(&job.state.0).aborted;
         if !aborted {
@@ -758,10 +1013,14 @@ impl DagRunner {
             self.shared.retiring.store(true, Ordering::Release);
         }
 
-        let report = match self.mode {
-            DagRunnerMode::Fast => collect_report::<false>(&job),
-            DagRunnerMode::Profiled => collect_report::<true>(&job),
-        }?;
+        let (result, reclaimed) = match self.mode {
+            DagRunnerMode::Fast => collect_report::<false>(&job, !aborted),
+            DagRunnerMode::Profiled => collect_report::<true>(&job, !aborted),
+        };
+        if let Some(scratch) = reclaimed {
+            *lock(&self.scratch) = Some(scratch);
+        }
+        let report = result?;
         if profiled {
             self.publish_greedy_hints(Arc::clone(compiled.plan()), &report);
         }
@@ -769,7 +1028,7 @@ impl DagRunner {
     }
 
     fn publish_greedy_hints(&self, plan: Arc<CompiledPlan>, report: &RunReport) {
-        if report.timings.is_empty() || std::env::var_os("SHARDAG_DISABLE_GREEDY").is_some() {
+        if report.timings.is_empty() || greedy_disabled() {
             return;
         }
         let n = plan.tasks().len();
@@ -811,6 +1070,8 @@ impl DagRunner {
             .is_some_and(|current| Arc::ptr_eq(current, job))
         {
             state.current = None;
+            self.shared.trace_workers.store(false, Ordering::Release);
+            *lock(&self.shared.active_job) = None;
         }
     }
 
@@ -827,12 +1088,15 @@ impl DagRunner {
         if let Some(job) = new_job {
             state.current = Some(Arc::clone(job));
         }
-        let trace_workers = new_job.is_some_and(|job| job.options.collect_worker_trace);
+        let trace_workers = self.mode == DagRunnerMode::Profiled
+            && new_job.is_some_and(|job| job.options.collect_worker_trace);
         self.shared
             .trace_workers
             .store(trace_workers, Ordering::Release);
         if trace_workers {
-            lock(&self.shared.pool_spans).clear();
+            for spans in self.shared.pool_spans.iter() {
+                lock(spans).clear();
+            }
         }
         *lock(&self.shared.active_job) = new_job.map(Arc::downgrade);
         self.shared.retiring.store(false, Ordering::Release);
@@ -852,6 +1116,8 @@ impl DagRunner {
                 return Err(RunError::Poisoned);
             }
             state.current = None;
+            self.shared.trace_workers.store(false, Ordering::Release);
+            *lock(&self.shared.active_job) = None;
         }
         let deadline = Instant::now() + timeout;
         self.wait_leases(deadline, timeout)
@@ -887,6 +1153,8 @@ impl Drop for DagRunner {
             let mut state = lock(&self.shared.state);
             state.shutdown = true;
             state.current = None;
+            self.shared.trace_workers.store(false, Ordering::Release);
+            *lock(&self.shared.active_job) = None;
         }
         self.shared.cv.notify_all();
         let handles = std::mem::take(&mut *lock(&self.handles));
@@ -912,20 +1180,30 @@ struct TaskTimingScope {
 
 impl TaskTimingScope {
     #[inline]
+    fn start_at(job: &Job, now: Instant) -> Self {
+        Self {
+            started_at: now.saturating_duration_since(job.start),
+            task_start: now,
+        }
+    }
+
+    #[inline]
     fn start<const PROFILED: bool>(job: &Job) -> Option<Self> {
         if PROFILED && job.options.collect_timings {
-            Some(Self {
-                started_at: job.start.elapsed(),
-                task_start: Instant::now(),
-            })
+            Some(Self::start_at(job, Instant::now()))
         } else {
             None
         }
     }
 
     #[inline]
+    fn finish_at(self, now: Instant) -> (Duration, Duration) {
+        (self.started_at, now.saturating_duration_since(self.task_start))
+    }
+
+    #[inline]
     fn finish(self) -> (Duration, Duration) {
-        (self.started_at, self.task_start.elapsed())
+        self.finish_at(Instant::now())
     }
 }
 
@@ -948,23 +1226,26 @@ fn push_task_timing<const PROFILED: bool>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn push_external_span<const PROFILED: bool>(
     job: &Job,
     rt: &mut Runtime,
     task: TaskId,
     class: DeviceClass,
     submit_worker: usize,
-    submitted_at: Instant,
+    submitted_at: Option<Instant>,
     started_at: Option<Instant>,
     completed_at: Instant,
-    woken_at: Instant,
+    woken_at: Option<Instant>,
     succeeded: bool,
 ) {
     if PROFILED && job.options.collect_timings {
-        let sub = submitted_at.saturating_duration_since(job.start);
+        let sub_instant = submitted_at.unwrap_or(job.start);
+        let woken_instant = woken_at.unwrap_or(completed_at);
+        let sub = sub_instant.saturating_duration_since(job.start);
         let started = started_at.map(|t| t.saturating_duration_since(job.start));
         let completed = completed_at.saturating_duration_since(job.start);
-        let woken = woken_at.saturating_duration_since(job.start);
+        let woken = woken_instant.saturating_duration_since(job.start);
         rt.external_spans.push(ExternalSpan {
             task,
             class,
@@ -978,22 +1259,24 @@ fn push_external_span<const PROFILED: bool>(
             id: task,
             worker: submit_worker,
             started_at: sub,
-            duration: completed_at.saturating_duration_since(submitted_at),
+            duration: completed_at.saturating_duration_since(sub_instant),
             wait: Duration::ZERO,
         });
     }
 }
 
 fn drain_cancels(rt: &mut Runtime) -> Vec<(DeviceClass, u64)> {
-    if rt.in_flight_external.is_empty() {
+    if rt.awaiting_external == 0 {
         return Vec::new();
     }
-    let to_cancel: Vec<(DeviceClass, u64)> = rt
-        .in_flight_external
-        .iter()
-        .map(|(&id, entry)| (entry.class, id))
-        .collect();
-    rt.in_flight_external.clear();
+    let mut to_cancel = Vec::with_capacity(rt.awaiting_external);
+    for (slot_idx, slot) in rt.in_flight_external.iter_mut().enumerate() {
+        if let Some(entry) = slot.take() {
+            to_cancel.push((entry.class, entry.request_id));
+            rt.free_external.push(slot_idx as u32);
+        }
+    }
+    rt.external_deadlines.clear();
     rt.awaiting_external = 0;
     to_cancel
 }
@@ -1016,7 +1299,7 @@ fn cancel_in_flight_external(job: &Job) {
     }
     let to_cancel = {
         let mut rt = lock(&job.state.0);
-        rt.aborted = true;
+        abort_locked(&mut rt);
         drain_cancels(&mut rt)
     };
     send_cancels(job.external_router.as_ref(), to_cancel);
@@ -1025,8 +1308,10 @@ fn cancel_in_flight_external(job: &Job) {
 fn run_job_serial<const PROFILED: bool>(job: &Job) {
     let mut rt = lock(&job.state.0);
     rt.max_concurrency = 1;
-    let order: Vec<TaskId> = job.plan.topo_order().to_vec();
-    for id in order {
+    let mut release_defaults = Vec::new();
+    let mut release_named = Vec::new();
+    let has_skip = job.plan.has_skip_policies();
+    for &id in job.plan.topo_order() {
         if rt.aborted {
             break;
         }
@@ -1045,19 +1330,17 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
             continue;
         }
 
-        if try_skip(job, &mut rt, id) {
+        if has_skip && try_skip_serial(job, &mut rt, id, &mut release_defaults, &mut release_named)
+        {
+            drop_released_outputs(&job.outputs, &release_defaults, &release_named);
             continue;
         }
 
         let ctx = job.context.for_task(id);
         let task = &job.plan.tasks()[id];
         if task.is_external() {
-            let class = match task.exec_kind() {
-                ExecKind::External(class) => class,
-                ExecKind::Cpu => unreachable!(),
-            };
             let Some(prepare) = task.external_prepare().cloned() else {
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                 let name = task.name().to_string();
                 handle_failure(
                     &job.plan,
@@ -1067,6 +1350,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     TaskError::new("external task missing prepare closure"),
                     job.options.failure_policy,
                 );
+                drop_released_outputs(&job.outputs, &release_defaults, &release_named);
                 continue;
             };
             let prepared =
@@ -1074,13 +1358,14 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
             let req = match prepared {
                 Ok(Ok(req)) => req,
                 Ok(Err(err)) => {
-                    release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                    collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                     let name = task.name().to_string();
                     handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
+                    drop_released_outputs(&job.outputs, &release_defaults, &release_named);
                     continue;
                 }
                 Err(_) => {
-                    release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                    collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                     let name = task.name().to_string();
                     handle_failure(
                         &job.plan,
@@ -1090,17 +1375,22 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                         TaskError::new("external prepare panicked"),
                         job.options.failure_policy,
                     );
+                    drop_released_outputs(&job.outputs, &release_defaults, &release_named);
                     continue;
                 }
             };
-            let submitted_at = Instant::now();
+            let need_submitted = (PROFILED && job.options.collect_timings) || req.deadline.is_some();
+            let submitted_at = need_submitted.then(Instant::now);
             let req_class = req.class;
-            let deadline = req.deadline.map(|d| submitted_at + d);
-            let request_id = rt.next_request_id;
-            rt.next_request_id = rt.next_request_id.wrapping_add(1).max(1);
+            let deadline = req
+                .deadline
+                .map(|d| submitted_at.expect("clock read when deadline set") + d);
+            let generation = rt.next_ext_gen;
+            rt.next_ext_gen = rt.next_ext_gen.wrapping_add(1).max(1);
+            let request_id = pack_request_id(0, generation);
             let submission = ExternalSubmission {
                 request_id,
-                generation: 1,
+                generation,
                 task: id,
                 class: req_class,
                 payload: req.payload,
@@ -1112,23 +1402,44 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     req_class
                 ))
                 .with_code("no_external_backend");
-                let now = Instant::now();
+                let now = if PROFILED && job.options.collect_timings {
+                    Instant::now()
+                } else {
+                    job.start
+                };
                 push_external_span::<PROFILED>(
-                    job, &mut rt, id, req_class, 0, submitted_at, None, now, now, false,
+                    job,
+                    &mut rt,
+                    id,
+                    req_class,
+                    0,
+                    submitted_at,
+                    None,
+                    now,
+                    PROFILED.then_some(now),
+                    false,
                 );
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                 let name = task.name().to_string();
                 handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
+                drop_released_outputs(&job.outputs, &release_defaults, &release_named);
                 continue;
             };
             let slot: Arc<(Mutex<Option<ExternalResult>>, Condvar)> =
                 Arc::new((Mutex::new(None), Condvar::new()));
             let sink_slot = Arc::clone(&slot);
             let sink = CompletionSink::new(move |res| {
-                let mut guard = lock(&sink_slot.0);
-                if guard.is_none() {
-                    *guard = Some(res);
-                    sink_slot.1.notify_all();
+                let notified = {
+                    let mut guard = lock(&sink_slot.0);
+                    if guard.is_none() {
+                        *guard = Some(res);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if notified {
+                    sink_slot.1.notify_one();
                 }
             });
             drop(rt);
@@ -1146,11 +1457,11 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                                 router.cancel_class(req_class, request_id);
                                 break ExternalResult {
                                     request_id,
-                                    generation: 1,
+                                    generation,
                                     outcome: Err(TaskError::new("external task timed out")
                                         .with_code("external_timeout")),
                                     started_at: None,
-                                    completed_at: Instant::now(),
+                                    completed_at: now,
                                 };
                             }
                             let (next, _) = slot
@@ -1168,15 +1479,41 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 }
                 Err(err) => ExternalResult {
                     request_id,
-                    generation: 1,
+                    generation,
                     outcome: Err(err),
                     started_at: None,
-                    completed_at: Instant::now(),
+                    completed_at: if PROFILED && job.options.collect_timings {
+                        Instant::now()
+                    } else {
+                        job.start
+                    },
                 },
             };
-            let woken_at = Instant::now();
+            let woken_at = (PROFILED && job.options.collect_timings).then(Instant::now);
+            let write_res = match result.outcome {
+                Ok(outputs) => Some(validate_and_write_outputs(&job.plan, &job.outputs, id, outputs)),
+                Err(err) => {
+                    rt = lock(&job.state.0);
+                    push_external_span::<PROFILED>(
+                        job,
+                        &mut rt,
+                        id,
+                        req_class,
+                        0,
+                        submitted_at,
+                        result.started_at,
+                        result.completed_at,
+                        woken_at,
+                        false,
+                    );
+                    collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
+                    let name = task.name().to_string();
+                    handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
+                    drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+                    continue;
+                }
+            };
             rt = lock(&job.state.0);
-            let succeeded = result.outcome.is_ok();
             push_external_span::<PROFILED>(
                 job,
                 &mut rt,
@@ -1187,34 +1524,21 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 result.started_at,
                 result.completed_at,
                 woken_at,
-                succeeded,
+                true,
             );
-            let _ = class;
-            release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
-            match result.outcome {
-                Ok(outputs) => match deliver_outputs(&job.plan, &mut rt, &job.outputs, id, outputs)
-                {
-                    Ok(()) => {
-                        rt.state[id] = TaskState::Done;
-                        rt.completed.push(id);
-                    }
-                    Err(err) => {
-                        let name = task.name().to_string();
-                        handle_failure(
-                            &job.plan,
-                            &mut rt,
-                            id,
-                            &name,
-                            err,
-                            job.options.failure_policy,
-                        );
-                    }
-                },
+            collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
+            match write_res.expect("handled Err above") {
+                Ok(released) => {
+                    rt.released_outputs += released;
+                    rt.state[id] = TaskState::Done;
+                    rt.completed.push(id);
+                }
                 Err(err) => {
                     let name = task.name().to_string();
                     handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
                 }
             }
+            drop_released_outputs(&job.outputs, &release_defaults, &release_named);
             continue;
         }
 
@@ -1228,9 +1552,10 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
 
         match outcome {
             Ok(TaskResult::Done(outputs)) => {
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
-                match deliver_outputs(&job.plan, &mut rt, &job.outputs, id, outputs) {
-                    Ok(()) => {
+                collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
+                match validate_and_write_outputs(&job.plan, &job.outputs, id, outputs) {
+                    Ok(released) => {
+                        rt.released_outputs += released;
                         rt.state[id] = TaskState::Done;
                         rt.completed.push(id);
                     }
@@ -1246,20 +1571,23 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                         );
                     }
                 }
+                drop_released_outputs(&job.outputs, &release_defaults, &release_named);
             }
             Ok(TaskResult::Prune(reason)) => {
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                 rt.state[id] = TaskState::Pruned;
                 rt.pruned.push(PrunedTask {
                     id,
                     reason: PruneReason(reason.0),
                 });
                 propagate_skip(&job.plan, &mut rt, id, SkipReason::Pruned { task: id });
+                drop_released_outputs(&job.outputs, &release_defaults, &release_named);
             }
             Ok(TaskResult::Failed(err)) => {
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                 let name = task.name().to_string();
                 handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
+                drop_released_outputs(&job.outputs, &release_defaults, &release_named);
             }
             Ok(TaskResult::Yield(_)) => {
                 let name = task.name().to_string();
@@ -1273,7 +1601,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 );
             }
             Err(_) => {
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
                 let name = task.name().to_string();
                 handle_failure(
                     &job.plan,
@@ -1283,6 +1611,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     TaskError::new("task panicked"),
                     job.options.failure_policy,
                 );
+                drop_released_outputs(&job.outputs, &release_defaults, &release_named);
             }
         }
     }
@@ -1361,7 +1690,10 @@ fn compute_critical_path(plan: &CompiledPlan, timings: &[TaskTiming]) -> Vec<Tas
     path
 }
 
-fn collect_report<const PROFILED: bool>(job: &Job) -> Result<RunReport, RunError> {
+fn collect_report<const PROFILED: bool>(
+    job: &Job,
+    reclaim_scratch: bool,
+) -> (Result<RunReport, RunError>, Option<RuntimeScratch>) {
     let mut runtime = lock(&job.state.0);
     let elapsed = job.start.elapsed();
     if runtime.aborted {
@@ -1375,16 +1707,16 @@ fn collect_report<const PROFILED: bool>(job: &Job) -> Result<RunReport, RunError
             .filter(|id| runtime.state[*id] != TaskState::Done)
             .filter(|id| *id != failure.id)
             .collect();
-        return Err(RunError::TaskFailed { failure, skipped });
+        return (Err(RunError::TaskFailed { failure, skipped }), None);
     }
 
     let (timings, critical_path, external_spans) = if PROFILED {
         let mut timings = std::mem::take(&mut runtime.timings);
-        timings.sort_by_key(|t| t.id);
+        timings.sort_unstable_by_key(|t| (t.id, t.worker));
         annotate_timings(&job.plan, &mut timings);
         let critical_path = compute_critical_path(&job.plan, &timings);
         let mut external_spans = std::mem::take(&mut runtime.external_spans);
-        external_spans.sort_by_key(|s| s.task);
+        external_spans.sort_unstable_by_key(|s| (s.task, s.submitted_at));
         (timings, critical_path, external_spans)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
@@ -1394,88 +1726,131 @@ fn collect_report<const PROFILED: bool>(job: &Job) -> Result<RunReport, RunError
     let mut completed_tasks = std::mem::take(&mut runtime.completed);
     completed_tasks.sort_unstable();
     let mut skipped_tasks = std::mem::take(&mut runtime.skipped);
-    skipped_tasks.sort_by_key(|task| task.id);
+    skipped_tasks.sort_unstable_by_key(|task| task.id);
     let mut skipped_nodes = std::mem::take(&mut runtime.skipped_nodes);
     skipped_nodes.sort_unstable();
     let mut pruned_tasks = std::mem::take(&mut runtime.pruned);
-    pruned_tasks.sort_by_key(|task| task.id);
+    pruned_tasks.sort_unstable_by_key(|task| task.id);
     let mut failures = std::mem::take(&mut runtime.failures);
-    failures.sort_by_key(|failure| failure.id);
+    failures.sort_unstable_by_key(|failure| failure.id);
+    let scratch = reclaim_scratch.then(|| runtime.take_scratch());
     drop(runtime);
 
-    let mut worker_spans = Vec::new();
-    for spans in &job.worker_spans {
-        let mut local = std::mem::take(&mut *lock(spans));
-        worker_spans.append(&mut local);
-    }
-    let pool_spans = std::mem::take(&mut *lock(&job.pool_spans));
-    for (worker, started, ended, phase) in pool_spans {
-        if ended <= job.start {
-            continue;
+    let worker_spans = if PROFILED && job.options.collect_worker_trace {
+        let mut spans_out = Vec::new();
+        for spans in &job.worker_spans {
+            let mut local = std::mem::take(&mut *lock(spans));
+            spans_out.append(&mut local);
         }
-        let start = started.saturating_duration_since(job.start);
-        let end = ended.saturating_duration_since(job.start);
-        if end > start {
-            worker_spans.push(WorkerSpan {
-                worker,
-                phase,
-                start,
-                end,
-            });
+        for (worker, pool_buf) in job.pool_spans.iter().enumerate() {
+            let pool_spans = std::mem::take(&mut *lock(pool_buf));
+            for (started, ended, phase) in pool_spans {
+                if ended <= job.start {
+                    continue;
+                }
+                let start = started.saturating_duration_since(job.start);
+                let end = ended.saturating_duration_since(job.start);
+                if end > start {
+                    spans_out.push(WorkerSpan {
+                        worker,
+                        phase,
+                        start,
+                        end,
+                    });
+                }
+            }
         }
-    }
-    worker_spans.sort_by(|a, b| a.worker.cmp(&b.worker).then(a.start.cmp(&b.start)));
+        spans_out.sort_unstable_by_key(|s| (s.worker, s.start, s.end));
+        spans_out
+    } else {
+        Vec::new()
+    };
+
     let outputs = std::mem::take(
         &mut *job
             .outputs
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
-    Ok(RunReport {
-        outputs,
-        layout: Arc::clone(job.plan.layout()),
-        timings,
-        worker_spans,
-        external_spans,
-        max_concurrency,
-        released_outputs,
-        completed_tasks,
-        skipped_tasks,
-        skipped_nodes,
-        pruned_tasks,
-        failures,
-        elapsed,
-        critical_path,
-    })
+    (
+        Ok(RunReport {
+            outputs,
+            layout: Arc::clone(job.plan.layout()),
+            timings,
+            worker_spans,
+            external_spans,
+            max_concurrency,
+            released_outputs,
+            completed_tasks,
+            skipped_tasks,
+            skipped_nodes,
+            pruned_tasks,
+            failures,
+            elapsed,
+            critical_path,
+        }),
+        scratch,
+    )
+}
+
+#[inline]
+fn pool_trace_now<const PROFILED: bool>(shared: &PoolShared) -> Option<Instant> {
+    if PROFILED && shared.trace_workers.load(Ordering::Acquire) {
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
+
+fn push_pool_span<const PROFILED: bool>(
+    shared: &PoolShared,
+    worker: usize,
+    started: Option<Instant>,
+    ended: Instant,
+    phase: WorkerPhase,
+) {
+    if PROFILED
+        && let Some(started) = started
+        && shared.trace_workers.load(Ordering::Acquire)
+        && let Some(buf) = shared.pool_spans.get(worker)
+    {
+        lock(buf).push((started, ended, phase));
+    }
 }
 
 fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
     let _live = LiveWorker(shared);
     loop {
-        let compute_started = Instant::now();
-        let compute = read_compute(shared);
-        if let Some(compute) = compute.as_ref() {
-            let helped = compute.try_help_one(worker);
-            let trace = shared.trace_workers.load(Ordering::Acquire);
-            if trace {
-                lock(&shared.pool_spans).push((
-                    worker,
-                    compute_started,
-                    Instant::now(),
-                    if helped {
-                        WorkerPhase::Compute
-                    } else {
-                        WorkerPhase::ComputeProbe
-                    },
-                ));
+        let compute = if shared.has_compute.load(Ordering::Acquire) {
+            let compute_started = pool_trace_now::<PROFILED>(shared);
+            let compute = read_compute(shared);
+            if let Some(compute) = compute.as_ref() {
+                let helped = compute.try_help_one(worker);
+                if PROFILED && let Some(started) = compute_started {
+                    let ended = Instant::now();
+                    push_pool_span::<PROFILED>(
+                        shared,
+                        worker,
+                        Some(started),
+                        ended,
+                        if helped {
+                            WorkerPhase::Compute
+                        } else {
+                            WorkerPhase::ComputeProbe
+                        },
+                    );
+                }
+                if helped {
+                    continue;
+                }
+                if compute.has_available_work() {
+                    continue;
+                }
             }
-            if helped {
-                continue;
-            }
-            if compute.has_available_work() {
-                continue;
-            }
-        }
+            compute
+        } else {
+            None
+        };
 
         let leased = {
             let state = lock(&shared.state);
@@ -1489,10 +1864,22 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
             }
             match state.current.as_ref() {
                 Some(job) => {
-                    let lease_started = Instant::now();
+                    let lease_started = if PROFILED && job.options.collect_worker_trace {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     let lease = JobLease::acquire(shared);
                     let job = Arc::clone(job);
-                    trace_worker_span(&job, worker, WorkerPhase::Lease, lease_started);
+                    if PROFILED && let Some(started) = lease_started {
+                        record_single_worker_span::<PROFILED>(
+                            &job,
+                            worker,
+                            WorkerPhase::Lease,
+                            started,
+                            Instant::now(),
+                        );
+                    }
                     LeasedJob { job, _lease: lease }
                 }
                 None => {
@@ -1503,21 +1890,27 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                         drop(state);
                         continue;
                     }
-                    let wait_started = Instant::now();
+                    let wait_started = pool_trace_now::<PROFILED>(shared);
+                    shared.pool_waiters.fetch_add(1, Ordering::AcqRel);
                     let guard = shared
                         .cv
                         .wait(state)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let wait_ended = Instant::now();
-                    let trace = shared.trace_workers.load(Ordering::Acquire);
+                    shared.pool_waiters.fetch_sub(1, Ordering::AcqRel);
+                    let wait_ended = if PROFILED && wait_started.is_some() {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     drop(guard);
-                    if trace {
-                        lock(&shared.pool_spans).push((
+                    if PROFILED && let Some(ended) = wait_ended {
+                        push_pool_span::<PROFILED>(
+                            shared,
                             worker,
                             wait_started,
-                            wait_ended,
+                            ended,
                             WorkerPhase::Parked,
-                        ));
+                        );
                     }
                     continue;
                 }
@@ -1528,7 +1921,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
             work_job::<PROFILED>(worker, &leased.job, shared);
         }))
         .is_err();
-        let handoff_started = Instant::now();
+        let handoff_started = pool_trace_now::<PROFILED>(shared);
         if panicked {
             force_finish(&leased.job);
         }
@@ -1542,7 +1935,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
             }
         }
 
-        {
+        let cleared_current = {
             let mut state = lock(&shared.state);
             if state
                 .current
@@ -1550,16 +1943,22 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                 .is_some_and(|current| Arc::ptr_eq(current, &leased.job))
             {
                 state.current = None;
+                shared.trace_workers.store(false, Ordering::Release);
+                *lock(&shared.active_job) = None;
+                true
+            } else {
+                false
             }
-        }
+        };
         drop(leased);
-        if shared.trace_workers.load(Ordering::Acquire) {
-            lock(&shared.pool_spans).push((
+        if PROFILED && !cleared_current && let Some(started) = handoff_started {
+            push_pool_span::<PROFILED>(
+                shared,
                 worker,
-                handoff_started,
+                Some(started),
                 Instant::now(),
                 WorkerPhase::JobHandoff,
-            ));
+            );
         }
     }
 }
@@ -1585,11 +1984,14 @@ impl<'a> JobLease<'a> {
 
 impl Drop for JobLease<'_> {
     fn drop(&mut self) {
-        {
+        let is_zero = {
             let mut leases = lock(&self.shared.leases);
             leases.active = leases.active.saturating_sub(1);
+            leases.active == 0
+        };
+        if is_zero {
+            self.shared.leases_cv.notify_all();
         }
-        self.shared.leases_cv.notify_all();
     }
 }
 
@@ -1601,19 +2003,21 @@ impl Drop for LiveWorker<'_> {
     }
 }
 
-struct RunningTask {
-    state: Arc<(Mutex<Runtime>, Condvar)>,
+struct RunningTask<'a> {
+    state: &'a (Mutex<Runtime>, Condvar),
     counted: bool,
 }
 
-impl RunningTask {
-    fn new(state: Arc<(Mutex<Runtime>, Condvar)>) -> Self {
+impl<'a> RunningTask<'a> {
+    #[inline]
+    fn new(state: &'a (Mutex<Runtime>, Condvar)) -> Self {
         RunningTask {
             state,
             counted: false,
         }
     }
 
+    #[inline]
     fn claim(&mut self, rt: &mut Runtime) {
         if !self.counted {
             self.counted = true;
@@ -1621,6 +2025,7 @@ impl RunningTask {
         }
     }
 
+    #[inline]
     fn release(&mut self, rt: &mut Runtime) {
         if self.counted {
             self.counted = false;
@@ -1629,87 +2034,198 @@ impl RunningTask {
     }
 }
 
-impl Drop for RunningTask {
+impl Drop for RunningTask<'_> {
     fn drop(&mut self) {
         if !self.counted {
             return;
         }
-        let mut rt = lock(&self.state.0);
-        abort_locked(&mut rt);
-        rt.running = rt.running.saturating_sub(1);
-        drop(rt);
-        self.state.1.notify_all();
+        let notify = {
+            let mut rt = lock(&self.state.0);
+            abort_locked(&mut rt);
+            rt.running = rt.running.saturating_sub(1);
+            rt.waiting_job_workers > 0
+        };
+        if notify {
+            self.state.1.notify_all();
+        }
     }
 }
 
 #[cold]
 fn force_finish(job: &Job) {
-    let to_cancel = {
+    let (to_cancel, notify) = {
         let mut rt = lock(&job.state.0);
         abort_locked(&mut rt);
-        drain_cancels(&mut rt)
+        let to_cancel = drain_cancels(&mut rt);
+        (to_cancel, rt.waiting_job_workers > 0)
     };
-    job.state.1.notify_all();
+    if notify {
+        job.state.1.notify_all();
+    }
     send_cancels(job.external_router.as_ref(), to_cancel);
 }
 
 #[cold]
 fn abort_locked(rt: &mut Runtime) {
     rt.aborted = true;
-    for bucket in &mut rt.ready {
-        bucket.clear();
+    for (word, bits_ref) in rt.ready_bits.iter_mut().enumerate() {
+        let mut bits = *bits_ref;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            rt.ready[word * 64 + bit].clear();
+            bits &= bits - 1;
+        }
+        *bits_ref = 0;
     }
-    rt.ready_bits = [0; 4];
     for list in &mut rt.blocked {
         list.clear();
     }
 }
 
 #[inline]
-fn worker_trace_enabled(job: &Job) -> bool {
-    job.options.collect_worker_trace
+fn trace_now<const PROFILED: bool>(job: &Job) -> Option<Instant> {
+    if PROFILED && job.options.collect_worker_trace {
+        Some(Instant::now())
+    } else {
+        None
+    }
 }
 
 #[inline]
-fn trace_worker_span(job: &Job, worker: usize, phase: WorkerPhase, started: Instant) {
-    if !worker_trace_enabled(job) {
+fn record_single_worker_span<const PROFILED: bool>(
+    job: &Job,
+    worker: usize,
+    phase: WorkerPhase,
+    started: Instant,
+    ended: Instant,
+) {
+    if !PROFILED || !job.options.collect_worker_trace {
         return;
     }
     let start = started.saturating_duration_since(job.start);
-    let end = Instant::now().saturating_duration_since(job.start);
+    let end = ended.saturating_duration_since(job.start);
     if end <= start {
         return;
     }
-    let span = WorkerSpan {
-        worker,
-        phase,
-        start,
-        end,
-    };
     if let Some(spans) = job.worker_spans.get(worker) {
-        lock(spans).push(span);
+        lock(spans).push(WorkerSpan {
+            worker,
+            phase,
+            start,
+            end,
+        });
     }
 }
 
-struct WorkerPhaseScope<'a> {
+struct SpanFlusher<'a> {
     job: &'a Job,
     worker: usize,
-    started: Option<Instant>,
+    spans: Vec<WorkerSpan>,
 }
 
-impl<'a> WorkerPhaseScope<'a> {
-    fn enter(job: &'a Job, worker: usize) -> Self {
+impl<'a> SpanFlusher<'a> {
+    #[inline]
+    fn new(job: &'a Job, worker: usize) -> Self {
         Self {
             job,
             worker,
-            started: worker_trace_enabled(job).then(Instant::now),
+            spans: Vec::new(),
         }
     }
 
-    fn finish(self, phase: WorkerPhase) {
-        if let Some(started) = self.started {
-            trace_worker_span(self.job, self.worker, phase, started);
+    #[inline]
+    fn push<const PROFILED: bool>(
+        &mut self,
+        phase: WorkerPhase,
+        started: Option<Instant>,
+        ended: Option<Instant>,
+    ) {
+        if !PROFILED || !self.job.options.collect_worker_trace {
+            return;
         }
+        if let (Some(started), Some(ended)) = (started, ended) {
+            let start = started.saturating_duration_since(self.job.start);
+            let end = ended.saturating_duration_since(self.job.start);
+            if end > start {
+                self.spans.push(WorkerSpan {
+                    worker: self.worker,
+                    phase,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+
+    #[inline]
+    fn record<const PROFILED: bool>(
+        &mut self,
+        phase: WorkerPhase,
+        started: Option<Instant>,
+    ) -> Option<Instant> {
+        if !PROFILED || !self.job.options.collect_worker_trace {
+            return None;
+        }
+        let now = Instant::now();
+        self.push::<PROFILED>(phase, started, Some(now));
+        Some(now)
+    }
+}
+
+impl Drop for SpanFlusher<'_> {
+    fn drop(&mut self) {
+        if self.spans.is_empty() {
+            return;
+        }
+        if let Some(dst) = self.job.worker_spans.get(self.worker) {
+            let mut guard = lock(dst);
+            if guard.is_empty() {
+                std::mem::swap(&mut *guard, &mut self.spans);
+            } else {
+                guard.append(&mut self.spans);
+            }
+        }
+    }
+}
+
+#[inline]
+fn compute_job_wakes(
+    rt: &mut Runtime,
+    ready_pushes: usize,
+    self_claims: usize,
+    finishing: bool,
+) -> usize {
+    let pending = std::mem::take(&mut rt.pending_wakes);
+    if rt.aborted || finishing {
+        if rt.waiting_job_workers > 0 {
+            usize::MAX
+        } else {
+            0
+        }
+    } else {
+        (ready_pushes + pending)
+            .saturating_sub(self_claims)
+            .min(rt.waiting_job_workers)
+    }
+}
+
+#[inline]
+fn fire_job_wakes(cv: &Condvar, wakes: usize) {
+    if wakes == usize::MAX {
+        cv.notify_all();
+    } else {
+        for _ in 0..wakes {
+            cv.notify_one();
+        }
+    }
+}
+
+#[inline]
+fn self_claims_for(shared: &PoolShared) -> usize {
+    if shared.has_compute.load(Ordering::Acquire) {
+        0
+    } else {
+        1
     }
 }
 
@@ -1718,23 +2234,91 @@ fn complete_external_request<const PROFILED: bool>(
     shared: &Option<Arc<PoolShared>>,
     result: ExternalResult,
 ) {
-    let woken_at = Instant::now();
-    let (to_cancel, should_notify_job, should_notify_pool) = {
-        let mut rt = lock(&job.state.0);
-        let Some(entry) = rt.in_flight_external.get(&result.request_id) else {
-            return;
-        };
-        if entry.generation != result.generation {
+    let woken_at = (PROFILED && job.options.collect_timings).then(Instant::now);
+    let ExternalResult {
+        request_id,
+        generation,
+        outcome,
+        started_at,
+        completed_at,
+    } = result;
+
+    let mut release_defaults = Vec::new();
+    let mut release_named = Vec::new();
+
+    let (entry, write_res) = match outcome {
+        Ok(outputs) => {
+            let entry = {
+                let mut rt = lock(&job.state.0);
+                let Some(entry) = take_external(&mut rt, request_id, generation) else {
+                    drop(rt);
+                    drop(outputs);
+                    return;
+                };
+                // Hold a virtual running slot while validating and writing outputs unlocked.
+                rt.running += 1;
+                entry
+            };
+            let res = validate_and_write_outputs(&job.plan, &job.outputs, entry.task, outputs);
+            (entry, Some(res))
+        }
+        Err(err) => {
+            let (to_cancel, wakes, notify_pool) = {
+                let mut rt = lock(&job.state.0);
+                let Some(entry) = take_external(&mut rt, request_id, generation) else {
+                    return;
+                };
+                let id = entry.task;
+                push_external_span::<PROFILED>(
+                    job,
+                    &mut rt,
+                    id,
+                    entry.class,
+                    entry.submit_worker,
+                    entry.submitted_at,
+                    started_at,
+                    completed_at,
+                    woken_at,
+                    false,
+                );
+                let unblocked = release_resources(&job.plan, &mut rt, id);
+                collect_consumed_releases(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
+                let name = job.plan.tasks()[id].name().to_string();
+                handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
+                let to_cancel = if rt.aborted {
+                    drain_cancels(&mut rt)
+                } else {
+                    Vec::new()
+                };
+                let finishing = (rt.aborted && rt.running == 0)
+                    || (!rt.aborted && rt.running == 0 && rt.awaiting_external == 0);
+                let wakes = compute_job_wakes(&mut rt, unblocked, 0, finishing);
+                let notify_pool = finishing || rt.aborted;
+                (to_cancel, wakes, notify_pool)
+            };
+            drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+            fire_job_wakes(&job.state.1, wakes);
+            if notify_pool
+                && let Some(shared) = shared
+                && shared.pool_waiters.load(Ordering::Acquire) > 0
+            {
+                shared.cv.notify_all();
+            }
+            send_cancels(job.external_router.as_ref(), to_cancel);
             return;
         }
-        let entry = rt
-            .in_flight_external
-            .remove(&result.request_id)
-            .expect("entry existed");
-        rt.awaiting_external = rt.awaiting_external.saturating_sub(1);
+    };
 
+    let (to_cancel, wakes, notify_pool) = {
+        let mut rt = lock(&job.state.0);
+        rt.running = rt.running.saturating_sub(1);
         let id = entry.task;
-        let succeeded = result.outcome.is_ok();
         push_external_span::<PROFILED>(
             job,
             &mut rt,
@@ -1742,33 +2326,32 @@ fn complete_external_request<const PROFILED: bool>(
             entry.class,
             entry.submit_worker,
             entry.submitted_at,
-            result.started_at,
-            result.completed_at,
+            started_at,
+            completed_at,
             woken_at,
-            succeeded,
+            true,
         );
-
         let unblocked = release_resources(&job.plan, &mut rt, id);
-        release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+        collect_consumed_releases(
+            &job.plan,
+            &mut rt,
+            id,
+            &mut release_defaults,
+            &mut release_named,
+        );
         let mut ready_pushes = unblocked;
-        match result.outcome {
-            Ok(outputs) => match deliver_outputs(&job.plan, &mut rt, &job.outputs, id, outputs) {
-                Ok(()) => {
-                    rt.state[id] = TaskState::Done;
-                    rt.completed.push(id);
-                    ready_pushes += push_successors(&job.plan, &mut rt, id);
-                }
-                Err(err) => {
-                    let name = job.plan.tasks()[id].name().to_string();
-                    handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
-                }
-            },
+        match write_res.expect("Ok branch always sets write_res") {
+            Ok(released) => {
+                rt.released_outputs += released;
+                rt.state[id] = TaskState::Done;
+                rt.completed.push(id);
+                ready_pushes += push_successors(&job.plan, &mut rt, id);
+            }
             Err(err) => {
                 let name = job.plan.tasks()[id].name().to_string();
                 handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
             }
         }
-
         let to_cancel = if rt.aborted {
             drain_cancels(&mut rt)
         } else {
@@ -1776,17 +2359,17 @@ fn complete_external_request<const PROFILED: bool>(
         };
         let finishing = (rt.aborted && rt.running == 0)
             || (!rt.aborted && rt.running == 0 && rt.awaiting_external == 0);
-        let wake = finishing || rt.aborted || ready_pushes > 0 || rt.pending_wakes > 0;
-        if wake {
-            rt.pending_wakes = 0;
-        }
-        (to_cancel, wake, wake)
+        let wakes = compute_job_wakes(&mut rt, ready_pushes, 0, finishing);
+        let notify_pool = finishing || rt.aborted;
+        (to_cancel, wakes, notify_pool)
     };
 
-    if should_notify_job {
-        job.state.1.notify_all();
-    }
-    if should_notify_pool && let Some(shared) = shared {
+    drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+    fire_job_wakes(&job.state.1, wakes);
+    if notify_pool
+        && let Some(shared) = shared
+        && shared.pool_waiters.load(Ordering::Acquire) > 0
+    {
         shared.cv.notify_all();
     }
     send_cancels(job.external_router.as_ref(), to_cancel);
@@ -1796,28 +2379,30 @@ fn expire_external_deadlines<const PROFILED: bool>(
     job: &Arc<Job>,
     rt: &mut Runtime,
     now: Instant,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
 ) -> (Vec<(DeviceClass, u64)>, usize) {
-    let expired_ids: Vec<u64> = rt
-        .in_flight_external
-        .iter()
-        .filter_map(|(&id, entry)| {
-            entry
-                .deadline
-                .is_some_and(|dl| now >= dl)
-                .then_some(id)
-        })
-        .collect();
-    if expired_ids.is_empty() {
-        return (Vec::new(), 0);
-    }
-
-    let mut to_cancel = Vec::with_capacity(expired_ids.len());
+    let mut to_cancel = Vec::new();
     let mut unblocked = 0usize;
-    for req_id in expired_ids {
-        let Some(entry) = rt.in_flight_external.remove(&req_id) else {
+    while let Some(&Reverse((dl, req_id))) = rt.external_deadlines.peek() {
+        if now < dl {
+            break;
+        }
+        rt.external_deadlines.pop();
+        let (slot, generation) = unpack_request_id(req_id);
+        let live = rt
+            .in_flight_external
+            .get(slot as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| {
+                e.request_id == req_id && e.generation == generation && e.deadline == Some(dl)
+            });
+        if !live {
+            continue;
+        }
+        let Some(entry) = take_external(rt, req_id, generation) else {
             continue;
         };
-        rt.awaiting_external = rt.awaiting_external.saturating_sub(1);
         to_cancel.push((entry.class, req_id));
 
         let id = entry.task;
@@ -1830,12 +2415,12 @@ fn expire_external_deadlines<const PROFILED: bool>(
             entry.submitted_at,
             None,
             now,
-            now,
+            PROFILED.then_some(now),
             false,
         );
 
         unblocked += release_resources(&job.plan, rt, id);
-        release_consumed_inputs(&job.plan, rt, &job.outputs, id);
+        collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
         let name = job.plan.tasks()[id].name().to_string();
         handle_failure(
             &job.plan,
@@ -1858,7 +2443,9 @@ fn submit_external_task<const PROFILED: bool>(
     job: &Arc<Job>,
     shared: &Arc<PoolShared>,
     id: TaskId,
-    mut claimed: RunningTask,
+    mut claimed: RunningTask<'_>,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
 ) {
     let task = &job.plan.tasks()[id];
     let ctx = job.context.for_task(id);
@@ -1872,10 +2459,10 @@ fn submit_external_task<const PROFILED: bool>(
     let req = match prepared {
         Ok(Ok(req)) => req,
         Ok(Err(err)) => {
-            let (to_cancel, finishing, unblocked) = {
+            let (to_cancel, wakes, notify_pool) = {
                 let mut rt = lock(&job.state.0);
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
                 let name = task.name().to_string();
                 handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
                 let to_cancel = if rt.aborted {
@@ -1886,25 +2473,23 @@ fn submit_external_task<const PROFILED: bool>(
                 claimed.release(&mut rt);
                 let finishing = (rt.aborted && rt.running == 0)
                     || (!rt.aborted && rt.running == 0 && rt.awaiting_external == 0);
-                if unblocked > 0 || rt.aborted {
-                    notify_ready(&job.state.1, &mut rt, unblocked);
-                }
-                (to_cancel, finishing, unblocked)
+                let wakes = compute_job_wakes(&mut rt, unblocked, self_claims_for(shared), finishing);
+                let notify_pool = finishing || rt.aborted;
+                (to_cancel, wakes, notify_pool)
             };
-            if finishing {
-                job.state.1.notify_all();
-            }
-            if finishing || unblocked > 0 {
+            drop_released_outputs(&job.outputs, release_defaults, release_named);
+            fire_job_wakes(&job.state.1, wakes);
+            if notify_pool && shared.pool_waiters.load(Ordering::Acquire) > 0 {
                 shared.cv.notify_all();
             }
             send_cancels(job.external_router.as_ref(), to_cancel);
             return;
         }
         Err(_) => {
-            let (to_cancel, finishing, unblocked) = {
+            let (to_cancel, wakes, notify_pool) = {
                 let mut rt = lock(&job.state.0);
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
                 let name = task.name().to_string();
                 handle_failure(
                     &job.plan,
@@ -1922,15 +2507,13 @@ fn submit_external_task<const PROFILED: bool>(
                 claimed.release(&mut rt);
                 let finishing = (rt.aborted && rt.running == 0)
                     || (!rt.aborted && rt.running == 0 && rt.awaiting_external == 0);
-                if unblocked > 0 || rt.aborted {
-                    notify_ready(&job.state.1, &mut rt, unblocked);
-                }
-                (to_cancel, finishing, unblocked)
+                let wakes = compute_job_wakes(&mut rt, unblocked, self_claims_for(shared), finishing);
+                let notify_pool = finishing || rt.aborted;
+                (to_cancel, wakes, notify_pool)
             };
-            if finishing {
-                job.state.1.notify_all();
-            }
-            if finishing || unblocked > 0 {
+            drop_released_outputs(&job.outputs, release_defaults, release_named);
+            fire_job_wakes(&job.state.1, wakes);
+            if notify_pool && shared.pool_waiters.load(Ordering::Acquire) > 0 {
                 shared.cv.notify_all();
             }
             send_cancels(job.external_router.as_ref(), to_cancel);
@@ -1938,43 +2521,50 @@ fn submit_external_task<const PROFILED: bool>(
         }
     };
 
-    let submitted_at = Instant::now();
-    let deadline = req.deadline.map(|d| submitted_at + d);
+    let need_submitted = (PROFILED && job.options.collect_timings) || req.deadline.is_some();
+    let submitted_at = need_submitted.then(Instant::now);
+    let deadline = req
+        .deadline
+        .map(|d| submitted_at.expect("clock read when deadline set") + d);
     let req_class = req.class;
 
     let (request_id, generation) = {
         let mut rt = lock(&job.state.0);
         if rt.aborted {
             let unblocked = release_resources(&job.plan, &mut rt, id);
-            release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+            collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
             claimed.release(&mut rt);
             let finishing = rt.running == 0;
+            let wakes = compute_job_wakes(&mut rt, unblocked, self_claims_for(shared), finishing);
             drop(rt);
-            if finishing || unblocked > 0 {
-                job.state.1.notify_all();
+            drop_released_outputs(&job.outputs, release_defaults, release_named);
+            fire_job_wakes(&job.state.1, wakes);
+            if shared.pool_waiters.load(Ordering::Acquire) > 0 {
                 shared.cv.notify_all();
             }
             return;
         }
-        let request_id = rt.next_request_id;
-        rt.next_request_id = rt.next_request_id.wrapping_add(1).max(1);
-        let generation = 1u32;
-        rt.in_flight_external.insert(
-            request_id,
+        let (request_id, generation, earlier_deadline) = insert_external(
+            &mut rt,
             InFlightExternal {
+                request_id: 0,
                 task: id,
                 class: req_class,
-                generation,
+                generation: 0,
                 submit_worker: worker,
                 submitted_at,
                 deadline,
             },
         );
-        rt.awaiting_external += 1;
         rt.state[id] = TaskState::AwaitingExternal;
         // Release the CPU worker slot atomically while transitioning to
         // AwaitingExternal so the worker immediately picks up other CPU tasks.
         claimed.release(&mut rt);
+        let wake_deadline = earlier_deadline && rt.waiting_job_workers > 0;
+        drop(rt);
+        if wake_deadline {
+            job.state.1.notify_one();
+        }
         (request_id, generation)
     };
 
@@ -1991,7 +2581,11 @@ fn submit_external_task<const PROFILED: bool>(
                 ))
                 .with_code("no_external_backend")),
                 started_at: None,
-                completed_at: Instant::now(),
+                completed_at: if PROFILED && job.options.collect_timings {
+                    Instant::now()
+                } else {
+                    job.start
+                },
             },
         );
         return;
@@ -2024,121 +2618,365 @@ fn submit_external_task<const PROFILED: bool>(
                 generation,
                 outcome: Err(err),
                 started_at: None,
-                completed_at: Instant::now(),
+                completed_at: if PROFILED && job.options.collect_timings {
+                    Instant::now()
+                } else {
+                    job.start
+                },
             },
         );
     }
 }
 
+enum TakeResult {
+    Ready(TaskId),
+    CheckSkip(TaskId),
+}
+
 fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<PoolShared>) {
     let has_external = job.plan.has_external();
+    let has_skip = job.plan.has_skip_policies();
+    let mut flusher = SpanFlusher::new(job, worker);
+    let mut release_defaults = Vec::new();
+    let mut release_named = Vec::new();
     let mut wake_started: Option<Instant> = None;
+
     'work: loop {
-        if let Some(started) = wake_started.take() {
-            trace_worker_span(job, worker, WorkerPhase::Wake, started);
+        if PROFILED && let Some(started) = wake_started.take() {
+            flusher.record::<PROFILED>(WorkerPhase::Wake, Some(started));
         }
-        let phase = WorkerPhaseScope::enter(job, worker);
-        let compute_started = Instant::now();
-        let compute = read_compute(shared);
-        trace_worker_span(job, worker, WorkerPhase::LockWait, compute_started);
-        if let Some(compute) = compute {
-            if compute.try_help_one(worker) {
-                phase.finish(WorkerPhase::Compute);
-                continue;
+
+        if shared.has_compute.load(Ordering::Acquire) {
+            let phase_started = trace_now::<PROFILED>(job);
+            let compute = read_compute(shared);
+            let after_lock = flusher.record::<PROFILED>(WorkerPhase::LockWait, phase_started);
+            if let Some(compute) = compute {
+                if compute.try_help_one(worker) {
+                    flusher.record::<PROFILED>(WorkerPhase::Compute, after_lock);
+                    continue;
+                }
+                if compute.has_available_work() {
+                    flusher.record::<PROFILED>(WorkerPhase::Scheduler, after_lock);
+                    continue 'work;
+                }
             }
-            if compute.has_available_work() {
-                phase.finish(WorkerPhase::Scheduler);
-                continue 'work;
-            }
+            flusher.record::<PROFILED>(WorkerPhase::Scheduler, after_lock);
         }
-        phase.finish(WorkerPhase::Scheduler);
 
         let (id, mut claimed, continuation) = {
-            let lock_started = Instant::now();
+            let lock_started = trace_now::<PROFILED>(job);
             let mut rt = lock(&job.state.0);
-            trace_worker_span(job, worker, WorkerPhase::LockWait, lock_started);
+            let mut after_lock = flusher.record::<PROFILED>(WorkerPhase::LockWait, lock_started);
             loop {
+                if PROFILED && let Some(started) = wake_started.take() {
+                    after_lock = flusher.record::<PROFILED>(WorkerPhase::Wake, Some(started));
+                }
                 if rt.aborted && rt.running == 0 {
                     return;
                 }
                 if !rt.aborted {
-                    let ready_started = Instant::now();
-                    let ready = take_ready(job, &mut rt, job.options.order_shim, worker);
-                    if let Some(id) = ready {
-                        trace_worker_span(job, worker, WorkerPhase::Claim, ready_started);
-                        let mut guard = RunningTask::new(Arc::clone(&job.state));
-                        guard.claim(&mut rt);
-                        if !has_external || !job.plan.tasks()[id].is_external() {
-                            rt.max_concurrency = rt.max_concurrency.max(rt.running);
+                    let ready_started = if PROFILED && job.options.collect_worker_trace {
+                        Some(after_lock.unwrap_or_else(Instant::now))
+                    } else {
+                        None
+                    };
+                    let taken = take_ready(&job.plan, &mut rt, job.options.order_shim, has_skip);
+                    match taken {
+                        Some(TakeResult::Ready(id)) => {
+                            after_lock = flusher.record::<PROFILED>(WorkerPhase::Claim, ready_started);
+                            let _ = after_lock;
+                            let mut guard = RunningTask::new(&job.state);
+                            guard.claim(&mut rt);
+                            if !has_external || !job.plan.tasks()[id].is_external() {
+                                rt.max_concurrency = rt.max_concurrency.max(rt.running);
+                            }
+                            rt.state[id] = TaskState::Running;
+                            let continuation = rt.continuations[id].take();
+                            break (id, guard, continuation);
                         }
-                        rt.state[id] = TaskState::Running;
-                        let continuation = rt.continuations[id].take();
-                        break (id, guard, continuation);
+                        Some(TakeResult::CheckSkip(id)) => {
+                            let mut guard = RunningTask::new(&job.state);
+                            guard.claim(&mut rt);
+                            rt.state[id] = TaskState::Running;
+                            drop(rt);
+
+                            let skip_started = trace_now::<PROFILED>(job);
+                            let policy = job.plan.skip()[id]
+                                .as_ref()
+                                .expect("CheckSkip only returned when policy exists");
+                            let ctx = job.context.for_task(id);
+                            let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || policy.should_skip(&ctx),
+                            ));
+                            match decision {
+                                Ok(false) => {
+                                    flusher.record::<PROFILED>(WorkerPhase::SkipCheck, skip_started);
+                                    rt = lock(&job.state.0);
+                                    if rt.aborted {
+                                        rt.state[id] = TaskState::Pending;
+                                        guard.release(&mut rt);
+                                        let finishing = rt.running == 0;
+                                        let wakes = compute_job_wakes(&mut rt, 0, self_claims_for(shared), finishing);
+                                        drop(rt);
+                                        fire_job_wakes(&job.state.1, wakes);
+                                        if finishing && shared.pool_waiters.load(Ordering::Acquire) > 0 {
+                                            shared.cv.notify_all();
+                                        }
+                                        continue 'work;
+                                    }
+                                    let blocking = job.plan.resource_use()[id]
+                                        .iter()
+                                        .copied()
+                                        .find(|&resource| rt.resource_owner[resource].is_some());
+                                    if let Some(resource) = blocking {
+                                        rt.state[id] = TaskState::Pending;
+                                        rt.blocked[resource].push_back(id);
+                                        let unblocked = wake_free_resources_except(
+                                            &job.plan,
+                                            &mut rt,
+                                            id,
+                                            Some(resource),
+                                        );
+                                        guard.release(&mut rt);
+                                        if unblocked > 0 {
+                                            rt.pending_wakes += unblocked;
+                                        }
+                                        after_lock = trace_now::<PROFILED>(job);
+                                        continue;
+                                    }
+                                    for &resource in &job.plan.resource_use()[id] {
+                                        rt.resource_owner[resource] = Some(id);
+                                    }
+                                    if !has_external || !job.plan.tasks()[id].is_external() {
+                                        rt.max_concurrency = rt.max_concurrency.max(rt.running);
+                                    }
+                                    let continuation = rt.continuations[id].take();
+                                    break (id, guard, continuation);
+                                }
+                                Ok(true) => {
+                                    let produced =
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                            || policy.defaults(&ctx),
+                                        ));
+                                    let write_res = produced.map(|values| {
+                                        validate_and_write_outputs(
+                                            &job.plan,
+                                            &job.outputs,
+                                            id,
+                                            values,
+                                        )
+                                    });
+                                    let (to_cancel, wakes, notify_pool) = {
+                                        let mut rt = lock(&job.state.0);
+                                        let unblocked = wake_free_resources(&job.plan, &mut rt, id);
+                                        collect_consumed_releases(
+                                            &job.plan,
+                                            &mut rt,
+                                            id,
+                                            &mut release_defaults,
+                                            &mut release_named,
+                                        );
+                                        let mut ready_pushes = unblocked;
+                                        match write_res {
+                                            Ok(Ok(released)) => {
+                                                rt.released_outputs += released;
+                                                rt.state[id] = TaskState::Done;
+                                                rt.completed.push(id);
+                                                rt.skipped_nodes.push(id);
+                                                ready_pushes += push_successors(&job.plan, &mut rt, id);
+                                            }
+                                            Ok(Err(err)) => {
+                                                let name = job.plan.tasks()[id].name().to_string();
+                                                handle_failure(
+                                                    &job.plan,
+                                                    &mut rt,
+                                                    id,
+                                                    &name,
+                                                    err,
+                                                    job.options.failure_policy,
+                                                );
+                                            }
+                                            Err(_) => {
+                                                let name = job.plan.tasks()[id].name().to_string();
+                                                handle_failure(
+                                                    &job.plan,
+                                                    &mut rt,
+                                                    id,
+                                                    &name,
+                                                    TaskError::new("skip default_outputs panicked"),
+                                                    job.options.failure_policy,
+                                                );
+                                            }
+                                        }
+                                        let to_cancel = if has_external && rt.aborted {
+                                            drain_cancels(&mut rt)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        guard.release(&mut rt);
+                                        let finishing = (rt.aborted && rt.running == 0)
+                                            || (!rt.aborted
+                                                && rt.running == 0
+                                                && (!has_external || rt.awaiting_external == 0));
+                                        let wakes = compute_job_wakes(
+                                            &mut rt,
+                                            ready_pushes,
+                                            self_claims_for(shared),
+                                            finishing,
+                                        );
+                                        let notify_pool = finishing || rt.aborted;
+                                        (to_cancel, wakes, notify_pool)
+                                    };
+                                    drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+                                    fire_job_wakes(&job.state.1, wakes);
+                                    if notify_pool && shared.pool_waiters.load(Ordering::Acquire) > 0 {
+                                        shared.cv.notify_all();
+                                    }
+                                    send_cancels(job.external_router.as_ref(), to_cancel);
+                                    flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
+                                    continue 'work;
+                                }
+                                Err(_) => {
+                                    let (to_cancel, wakes, notify_pool) = {
+                                        let mut rt = lock(&job.state.0);
+                                        let unblocked = wake_free_resources(&job.plan, &mut rt, id);
+                                        collect_consumed_releases(
+                                            &job.plan,
+                                            &mut rt,
+                                            id,
+                                            &mut release_defaults,
+                                            &mut release_named,
+                                        );
+                                        let name = job.plan.tasks()[id].name().to_string();
+                                        handle_failure(
+                                            &job.plan,
+                                            &mut rt,
+                                            id,
+                                            &name,
+                                            TaskError::new("skip predicate panicked"),
+                                            job.options.failure_policy,
+                                        );
+                                        let to_cancel = if has_external && rt.aborted {
+                                            drain_cancels(&mut rt)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        guard.release(&mut rt);
+                                        let finishing = (rt.aborted && rt.running == 0)
+                                            || (!rt.aborted
+                                                && rt.running == 0
+                                                && (!has_external || rt.awaiting_external == 0));
+                                        let wakes = compute_job_wakes(
+                                            &mut rt,
+                                            unblocked,
+                                            self_claims_for(shared),
+                                            finishing,
+                                        );
+                                        let notify_pool = finishing || rt.aborted;
+                                        (to_cancel, wakes, notify_pool)
+                                    };
+                                    drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+                                    fire_job_wakes(&job.state.1, wakes);
+                                    if notify_pool && shared.pool_waiters.load(Ordering::Acquire) > 0 {
+                                        shared.cv.notify_all();
+                                    }
+                                    send_cancels(job.external_router.as_ref(), to_cancel);
+                                    flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
+                                    continue 'work;
+                                }
+                            }
+                        }
+                        None => {
+                            after_lock =
+                                flusher.record::<PROFILED>(WorkerPhase::ReadyScan, ready_started);
+                        }
                     }
-                    trace_worker_span(job, worker, WorkerPhase::ReadyScan, ready_started);
                 }
                 if rt.running == 0 && (!has_external || rt.awaiting_external == 0) {
                     return;
                 }
-                let compute = read_compute(shared);
-                if let Some(compute) = compute
-                    && compute.has_available_work()
-                {
-                    drop(rt);
-                    continue 'work;
+                if shared.has_compute.load(Ordering::Acquire) {
+                    let compute = read_compute(shared);
+                    if let Some(compute) = compute
+                        && compute.has_available_work()
+                    {
+                        drop(rt);
+                        continue 'work;
+                    }
                 }
 
                 // Pure-CPU fast path: skip external deadline inspection completely.
                 if has_external && !rt.aborted && rt.awaiting_external > 0 {
-                    let earliest = rt
-                        .in_flight_external
-                        .values()
-                        .filter_map(|entry| entry.deadline)
-                        .min();
-                    if let Some(deadline) = earliest {
+                    if let Some(deadline) = peek_earliest_deadline(&mut rt) {
                         let now = Instant::now();
                         if now >= deadline {
-                            let (to_cancel, unblocked) =
-                                expire_external_deadlines::<PROFILED>(job, &mut rt, now);
-                            let wake = rt.aborted
-                                || unblocked > 0
-                                || (rt.running == 0 && rt.awaiting_external == 0);
+                            let (to_cancel, unblocked) = expire_external_deadlines::<PROFILED>(
+                                job,
+                                &mut rt,
+                                now,
+                                &mut release_defaults,
+                                &mut release_named,
+                            );
+                            let finishing = (rt.aborted && rt.running == 0)
+                                || (!rt.aborted && rt.running == 0 && rt.awaiting_external == 0);
+                            let wakes = compute_job_wakes(
+                                &mut rt,
+                                unblocked,
+                                self_claims_for(shared),
+                                finishing,
+                            );
+                            let notify_pool = finishing || rt.aborted;
                             drop(rt);
-                            if wake {
-                                job.state.1.notify_all();
+                            drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+                            fire_job_wakes(&job.state.1, wakes);
+                            if notify_pool && shared.pool_waiters.load(Ordering::Acquire) > 0 {
                                 shared.cv.notify_all();
                             }
                             send_cancels(job.external_router.as_ref(), to_cancel);
                             continue 'work;
                         }
-                        let parked = WorkerPhaseScope::enter(job, worker);
+                        let wait_started = after_lock.or_else(|| trace_now::<PROFILED>(job));
+                        rt.waiting_job_workers += 1;
                         let (guard, _) = job
                             .state
                             .1
                             .wait_timeout(rt, deadline - now)
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        parked.finish(WorkerPhase::JobWait);
-                        wake_started = Some(Instant::now());
-                        drop(guard);
-                        continue 'work;
+                        rt = guard;
+                        rt.waiting_job_workers = rt.waiting_job_workers.saturating_sub(1);
+                        let wake_ts = flusher.record::<PROFILED>(WorkerPhase::JobWait, wait_started);
+                        wake_started = wake_ts;
+                        after_lock = wake_ts;
+                        continue;
                     }
                 }
 
-                let parked = WorkerPhaseScope::enter(job, worker);
+                let wait_started = after_lock.or_else(|| trace_now::<PROFILED>(job));
+                rt.waiting_job_workers += 1;
                 let guard = job
                     .state
                     .1
                     .wait(rt)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                parked.finish(WorkerPhase::JobWait);
-                wake_started = Some(Instant::now());
-                drop(guard);
-                continue 'work;
+                rt = guard;
+                rt.waiting_job_workers = rt.waiting_job_workers.saturating_sub(1);
+                let wake_ts = flusher.record::<PROFILED>(WorkerPhase::JobWait, wait_started);
+                wake_started = wake_ts;
+                after_lock = wake_ts;
+                continue;
             }
         };
 
         if has_external && job.plan.tasks()[id].is_external() {
-            submit_external_task::<PROFILED>(worker, job, shared, id, claimed);
+            submit_external_task::<PROFILED>(
+                worker,
+                job,
+                shared,
+                id,
+                claimed,
+                &mut release_defaults,
+                &mut release_named,
+            );
             continue 'work;
         }
 
@@ -2151,32 +2989,80 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             }
         }
 
-        let dispatch_started = Instant::now();
+        let dispatch_started = trace_now::<PROFILED>(job);
         let ctx = job.context.for_task(id);
-        let timing = TaskTimingScope::start::<PROFILED>(job);
-        trace_worker_span(job, worker, WorkerPhase::Dispatch, dispatch_started);
+        let pre_task_ts = if PROFILED
+            && (job.options.collect_timings || job.options.collect_worker_trace)
+        {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let timing = if PROFILED && job.options.collect_timings {
+            Some(TaskTimingScope::start_at(
+                job,
+                pre_task_ts.expect("clock read when profiled"),
+            ))
+        } else {
+            None
+        };
+        flusher.push::<PROFILED>(WorkerPhase::Dispatch, dispatch_started, pre_task_ts);
         let _trace = (PROFILED && job.options.collect_timings)
             .then(|| TaskTraceGuard::enter(id, job.start));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             job.plan.tasks()[id].run_outcome_with_continuation(&ctx, continuation)
         }));
-        let timing = timing.map(TaskTimingScope::finish);
-        let finalize_started = Instant::now();
-        let lock_started = Instant::now();
+        let after_task = if PROFILED
+            && (job.options.collect_timings || job.options.collect_worker_trace)
+        {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let timing = timing.map(|scope| scope.finish_at(after_task.expect("clock read")));
+        let finalize_started = after_task;
+
+        // Validate and write Done outputs BEFORE locking `job.state.0`!
+        let prewritten = match outcome {
+            Ok(TaskResult::Done(outputs)) => {
+                let res = validate_and_write_outputs(&job.plan, &job.outputs, id, outputs);
+                DoneOutcome::Done(res)
+            }
+            Ok(TaskResult::Yield(cont)) => DoneOutcome::Yield(cont),
+            Ok(TaskResult::Prune(reason)) => DoneOutcome::Prune(reason),
+            Ok(TaskResult::Failed(err)) => DoneOutcome::Failed(err),
+            Err(_) => DoneOutcome::Panicked,
+        };
+
+        let lock_started = if PROFILED && job.options.collect_worker_trace {
+            if matches!(prewritten, DoneOutcome::Done(_)) {
+                Some(Instant::now())
+            } else {
+                finalize_started
+            }
+        } else {
+            None
+        };
         let mut rt = lock(&job.state.0);
-        trace_worker_span(job, worker, WorkerPhase::LockWait, lock_started);
+        flusher.record::<PROFILED>(WorkerPhase::LockWait, lock_started);
         push_task_timing::<PROFILED>(&mut rt, worker, id, timing);
 
-        match outcome {
-            Ok(TaskResult::Done(outputs)) => {
+        let ready_pushes = match prewritten {
+            DoneOutcome::Done(res) => {
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
-                match deliver_outputs(&job.plan, &mut rt, &job.outputs, id, outputs) {
-                    Ok(()) => {
+                collect_consumed_releases(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
+                match res {
+                    Ok(released) => {
+                        rt.released_outputs += released;
                         rt.state[id] = TaskState::Done;
                         rt.completed.push(id);
-                        let ready_pushes = unblocked + push_successors(&job.plan, &mut rt, id);
-                        notify_ready(&job.state.1, &mut rt, ready_pushes);
+                        unblocked + push_successors(&job.plan, &mut rt, id)
                     }
                     Err(err) => {
                         let name = job.plan.tasks()[id].name().to_string();
@@ -2188,31 +3074,43 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                             err,
                             job.options.failure_policy,
                         );
-                        notify_ready(&job.state.1, &mut rt, unblocked);
+                        unblocked
                     }
                 }
             }
-            Ok(TaskResult::Yield(continuation)) => {
+            DoneOutcome::Yield(continuation) => {
                 rt.continuations[id] = Some(continuation);
                 rt.state[id] = TaskState::Pending;
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                push_ready(&job.plan, &mut rt, id);
-                notify_ready(&job.state.1, &mut rt, unblocked + 1);
+                push_ready(&mut rt, id);
+                unblocked + 1
             }
-            Ok(TaskResult::Prune(reason)) => {
+            DoneOutcome::Prune(reason) => {
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
                 rt.state[id] = TaskState::Pruned;
                 rt.pruned.push(PrunedTask {
                     id,
                     reason: PruneReason(reason.0),
                 });
                 propagate_skip(&job.plan, &mut rt, id, SkipReason::Pruned { task: id });
-                notify_ready(&job.state.1, &mut rt, unblocked);
+                unblocked
             }
-            Ok(TaskResult::Failed(err)) => {
+            DoneOutcome::Failed(err) => {
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
                 let name = job.plan.tasks()[id].name().to_string();
                 handle_failure(
                     &job.plan,
@@ -2222,11 +3120,17 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     err,
                     job.options.failure_policy,
                 );
-                notify_ready(&job.state.1, &mut rt, unblocked);
+                unblocked
             }
-            Err(_) => {
+            DoneOutcome::Panicked => {
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                release_consumed_inputs(&job.plan, &mut rt, &job.outputs, id);
+                collect_consumed_releases(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
                 let name = job.plan.tasks()[id].name().to_string();
                 handle_failure(
                     &job.plan,
@@ -2236,9 +3140,9 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     TaskError::new("task panicked"),
                     job.options.failure_policy,
                 );
-                notify_ready(&job.state.1, &mut rt, unblocked);
+                unblocked
             }
-        }
+        };
 
         let to_cancel = if has_external && rt.aborted {
             drain_cancels(&mut rt)
@@ -2248,14 +3152,26 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         claimed.release(&mut rt);
         let finishing = (rt.aborted && rt.running == 0)
             || (!rt.aborted && rt.running == 0 && (!has_external || rt.awaiting_external == 0));
+        let wakes = compute_job_wakes(&mut rt, ready_pushes, self_claims_for(shared), finishing);
+        let notify_pool = finishing || rt.aborted;
         drop(rt);
-        if finishing {
-            job.state.1.notify_all();
+
+        fire_job_wakes(&job.state.1, wakes);
+        if notify_pool && shared.pool_waiters.load(Ordering::Acquire) > 0 {
+            shared.cv.notify_all();
         }
-        shared.cv.notify_all();
         send_cancels(job.external_router.as_ref(), to_cancel);
-        trace_worker_span(job, worker, WorkerPhase::Finalize, finalize_started);
+        drop_released_outputs(&job.outputs, &release_defaults, &release_named);
+        flusher.record::<PROFILED>(WorkerPhase::Finalize, finalize_started);
     }
+}
+
+enum DoneOutcome {
+    Done(Result<usize, TaskError>),
+    Yield(TaskContinuation),
+    Prune(PruneReason),
+    Failed(TaskError),
+    Panicked,
 }
 
 #[cold]
@@ -2276,14 +3192,7 @@ fn handle_failure(
     });
     match policy {
         FailurePolicy::AbortRun => {
-            rt.aborted = true;
-            for bucket in &mut rt.ready {
-                bucket.clear();
-            }
-            rt.ready_bits = [0; 4];
-            for list in &mut rt.blocked {
-                list.clear();
-            }
+            abort_locked(rt);
         }
         FailurePolicy::BranchSkip => {
             propagate_skip(plan, rt, id, SkipReason::Failed { task: id });
@@ -2318,14 +3227,20 @@ fn push_successors(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
             rt.indegree[next] -= 1;
         }
         if rt.indegree[next] == 0 {
-            push_ready(plan, rt, next);
+            push_ready(rt, next);
             pushes += 1;
         }
     }
     pushes
 }
 
-fn try_skip(job: &Job, rt: &mut Runtime, id: TaskId) -> bool {
+fn try_skip_serial(
+    job: &Job,
+    rt: &mut Runtime,
+    id: TaskId,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
+) -> bool {
     let Some(policy) = job.plan.skip()[id].as_ref() else {
         return false;
     };
@@ -2337,14 +3252,15 @@ fn try_skip(job: &Job, rt: &mut Runtime, id: TaskId) -> bool {
         Ok(true) => {
             let produced =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| policy.defaults(&ctx)));
-            release_consumed_inputs(&job.plan, rt, &job.outputs, id);
+            collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
             match produced {
-                Ok(values) => match deliver_outputs(&job.plan, rt, &job.outputs, id, values) {
-                    Ok(()) => {
+                Ok(values) => match validate_and_write_outputs(&job.plan, &job.outputs, id, values)
+                {
+                    Ok(released) => {
+                        rt.released_outputs += released;
                         rt.state[id] = TaskState::Done;
                         rt.completed.push(id);
                         rt.skipped_nodes.push(id);
-                        rt.pending_wakes += push_successors(&job.plan, rt, id);
                     }
                     Err(err) => {
                         let name = job.plan.tasks()[id].name().to_string();
@@ -2366,7 +3282,7 @@ fn try_skip(job: &Job, rt: &mut Runtime, id: TaskId) -> bool {
             true
         }
         Err(_) => {
-            release_consumed_inputs(&job.plan, rt, &job.outputs, id);
+            collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
             let name = job.plan.tasks()[id].name().to_string();
             handle_failure(
                 &job.plan,
@@ -2381,54 +3297,136 @@ fn try_skip(job: &Job, rt: &mut Runtime, id: TaskId) -> bool {
     }
 }
 
-fn deliver_outputs(
+fn validate_and_write_outputs(
     plan: &CompiledPlan,
-    rt: &mut Runtime,
-    outputs: &Arc<RwLock<OutputStore>>,
+    outputs: &RwLock<OutputStore>,
     id: TaskId,
     values: TaskOutputs,
-) -> Result<(), TaskError> {
-    let released = validate_and_record_outputs(
+) -> Result<usize, TaskError> {
+    validate_task_outputs(
         plan.layout(),
-        outputs,
         id,
-        !plan.has_dependents()[id],
         &plan.declared_outputs()[id],
         &plan.id_output_ids()[id],
-        plan.default_consumer_counts(),
-        plan.default_retained(),
-        plan.named_consumer_counts(),
-        plan.named_retained(),
-        values,
+        &values,
     )?;
-    rt.released_outputs += released;
-    Ok(())
+    if values.is_empty() {
+        return Ok(0);
+    }
+    let leaf = !plan.has_dependents()[id];
+    let default_counts = plan.default_consumer_counts();
+    let default_retained = plan.default_retained();
+    let named_counts = plan.named_consumer_counts();
+    let named_retained = plan.named_retained();
+    let layout = plan.layout();
+
+    let (default, named, by_id) = values.into_parts();
+    let mut released = 0usize;
+    let mut store_default: Option<TaskOutput> = None;
+    let mut store_slots: Vec<(OutputSlot, TaskOutput)> = Vec::new();
+    let mut to_drop: Vec<TaskOutput> = Vec::new();
+
+    if let Some(value) = default {
+        if default_counts[id] > 0 || leaf || default_retained[id] {
+            store_default = Some(value);
+        } else {
+            released += 1;
+            to_drop.push(value);
+        }
+    }
+    for (output_id, value) in by_id {
+        match layout.slot_for_id(output_id) {
+            Some(slot) => {
+                let (needed, retained) = match slot {
+                    OutputSlot::Default(t) => (default_counts[t], default_retained[t]),
+                    OutputSlot::Named(s) => (named_counts[s], named_retained[s]),
+                };
+                if needed > 0 || leaf || retained {
+                    store_slots.push((slot, value));
+                } else {
+                    released += 1;
+                    to_drop.push(value);
+                }
+            }
+            None => {
+                released += 1;
+                to_drop.push(value);
+            }
+        }
+    }
+    if let Some(named) = named {
+        for (name, value) in named {
+            let Some(slot) = layout.slot(id, &name) else {
+                released += 1;
+                to_drop.push(value);
+                continue;
+            };
+            let (needed, retained) = match slot {
+                OutputSlot::Default(t) => (default_counts[t], default_retained[t]),
+                OutputSlot::Named(s) => (named_counts[s], named_retained[s]),
+            };
+            if needed > 0 || leaf || retained {
+                store_slots.push((slot, value));
+            } else {
+                released += 1;
+                to_drop.push(value);
+            }
+        }
+    }
+
+    if store_default.is_some() || !store_slots.is_empty() {
+        let mut store = outputs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = store_default
+            && let Some(prev) = store.defaults[id].replace(value)
+        {
+            to_drop.push(prev);
+        }
+        for (slot, value) in store_slots {
+            match slot {
+                OutputSlot::Default(t) => {
+                    if let Some(prev) = store.defaults[t].replace(value) {
+                        to_drop.push(prev);
+                    }
+                }
+                OutputSlot::Named(s) => {
+                    if let Some(prev) = store.named[s].replace(value) {
+                        to_drop.push(prev);
+                    }
+                }
+            }
+        }
+    }
+    drop(to_drop);
+    Ok(released)
 }
 
-fn release_consumed_inputs(
+fn collect_consumed_releases(
     plan: &CompiledPlan,
     rt: &mut Runtime,
-    outputs: &Arc<RwLock<OutputStore>>,
     id: TaskId,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
 ) {
-    let mut release_defaults: Vec<TaskId> = Vec::new();
-    let mut release_named: Vec<usize> = Vec::new();
+    release_defaults.clear();
+    release_named.clear();
     for &producer in &plan.dep_default()[id] {
         let count = &mut rt.default_consumer_counts[producer];
         if *count > 0 {
             *count -= 1;
-        }
-        if *count == 0 && !plan.default_retained()[producer] {
-            release_defaults.push(producer);
+            if *count == 0 && !plan.default_retained()[producer] {
+                release_defaults.push(producer);
+            }
         }
     }
     for &slot in &plan.dep_named()[id] {
         let count = &mut rt.named_consumer_counts[slot];
         if *count > 0 {
             *count -= 1;
-        }
-        if *count == 0 && !plan.named_retained()[slot] {
-            release_named.push(slot);
+            if *count == 0 && !plan.named_retained()[slot] {
+                release_named.push(slot);
+            }
         }
     }
     for &slot in &plan.id_dep_slots()[id] {
@@ -2437,69 +3435,119 @@ fn release_consumed_inputs(
                 let count = &mut rt.default_consumer_counts[task];
                 if *count > 0 {
                     *count -= 1;
-                }
-                if *count == 0 && !plan.default_retained()[task] {
-                    release_defaults.push(task);
+                    if *count == 0 && !plan.default_retained()[task] {
+                        release_defaults.push(task);
+                    }
                 }
             }
             OutputSlot::Named(slot) => {
                 let count = &mut rt.named_consumer_counts[slot];
                 if *count > 0 {
                     *count -= 1;
-                }
-                if *count == 0 && !plan.named_retained()[slot] {
-                    release_named.push(slot);
+                    if *count == 0 && !plan.named_retained()[slot] {
+                        release_named.push(slot);
+                    }
                 }
             }
         }
     }
-    let released = release_defaults.len() + release_named.len();
-    if released == 0 {
+    rt.released_outputs += release_defaults.len() + release_named.len();
+}
+
+fn drop_released_outputs(
+    outputs: &RwLock<OutputStore>,
+    release_defaults: &[TaskId],
+    release_named: &[usize],
+) {
+    if release_defaults.is_empty() && release_named.is_empty() {
         return;
     }
-    if let Ok(mut store) = outputs.write() {
-        for producer in release_defaults {
-            store.defaults[producer] = None;
+    let mut garbage: Vec<TaskOutput> =
+        Vec::with_capacity(release_defaults.len() + release_named.len());
+    {
+        let mut store = outputs
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for &producer in release_defaults {
+            if let Some(val) = store.defaults[producer].take() {
+                garbage.push(val);
+            }
         }
-        for slot in release_named {
-            store.named[slot] = None;
+        for &slot in release_named {
+            if let Some(val) = store.named[slot].take() {
+                garbage.push(val);
+            }
         }
     }
-    rt.released_outputs += released;
+    drop(garbage);
+}
+
+fn wake_one_blocked(plan: &CompiledPlan, rt: &mut Runtime, resource: usize) -> usize {
+    if rt.resource_owner[resource].is_some() {
+        return 0;
+    }
+    while let Some(waiting_id) = rt.blocked[resource].pop_front() {
+        if rt.state[waiting_id] != TaskState::Pending {
+            continue;
+        }
+        let other_blocking = plan.resource_use()[waiting_id]
+            .iter()
+            .copied()
+            .find(|&r| r != resource && rt.resource_owner[r].is_some());
+        if let Some(other) = other_blocking {
+            rt.blocked[other].push_back(waiting_id);
+            continue;
+        }
+        push_ready(rt, waiting_id);
+        return 1;
+    }
+    0
+}
+
+fn wake_free_resources(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
+    wake_free_resources_except(plan, rt, id, None)
+}
+
+fn wake_free_resources_except(
+    plan: &CompiledPlan,
+    rt: &mut Runtime,
+    id: TaskId,
+    except: Option<usize>,
+) -> usize {
+    let mut unblocked = 0;
+    for &resource in &plan.resource_use()[id] {
+        if Some(resource) == except {
+            continue;
+        }
+        if rt.resource_owner[resource].is_none() {
+            unblocked += wake_one_blocked(plan, rt, resource);
+        }
+    }
+    unblocked
 }
 
 fn release_resources(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
     let mut unblocked = 0;
     for &resource in &plan.resource_use()[id] {
         rt.resource_owner[resource] = None;
-        if rt.blocked[resource].is_empty() {
-            continue;
-        }
-        let waiting = std::mem::take(&mut rt.blocked[resource]);
-        for waiting_id in waiting {
-            if rt.state[waiting_id] == TaskState::Pending {
-                push_ready(plan, rt, waiting_id);
-                unblocked += 1;
-            }
-        }
+        unblocked += wake_one_blocked(plan, rt, resource);
     }
     unblocked
 }
 
 #[inline]
-fn push_ready(_plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) {
+fn push_ready(rt: &mut Runtime, id: TaskId) {
     let level = rt.priorities[id] as usize;
     rt.ready[level].push_back(id);
     rt.ready_bits[level / 64] |= 1u64 << (level % 64);
 }
 
 fn take_ready(
-    job: &Job,
+    plan: &CompiledPlan,
     rt: &mut Runtime,
     shim: Option<OrderShim>,
-    worker: usize,
-) -> Option<TaskId> {
-    let plan = &*job.plan;
+    has_skip: bool,
+) -> Option<TakeResult> {
     loop {
         let level = highest_ready(rt)?;
         let bucket = &mut rt.ready[level];
@@ -2515,15 +3563,15 @@ fn take_ready(
             rt.ready_bits[level / 64] &= !(1u64 << (level % 64));
         }
         if rt.state[id] != TaskState::Pending {
+            let unblocked = wake_free_resources(plan, rt, id);
+            if unblocked > 0 {
+                rt.pending_wakes += unblocked;
+            }
             continue;
         }
-        let skip_started = Instant::now();
-        let skipped = try_skip(job, rt, id);
-        if skipped {
-            trace_worker_span(job, worker, WorkerPhase::Skip, skip_started);
-            continue;
+        if has_skip && plan.skip()[id].is_some() {
+            return Some(TakeResult::CheckSkip(id));
         }
-        trace_worker_span(job, worker, WorkerPhase::SkipCheck, skip_started);
         let blocking = plan.resource_use()[id]
             .iter()
             .copied()
@@ -2535,7 +3583,7 @@ fn take_ready(
         for &resource in &plan.resource_use()[id] {
             rt.resource_owner[resource] = Some(id);
         }
-        return Some(id);
+        return Some(TakeResult::Ready(id));
     }
 }
 
@@ -2551,19 +3599,9 @@ fn highest_ready(rt: &Runtime) -> Option<usize> {
     None
 }
 
-fn notify_budget(cv: &Condvar, ready_pushes: usize, rt: &Runtime) {
-    if rt.aborted {
-        cv.notify_all();
-    } else {
-        for _ in 0..ready_pushes {
-            cv.notify_one();
-        }
-    }
-}
-
-fn notify_ready(cv: &Condvar, rt: &mut Runtime, ready_pushes: usize) {
-    let pending = std::mem::take(&mut rt.pending_wakes);
-    notify_budget(cv, ready_pushes + pending, rt);
+fn greedy_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("SHARDAG_DISABLE_GREEDY").is_some())
 }
 
 /// Default bounded drain timeout used by `DagRunner::drop`.
@@ -2582,6 +3620,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn read_compute(shared: &PoolShared) -> Option<Arc<ComputeExecutor>> {
+    if !shared.has_compute.load(Ordering::Acquire) {
+        return None;
+    }
     shared
         .compute
         .read()

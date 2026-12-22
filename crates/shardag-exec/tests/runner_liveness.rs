@@ -409,6 +409,10 @@ fn output_drop_panic_with_concurrent_blocker_keeps_pool_alive() {
     assert!(matches!(first, RunError::TaskFailed { .. }));
 
     blocker_gate.open();
+    runner
+        .get()
+        .drain_workers(Duration::from_secs(5))
+        .expect("blocker should drain after gate opens");
 
     let next_gate = Arc::new(Gate::new());
     let (started_tx, started_rx) = mpsc::channel();

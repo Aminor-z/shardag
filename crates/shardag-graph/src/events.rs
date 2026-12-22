@@ -21,7 +21,7 @@ use crate::task::{TaskId, TaskOutput};
 /// Exposed as `pub` for `shardag-exec` plumbing.
 #[derive(Default)]
 pub struct EventStore {
-    values: BTreeMap<(String, String), BTreeMap<TaskId, TaskOutput>>,
+    values: BTreeMap<String, BTreeMap<String, BTreeMap<TaskId, TaskOutput>>>,
 }
 
 impl EventStore {
@@ -30,14 +30,25 @@ impl EventStore {
     }
 
     pub fn insert(&mut self, event: &str, key: &str, producer: TaskId, value: TaskOutput) {
-        self.values
-            .entry((event.to_string(), key.to_string()))
-            .or_default()
-            .insert(producer, value);
+        if let Some(by_key) = self.values.get_mut(event) {
+            if let Some(by_producer) = by_key.get_mut(key) {
+                by_producer.insert(producer, value);
+            } else {
+                let mut by_producer = BTreeMap::new();
+                by_producer.insert(producer, value);
+                by_key.insert(key.to_string(), by_producer);
+            }
+        } else {
+            let mut by_producer = BTreeMap::new();
+            by_producer.insert(producer, value);
+            let mut by_key = BTreeMap::new();
+            by_key.insert(key.to_string(), by_producer);
+            self.values.insert(event.to_string(), by_key);
+        }
     }
 
     pub fn get(&self, event: &str, key: &str) -> Option<&BTreeMap<TaskId, TaskOutput>> {
-        self.values.get(&(event.to_string(), key.to_string()))
+        self.values.get(event)?.get(key)
     }
 }
 
@@ -93,7 +104,7 @@ impl std::fmt::Display for EventBusError {
 impl std::error::Error for EventBusError {}
 
 struct KeyEntry {
-    name: String,
+    name: Arc<str>,
     generation: u32,
     last_used_step: u64,
     live: bool,
@@ -109,7 +120,7 @@ pub struct EventBus {
     max_new_keys_per_step: usize,
     ttl_steps: u64,
     step: u64,
-    symbols: HashMap<String, SymbolHandle>,
+    symbols: HashMap<Arc<str>, SymbolHandle>,
     keys: Vec<KeyEntry>,
     free: Vec<u32>,
     new_this_step: usize,
@@ -159,8 +170,9 @@ impl EventBus {
     }
 
     /// Number of currently live keys.
+    #[inline]
     pub fn live_keys(&self) -> usize {
-        self.keys.iter().filter(|entry| entry.live).count()
+        self.keys.len() - self.free.len()
     }
 
     /// Number of keys newly interned during the current step.
@@ -190,16 +202,14 @@ impl EventBus {
         self.payloads.clear();
         let ttl = self.ttl_steps;
         for id in 0..self.keys.len() {
-            let entry = &self.keys[id];
+            let entry = &mut self.keys[id];
             if !entry.live {
                 continue;
             }
             if step.saturating_sub(entry.last_used_step) > ttl {
-                let name = entry.name.clone();
-                let generation = entry.generation.wrapping_add(1).max(1);
-                self.keys[id].live = false;
-                self.keys[id].generation = generation;
-                self.symbols.remove(&name);
+                entry.live = false;
+                entry.generation = entry.generation.wrapping_add(1).max(1);
+                self.symbols.remove(&entry.name);
                 self.free.push(id as u32);
                 self.reaped += 1;
             }
@@ -220,26 +230,27 @@ impl EventBus {
             self.deferred += 1;
             return Err(EventBusError::CapacityExceeded);
         }
-        let id = if let Some(id) = self.free.pop() {
-            id
+        let name: Arc<str> = Arc::from(key);
+        let (id, generation) = if let Some(id) = self.free.pop() {
+            let entry = &mut self.keys[id as usize];
+            let generation = entry.generation.max(1);
+            entry.name = Arc::clone(&name);
+            entry.generation = generation;
+            entry.last_used_step = self.step;
+            entry.live = true;
+            (id, generation)
         } else {
+            let id = self.keys.len() as u32;
             self.keys.push(KeyEntry {
-                name: String::new(),
+                name: Arc::clone(&name),
                 generation: 1,
-                last_used_step: 0,
-                live: false,
+                last_used_step: self.step,
+                live: true,
             });
-            (self.keys.len() - 1) as u32
-        };
-        let generation = self.keys[id as usize].generation.max(1);
-        self.keys[id as usize] = KeyEntry {
-            name: key.to_string(),
-            generation,
-            last_used_step: self.step,
-            live: true,
+            (id, 1)
         };
         let handle = SymbolHandle { id, generation };
-        self.symbols.insert(key.to_string(), handle);
+        self.symbols.insert(name, handle);
         self.new_this_step += 1;
         Ok(handle)
     }

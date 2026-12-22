@@ -127,7 +127,7 @@ struct NodeAccumulator {
 }
 
 impl NodeAccumulator {
-    fn new(capacity: usize) -> Self {
+    fn new() -> Self {
         Self {
             runs: 0,
             skipped: 0,
@@ -141,12 +141,12 @@ impl NodeAccumulator {
             min: None,
             max: Duration::ZERO,
             max_wait: Duration::ZERO,
-            samples: Vec::with_capacity(capacity),
+            samples: Vec::new(),
             next: 0,
         }
     }
 
-    fn record(&mut self, duration: Duration, wait: Duration) {
+    fn record(&mut self, duration: Duration, wait: Duration, capacity: usize) {
         self.runs += 1;
         self.total += duration;
         self.total_wait += wait;
@@ -154,27 +154,54 @@ impl NodeAccumulator {
         self.min = Some(self.min.map_or(duration, |current| current.min(duration)));
         self.max = self.max.max(duration);
         self.max_wait = self.max_wait.max(wait);
-        if self.samples.len() < self.samples.capacity() {
-            self.samples.push(duration);
-        } else if let Some(slot) = self.samples.get_mut(self.next) {
-            *slot = duration;
-        }
-        if !self.samples.is_empty() {
-            self.next = (self.next + 1) % self.samples.capacity();
+        if capacity > 0 {
+            if self.samples.is_empty() && self.samples.capacity() < capacity {
+                self.samples
+                    .reserve_exact(capacity - self.samples.capacity());
+            }
+            if self.samples.len() < capacity {
+                self.samples.push(duration);
+            } else {
+                self.samples[self.next] = duration;
+            }
+            self.next = (self.next + 1) % capacity;
         }
     }
 
-    fn percentile(samples: &[Duration], percent: usize) -> Duration {
-        if samples.is_empty() {
-            return Duration::ZERO;
-        }
-        let index = (samples.len() * percent / 100).min(samples.len() - 1);
-        samples[index]
+    fn clear(&mut self) {
+        self.runs = 0;
+        self.skipped = 0;
+        self.not_run = 0;
+        self.pruned = 0;
+        self.failed = 0;
+        self.critical_hits = 0;
+        self.total = Duration::ZERO;
+        self.total_wait = Duration::ZERO;
+        self.last = Duration::ZERO;
+        self.min = None;
+        self.max = Duration::ZERO;
+        self.max_wait = Duration::ZERO;
+        self.samples.clear();
+        self.next = 0;
     }
 
     fn snapshot(&self, name: String) -> DagNodeStats {
-        let mut samples = self.samples.clone();
-        samples.sort_unstable();
+        let (p50, p99) = if self.samples.is_empty() {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            let mut samples = self.samples.clone();
+            let len = samples.len();
+            let p50_idx = (len * 50 / 100).min(len - 1);
+            let p99_idx = (len * 99 / 100).min(len - 1);
+            let (_, p50_val, right) = samples.select_nth_unstable(p50_idx);
+            let p50 = *p50_val;
+            let p99 = if p99_idx == p50_idx {
+                p50
+            } else {
+                *right.select_nth_unstable(p99_idx - p50_idx - 1).1
+            };
+            (p50, p99)
+        };
         DagNodeStats {
             name,
             runs: self.runs,
@@ -189,8 +216,8 @@ impl NodeAccumulator {
             min: self.min,
             max: self.max,
             max_wait: self.max_wait,
-            p50: Self::percentile(&samples, 50),
-            p99: Self::percentile(&samples, 99),
+            p50,
+            p99,
         }
     }
 }
@@ -216,7 +243,7 @@ impl DagProfile {
             .map(|id| dag.task_key(id).to_string())
             .collect::<Vec<_>>();
         let nodes = (0..dag.len())
-            .map(|_| NodeAccumulator::new(capacity))
+            .map(|_| NodeAccumulator::new())
             .collect::<Vec<_>>();
         Self {
             runs: 0,
@@ -240,7 +267,7 @@ impl DagProfile {
         self.runs += 1;
         for timing in &report.timings {
             if let Some(node) = self.nodes.get_mut(timing.id) {
-                node.record(timing.duration, timing.wait);
+                node.record(timing.duration, timing.wait, self.sample_capacity);
             }
         }
         for &id in report.skipped_nodes() {
@@ -283,11 +310,12 @@ impl DagProfile {
         }
     }
 
-    /// Clear accumulated counters while keeping the graph layout and sample capacity.
+    /// Clear accumulated counters while keeping the graph layout, sample capacity,
+    /// and already-allocated sample buffers.
     pub fn reset(&mut self) {
         self.runs = 0;
         for node in &mut self.nodes {
-            *node = NodeAccumulator::new(self.sample_capacity);
+            node.clear();
         }
     }
 

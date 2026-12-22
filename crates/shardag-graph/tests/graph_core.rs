@@ -325,3 +325,108 @@ fn phase_scope_and_ranged_conflicts_are_validated() {
     b.join_event(a, "ev", "missing");
     assert!(matches!(b.build(), Err(GraphError::MissingEventProducer { .. })));
 }
+
+#[test]
+fn event_store_overwrite_and_missing_lookup() {
+    let mut store = EventStore::new();
+    assert!(store.get("ev", "k").is_none());
+    store.insert("ev", "k", 1, Arc::new(10u32));
+    store.insert("ev", "k", 1, Arc::new(20u32));
+    store.insert("ev", "k2", 0, Arc::new(30u32));
+    assert!(store.get("ev", "missing").is_none());
+    let map = store.get("ev", "k").unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(*map[&1].downcast_ref::<u32>().unwrap(), 20);
+    assert_eq!(*store.get("ev", "k2").unwrap()[&0].downcast_ref::<u32>().unwrap(), 30);
+}
+
+#[test]
+fn external_submit_request_typed_and_output_validation_many_ids() {
+    let req = ExternalSubmitRequest::typed(DeviceClass::Gpu, 42u64);
+    assert_eq!(req.class, DeviceClass::Gpu);
+    assert_eq!(*req.payload.downcast_ref::<u64>().unwrap(), 42);
+
+    let mut layout = OutputLayout::new(1, 10);
+    for id in 0..10 {
+        layout.bind_producer(0, id);
+    }
+    let mut ok_out = TaskOutputs::new();
+    for id in 0..10 {
+        ok_out = ok_out.with_id(id, id);
+    }
+    assert!(validate_task_outputs(&layout, 0, &[], &[], &ok_out).is_ok());
+
+    let dup_large = ok_out.with_id(3, 99u32);
+    assert!(validate_task_outputs(&layout, 0, &[], &[], &dup_large).is_err());
+
+    let dup_small = TaskOutputs::new().with_id(0, 1u32).with_id(0, 2u32);
+    assert!(validate_task_outputs(&layout, 0, &[], &[], &dup_small).is_err());
+}
+
+#[test]
+fn conflict_phase_barriers_and_ranged_conflicts_are_exact() {
+    let mut b = DagBuilder::new();
+    let r_a = b.add("r_a", |_| Ok(output(())));
+    let r_disjoint = b.add("r_disjoint", |_| Ok(output(())));
+    let w_a_overlap = b.add("w_a_overlap", |_| Ok(output(())));
+    let w_plain_a = b.add("w_plain_a", |_| Ok(output(())));
+    let w_other = b.add("w_other", |_| Ok(output(())));
+    b.set_phase(r_a, TaskPhase::Prepare);
+    b.set_phase(r_disjoint, TaskPhase::Prepare);
+    b.set_phase(w_a_overlap, TaskPhase::Run);
+    b.set_phase(w_plain_a, TaskPhase::Commit);
+    b.set_phase(w_other, TaskPhase::Run);
+    b.declare_read_range(r_a, "buf", 0, 10);
+    b.declare_read_range(r_disjoint, "buf", 20, 30);
+    b.declare_write_range(w_a_overlap, "buf", 5, 15);
+    b.declare_write(w_plain_a, "buf");
+    b.declare_write(w_other, "unrelated");
+    b.enforce_conflict_phase_barriers();
+    let dag = b.build().unwrap();
+    assert_eq!(dag.dependencies(w_a_overlap), &[r_a]);
+    assert!(dag.dependencies(w_other).is_empty());
+    assert_eq!(dag.dependencies(w_plain_a), &[r_a, r_disjoint, w_a_overlap]);
+
+    // Plain read vs ranged write without dependency conflicts.
+    let mut b = DagBuilder::new();
+    let reader = b.add("reader", |_| Ok(output(())));
+    let writer = b.add("writer", |_| Ok(output(())));
+    b.set_phase(reader, TaskPhase::Prepare);
+    b.set_phase(writer, TaskPhase::Run);
+    b.declare_read(reader, "buf");
+    b.declare_write_range(writer, "buf", 0, 8);
+    assert!(matches!(b.build(), Err(GraphError::ReadWriteConflict { .. })));
+
+    // Plain write vs ranged write without dependency conflicts.
+    let mut b = DagBuilder::new();
+    let w1 = b.add("w1", |_| Ok(output(())));
+    let w2 = b.add("w2", |_| Ok(output(())));
+    b.set_phase(w1, TaskPhase::Run);
+    b.set_phase(w2, TaskPhase::Run);
+    b.declare_write(w1, "buf");
+    b.declare_write_range(w2, "buf", 0, 8);
+    assert!(matches!(b.build(), Err(GraphError::WriteConflict { .. })));
+}
+
+#[test]
+fn output_tags_dedup_preserving_first_seen_order() {
+    let mut b = DagBuilder::new();
+    let a = b.add("a", |_| Ok(TaskOutputs::new().with("x", 1u32).with("y", 2u32)));
+    let join = b.add("join", |_| Ok(output(())));
+    b.tag_output(a, "x", &["t"]);
+    b.tag_output(a, "y", &["t"]);
+    b.tag_output(a, "x", &["t"]);
+    b.join_output_tag(join, "t");
+    let dag = b.build().unwrap();
+    assert_eq!(
+        dag.output_tags(),
+        &[
+            (a, "x".to_string(), "t".to_string()),
+            (a, "y".to_string(), "t".to_string()),
+        ]
+    );
+    assert_eq!(
+        dag.dependency_outputs(join),
+        &[(a, "x".to_string()), (a, "y".to_string())]
+    );
+}

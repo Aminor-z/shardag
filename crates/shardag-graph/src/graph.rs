@@ -1,7 +1,7 @@
 //! Mutable DAG builder, static dependency validation, phase/scope conflict
 //! checks, and read-only validated [`Dag`] representation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::task::{
@@ -137,10 +137,6 @@ impl RangedScope {
 
     pub fn overlaps(&self, other: &Self) -> bool {
         self.key == other.key && self.start < other.end && other.start < self.end
-    }
-
-    fn conflicts_with_plain(&self, plain: &WriteScope) -> bool {
-        self.key == plain.key()
     }
 
     fn label(&self) -> String {
@@ -387,7 +383,84 @@ impl Clone for Dag {
     }
 }
 
+/// Owned fields extracted from a validated [`Dag`] via [`Dag::into_parts`].
+///
+/// Exposed for zero-clone compilation in `shardag-plan`.
+pub struct DagParts {
+    pub tasks: Vec<Arc<dyn DagTask>>,
+    pub deps: Vec<Vec<TaskId>>,
+    pub dep_outputs: Vec<Vec<(TaskId, String)>>,
+    pub resources: Vec<Vec<String>>,
+    pub resource_inputs: Vec<Vec<String>>,
+    pub declared_outputs: Vec<Vec<String>>,
+    pub output_names: Vec<Vec<String>>,
+    pub retained_outputs: BTreeSet<(TaskId, String)>,
+    pub id_names: Vec<String>,
+    pub id_defaults: Vec<OutputId>,
+    pub id_outputs: Vec<Vec<OutputId>>,
+    pub id_deps: Vec<Vec<OutputId>>,
+    pub retained_ids: BTreeSet<OutputId>,
+    pub task_keys: Vec<String>,
+    pub task_phases: Vec<Option<TaskPhase>>,
+    pub phase_barriers: bool,
+    pub conflict_phase_barriers: bool,
+    pub writes: Vec<Vec<WriteScope>>,
+    pub reads: Vec<Vec<String>>,
+    pub range_writes: Vec<Vec<RangedScope>>,
+    pub range_reads: Vec<Vec<RangedScope>>,
+    pub priorities: Vec<u8>,
+    pub priority_explicit: Vec<bool>,
+    pub auto_priority: bool,
+    pub skip: Vec<Option<SkipPolicy>>,
+    pub task_tags: Vec<Vec<String>>,
+    pub output_tags: Vec<(TaskId, String, String)>,
+    pub after_task_tags: Vec<Vec<String>>,
+    pub join_output_tags: Vec<Vec<String>>,
+    pub event_emits: Vec<Vec<EventEmit>>,
+    pub event_joins: Vec<Vec<EventJoin>>,
+    pub event_modes: BTreeMap<String, EventMode>,
+    pub pipe_resources: bool,
+}
+
 impl Dag {
+    pub fn into_parts(self) -> DagParts {
+        DagParts {
+            tasks: self.tasks,
+            deps: self.deps,
+            dep_outputs: self.dep_outputs,
+            resources: self.resources,
+            resource_inputs: self.resource_inputs,
+            declared_outputs: self.declared_outputs,
+            output_names: self.output_names,
+            retained_outputs: self.retained_outputs,
+            id_names: self.id_names,
+            id_defaults: self.id_defaults,
+            id_outputs: self.id_outputs,
+            id_deps: self.id_deps,
+            retained_ids: self.retained_ids,
+            task_keys: self.task_keys,
+            task_phases: self.task_phases,
+            phase_barriers: self.phase_barriers,
+            conflict_phase_barriers: self.conflict_phase_barriers,
+            writes: self.writes,
+            reads: self.reads,
+            range_writes: self.range_writes,
+            range_reads: self.range_reads,
+            priorities: self.priorities,
+            priority_explicit: self.priority_explicit,
+            auto_priority: self.auto_priority,
+            skip: self.skip,
+            task_tags: self.task_tags,
+            output_tags: self.output_tags,
+            after_task_tags: self.after_task_tags,
+            join_output_tags: self.join_output_tags,
+            event_emits: self.event_emits,
+            event_joins: self.event_joins,
+            event_modes: self.event_modes,
+            pipe_resources: self.pipe_resources,
+        }
+    }
+
     pub fn builder() -> DagBuilder {
         DagBuilder::new()
     }
@@ -645,11 +718,20 @@ impl DagBuilder {
 
     fn qualify(&self, name: &str) -> String {
         let namespace = self.namespace.trim_end_matches('.');
-        if namespace.is_empty() || name == namespace || name.starts_with(&format!("{namespace}.")) {
+        if namespace.is_empty()
+            || name == namespace
+            || name
+                .strip_prefix(namespace)
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
             name.to_string()
         } else {
             format!("{namespace}.{name}")
         }
+    }
+
+    pub fn task_key(&self, task: TaskId) -> Option<&str> {
+        self.task_keys.get(task).map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
@@ -1110,10 +1192,8 @@ impl DagBuilder {
             return;
         }
         for tag in tags {
-            let entry = (task, output.to_string(), tag.to_string());
-            if !self.output_tags.contains(&entry) {
-                self.output_tags.push(entry);
-            }
+            self.output_tags
+                .push((task, output.to_string(), tag.to_string()));
         }
     }
 
@@ -1263,7 +1343,7 @@ impl DagBuilder {
         self.pipe_resources = enabled;
     }
 
-    pub fn build(mut self) -> Result<Dag, GraphError> {
+    pub fn build(self) -> Result<Dag, GraphError> {
         if let Some(task) = self.invalid_task {
             return Err(GraphError::MissingTask { task });
         }
@@ -1277,11 +1357,54 @@ impl DagBuilder {
             return Err(GraphError::DuplicateDependency { task, dependency });
         }
 
+        let DagBuilder {
+            namespace: _,
+            tasks,
+            mut deps,
+            mut dep_outputs,
+            resources,
+            resource_inputs,
+            declared_outputs,
+            output_names,
+            external_inputs,
+            retained_outputs,
+            id_names,
+            id_defaults,
+            id_outputs,
+            id_deps,
+            retained_ids,
+            task_keys,
+            task_phases,
+            phase_barriers,
+            conflict_phase_barriers,
+            writes,
+            reads,
+            range_writes,
+            range_reads,
+            priorities,
+            priority_explicit,
+            auto_priority,
+            skip,
+            task_tags,
+            mut output_tags,
+            after_task_tags,
+            join_output_tags,
+            event_emits,
+            event_joins,
+            event_modes,
+            pipe_resources,
+            ..
+        } = self;
+
+        let n = tasks.len();
+        let mut dep_stamp = vec![0u32; n];
+        let mut dep_gen = 0u32;
+
         // Resource producers: each resource may have at most one producer.
-        let mut producers: BTreeMap<String, TaskId> = BTreeMap::new();
-        for (task, outputs) in self.declared_outputs.iter().enumerate() {
+        let mut producers: HashMap<&str, TaskId> = HashMap::new();
+        for (task, outputs) in declared_outputs.iter().enumerate() {
             for output in outputs {
-                if let Some(first) = producers.insert(output.clone(), task) {
+                if let Some(first) = producers.insert(output.as_str(), task) {
                     return Err(GraphError::DuplicateProducer {
                         resource: output.clone(),
                         first,
@@ -1292,9 +1415,13 @@ impl DagBuilder {
         }
 
         // Resource inputs -> producer dependency edges.
-        for (task, inputs) in self.resource_inputs.iter().enumerate() {
+        for (task, inputs) in resource_inputs.iter().enumerate() {
+            if inputs.is_empty() {
+                continue;
+            }
+            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
             for resource in inputs {
-                match producers.get(resource) {
+                match producers.get(resource.as_str()) {
                     Some(&producer) => {
                         if producer == task {
                             return Err(GraphError::MissingProducer {
@@ -1302,15 +1429,18 @@ impl DagBuilder {
                                 resource: resource.clone(),
                             });
                         }
-                        if !self.deps[task].contains(&producer) {
-                            self.deps[task].push(producer);
+                        if dep_stamp[producer] != mark {
+                            dep_stamp[producer] = mark;
+                            deps[task].push(producer);
                         }
-                        let req = (producer, resource.clone());
-                        if !self.dep_outputs[task].contains(&req) {
-                            self.dep_outputs[task].push(req);
+                        if !dep_outputs[task]
+                            .iter()
+                            .any(|(p, r)| *p == producer && r == resource)
+                        {
+                            dep_outputs[task].push((producer, resource.clone()));
                         }
                     }
-                    None if self.external_inputs.contains(resource) => {}
+                    None if external_inputs.contains(resource) => {}
                     None => {
                         return Err(GraphError::MissingProducer {
                             task,
@@ -1322,130 +1452,169 @@ impl DagBuilder {
         }
 
         // Task tag joins.
-        let mut task_tag_members: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
-        for (task, tags) in self.task_tags.iter().enumerate() {
+        let mut task_tag_members: HashMap<&str, Vec<TaskId>> = HashMap::new();
+        for (task, tags) in task_tags.iter().enumerate() {
             for tag in tags {
-                task_tag_members.entry(tag.clone()).or_default().push(task);
+                task_tag_members.entry(tag.as_str()).or_default().push(task);
             }
         }
-        for (task, tags) in self.after_task_tags.clone().iter().enumerate() {
+        for (task, tags) in after_task_tags.iter().enumerate() {
+            if tags.is_empty() {
+                continue;
+            }
+            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
             for tag in tags {
                 let members =
                     task_tag_members
-                        .get(tag)
+                        .get(tag.as_str())
                         .ok_or_else(|| GraphError::UnknownTaskTag {
                             task,
                             tag: tag.clone(),
                         })?;
                 for &member in members {
-                    if member == task {
-                        continue;
-                    }
-                    if !self.deps[task].contains(&member) {
-                        self.deps[task].push(member);
+                    if member != task && dep_stamp[member] != mark {
+                        dep_stamp[member] = mark;
+                        deps[task].push(member);
                     }
                 }
             }
         }
 
-        // Output tag joins.
-        let mut output_tag_members: BTreeMap<String, Vec<(TaskId, String)>> = BTreeMap::new();
-        for (task, output, tag) in &self.output_tags {
-            let members = output_tag_members.entry(tag.clone()).or_default();
-            let member = (*task, output.clone());
-            if !members.contains(&member) {
-                members.push(member);
+        // Output tag joins: dedup lazily in place preserving first-seen order.
+        if output_tags.len() > 1 {
+            let mut seen: HashSet<(TaskId, &str, &str)> = HashSet::with_capacity(output_tags.len());
+            let mut keep = Vec::with_capacity(output_tags.len());
+            for (task, output, tag) in &output_tags {
+                keep.push(seen.insert((*task, output.as_str(), tag.as_str())));
             }
+            drop(seen);
+            let mut iter = keep.into_iter();
+            output_tags.retain(|_| iter.next().unwrap_or(false));
         }
-        for (task, tags) in self.join_output_tags.clone().iter().enumerate() {
+        let mut output_tag_members: HashMap<&str, Vec<(TaskId, &str)>> = HashMap::new();
+        for (task, output, tag) in &output_tags {
+            output_tag_members
+                .entry(tag.as_str())
+                .or_default()
+                .push((*task, output.as_str()));
+        }
+        for (task, tags) in join_output_tags.iter().enumerate() {
+            if tags.is_empty() {
+                continue;
+            }
+            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
             for tag in tags {
-                let members =
-                    output_tag_members
-                        .get(tag)
-                        .ok_or_else(|| GraphError::UnknownOutputTag {
-                            task,
-                            tag: tag.clone(),
-                        })?;
-                for (producer, output) in members {
-                    if *producer == task {
+                let members = output_tag_members.get(tag.as_str()).ok_or_else(|| {
+                    GraphError::UnknownOutputTag {
+                        task,
+                        tag: tag.clone(),
+                    }
+                })?;
+                let use_out_set = dep_outputs[task].len() + members.len() > 8;
+                let mut out_seen: HashSet<(TaskId, &str)> = if use_out_set {
+                    dep_outputs[task]
+                        .iter()
+                        .map(|(p, o)| (*p, o.as_str()))
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                let mut extra_outputs: Vec<(TaskId, &str)> = Vec::new();
+                for &(producer, output) in members {
+                    if producer == task {
                         continue;
                     }
-                    if !self.deps[task].contains(producer) {
-                        self.deps[task].push(*producer);
+                    if dep_stamp[producer] != mark {
+                        dep_stamp[producer] = mark;
+                        deps[task].push(producer);
                     }
-                    let req = (*producer, output.clone());
-                    if !self.dep_outputs[task].contains(&req) {
-                        self.dep_outputs[task].push(req);
+                    let missing = if use_out_set {
+                        out_seen.insert((producer, output))
+                    } else {
+                        !dep_outputs[task]
+                            .iter()
+                            .any(|(p, o)| *p == producer && o == output)
+                            && !extra_outputs.contains(&(producer, output))
+                    };
+                    if missing {
+                        extra_outputs.push((producer, output));
                     }
+                }
+                drop(out_seen);
+                for (producer, output) in extra_outputs {
+                    dep_outputs[task].push((producer, output.to_string()));
                 }
             }
         }
 
         // Static event edges.
-        let mut event_producers: BTreeMap<(String, String), Vec<TaskId>> = BTreeMap::new();
-        for (task, emits) in self.event_emits.iter().enumerate() {
+        let mut event_producers: HashMap<(&str, &str), Vec<TaskId>> = HashMap::new();
+        for (task, emits) in event_emits.iter().enumerate() {
             for emit in emits {
-                let key = (emit.event.clone(), emit.key.clone());
-                let list = event_producers.entry(key).or_default();
-                if !list.contains(&task) {
+                let list = event_producers
+                    .entry((emit.event.as_str(), emit.key.as_str()))
+                    .or_default();
+                if list.last() != Some(&task) {
                     list.push(task);
                 }
             }
         }
-        for (task, joins) in self.event_joins.clone().iter().enumerate() {
+        for (task, joins) in event_joins.iter().enumerate() {
+            if joins.is_empty() {
+                continue;
+            }
+            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
             for join in joins {
-                let key = (join.event.clone(), join.key.clone());
-                let members =
-                    event_producers
-                        .get(&key)
-                        .ok_or_else(|| GraphError::MissingEventProducer {
-                            task,
-                            event: join.event.clone(),
-                            key: join.key.clone(),
-                        })?;
+                let members = event_producers
+                    .get(&(join.event.as_str(), join.key.as_str()))
+                    .ok_or_else(|| GraphError::MissingEventProducer {
+                        task,
+                        event: join.event.clone(),
+                        key: join.key.clone(),
+                    })?;
                 for &producer in members {
-                    if producer != task && !self.deps[task].contains(&producer) {
-                        self.deps[task].push(producer);
+                    if producer != task && dep_stamp[producer] != mark {
+                        dep_stamp[producer] = mark;
+                        deps[task].push(producer);
                     }
                 }
             }
         }
 
         // Pipe: order same-resource tasks by (priority desc, task_key asc).
-        if self.pipe_resources {
-            let mut resource_users: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
-            for (task, resources) in self.resources.iter().enumerate() {
-                for resource in resources {
+        if pipe_resources {
+            let mut resource_users: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
+            for (task, task_resources) in resources.iter().enumerate() {
+                for resource in task_resources {
                     resource_users
-                        .entry(resource.clone())
+                        .entry(resource.as_str())
                         .or_default()
                         .push(task);
                 }
             }
-            for users in resource_users.values() {
-                let mut ordered = users.clone();
-                ordered.sort_by(|&a, &b| {
-                    self.priorities[b]
-                        .cmp(&self.priorities[a])
-                        .then_with(|| self.task_keys[a].cmp(&self.task_keys[b]))
+            for mut users in resource_users.into_values() {
+                users.sort_by(|&a, &b| {
+                    priorities[b]
+                        .cmp(&priorities[a])
+                        .then_with(|| task_keys[a].cmp(&task_keys[b]))
                 });
-                for pair in ordered.windows(2) {
+                for pair in users.windows(2) {
                     let (before, after) = (pair[0], pair[1]);
-                    if !self.deps[after].contains(&before) {
-                        self.deps[after].push(before);
+                    if !deps[after].contains(&before) {
+                        deps[after].push(before);
                     }
                 }
             }
         }
 
         // Phased graphs: all or none; no backward edges; single commit sink.
-        let has_phases = self.task_phases.iter().any(Option::is_some);
+        let has_phases = task_phases.iter().any(Option::is_some);
         if has_phases {
-            if let Some(task) = self.task_phases.iter().position(Option::is_none) {
+            if let Some(task) = task_phases.iter().position(Option::is_none) {
                 return Err(GraphError::MissingPhase { task });
             }
             let mut commit_sink = None;
-            for (task, phase) in self.task_phases.iter().enumerate() {
+            for (task, phase) in task_phases.iter().enumerate() {
                 if *phase == Some(TaskPhase::Commit) {
                     if let Some(first) = commit_sink {
                         return Err(GraphError::MultipleCommitSinks {
@@ -1456,11 +1625,11 @@ impl DagBuilder {
                     commit_sink = Some(task);
                 }
             }
-            for (task, deps) in self.deps.iter().enumerate() {
-                let task_phase = self.task_phases[task].expect("phases validated complete");
-                for &dependency in deps {
+            for (task, task_deps) in deps.iter().enumerate() {
+                let task_phase = task_phases[task].expect("phases validated complete");
+                for &dependency in task_deps {
                     let dependency_phase =
-                        self.task_phases[dependency].expect("phases validated complete");
+                        task_phases[dependency].expect("phases validated complete");
                     if dependency_phase.rank() > task_phase.rank() {
                         return Err(GraphError::PhaseOrder {
                             task,
@@ -1471,240 +1640,204 @@ impl DagBuilder {
                     }
                 }
             }
-            if self.phase_barriers || self.conflict_phase_barriers {
+            if phase_barriers {
                 let mut by_phase: [Vec<TaskId>; 5] = Default::default();
-                for (task, phase) in self.task_phases.iter().enumerate() {
+                for (task, phase) in task_phases.iter().enumerate() {
                     by_phase[phase.expect("phases validated complete").rank() as usize].push(task);
                 }
-                let writes: Vec<BTreeSet<&str>> = self
-                    .writes
-                    .iter()
-                    .map(|scopes| scopes.iter().map(WriteScope::key).collect())
-                    .collect();
-                let reads: Vec<BTreeSet<&str>> = self
-                    .reads
-                    .iter()
-                    .map(|scopes| scopes.iter().map(String::as_str).collect())
-                    .collect();
-                for (task, phase) in self.task_phases.iter().enumerate() {
+                for (task, phase) in task_phases.iter().enumerate() {
                     let rank = phase.expect("phases validated complete").rank() as usize;
+                    if rank == 0 {
+                        continue;
+                    }
+                    let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
                     for earlier in by_phase.iter().take(rank) {
                         for &dependency in earlier {
-                            if dependency == task || self.deps[task].contains(&dependency) {
-                                continue;
-                            }
-                            let conflicts = if self.phase_barriers {
-                                true
-                            } else {
-                                !writes[task].is_disjoint(&writes[dependency])
-                                    || !writes[task].is_disjoint(&reads[dependency])
-                                    || !writes[dependency].is_disjoint(&reads[task])
-                                    || self.range_writes[task].iter().any(|range| {
-                                        self.writes[dependency]
-                                            .iter()
-                                            .any(|plain| range.conflicts_with_plain(plain))
-                                            || self.range_writes[dependency]
-                                                .iter()
-                                                .any(|other| range.overlaps(other))
-                                            || self.reads[dependency]
-                                                .iter()
-                                                .any(|read| read == range.key())
-                                            || self.range_reads[dependency]
-                                                .iter()
-                                                .any(|other| range.overlaps(other))
-                                    })
-                                    || self.range_reads[task].iter().any(|range| {
-                                        self.writes[dependency]
-                                            .iter()
-                                            .any(|plain| range.conflicts_with_plain(plain))
-                                            || self.range_writes[dependency]
-                                                .iter()
-                                                .any(|other| range.overlaps(other))
-                                    })
-                                    || self.range_writes[dependency].iter().any(|range| {
-                                        self.reads[task].iter().any(|read| read == range.key())
-                                            || self.range_reads[task]
-                                                .iter()
-                                                .any(|other| range.overlaps(other))
-                                    })
-                            };
-                            if conflicts {
-                                self.deps[task].push(dependency);
+                            if dependency != task && dep_stamp[dependency] != mark {
+                                dep_stamp[dependency] = mark;
+                                deps[task].push(dependency);
                             }
                         }
                     }
                 }
-            }
-        }
-
-        // Write scopes.
-        if self.writes.iter().any(|writes| !writes.is_empty()) {
-            for (task, writes) in self.writes.iter().enumerate() {
-                let phase = self.task_phases[task].ok_or(GraphError::MissingPhase { task })?;
-                if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
-                    if let Some(scope) = writes.first() {
-                        return Err(GraphError::ReadOnlyPhaseWrite {
-                            task,
-                            phase,
-                            scope: scope.key().to_string(),
-                        });
+            } else if conflict_phase_barriers {
+                let mut by_phase: [Vec<TaskId>; 5] = Default::default();
+                for (task, phase) in task_phases.iter().enumerate() {
+                    by_phase[phase.expect("phases validated complete").rank() as usize].push(task);
+                }
+                let mut plain_writers: HashMap<&str, Vec<(u8, TaskId)>> = HashMap::new();
+                let mut plain_readers: HashMap<&str, Vec<(u8, TaskId)>> = HashMap::new();
+                let mut ranged_writers: HashMap<&str, Vec<(u8, TaskId, &RangedScope)>> =
+                    HashMap::new();
+                let mut ranged_readers: HashMap<&str, Vec<(u8, TaskId, &RangedScope)>> =
+                    HashMap::new();
+                for (rank, members) in by_phase.iter().enumerate() {
+                    let rank = rank as u8;
+                    for &task in members {
+                        for w in &writes[task] {
+                            plain_writers.entry(w.key()).or_default().push((rank, task));
+                        }
+                        for r in &reads[task] {
+                            plain_readers
+                                .entry(r.as_str())
+                                .or_default()
+                                .push((rank, task));
+                        }
+                        for rw in &range_writes[task] {
+                            ranged_writers
+                                .entry(rw.key())
+                                .or_default()
+                                .push((rank, task, rw));
+                        }
+                        for rr in &range_reads[task] {
+                            ranged_readers
+                                .entry(rr.key())
+                                .or_default()
+                                .push((rank, task, rr));
+                        }
                     }
                 }
-            }
-            let mut by_scope: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
-            for (task, writes) in self.writes.iter().enumerate() {
-                for scope in writes {
-                    by_scope
-                        .entry(scope.key().to_string())
-                        .or_default()
-                        .push(task);
-                }
-            }
-            for (scope, tasks) in by_scope {
-                for i in 0..tasks.len() {
-                    for j in (i + 1)..tasks.len() {
-                        let first = tasks[i];
-                        let second = tasks[j];
-                        if !has_path(first, second, &self.deps)
-                            && !has_path(second, first, &self.deps)
-                        {
-                            return Err(GraphError::WriteConflict {
-                                first,
-                                second,
-                                scope,
-                            });
+                let mut candidates: Vec<(u8, TaskId)> = Vec::new();
+                for (task, phase) in task_phases.iter().enumerate() {
+                    let task_rank = phase.expect("phases validated complete").rank();
+                    if task_rank == 0 {
+                        continue;
+                    }
+                    candidates.clear();
+                    for w in &writes[task] {
+                        let key = w.key();
+                        if let Some(list) = plain_writers.get(key) {
+                            for &(r, d) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = plain_readers.get(key) {
+                            for &(r, d) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = ranged_writers.get(key) {
+                            for &(r, d, _) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = ranged_readers.get(key) {
+                            for &(r, d, _) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                    }
+                    for read in &reads[task] {
+                        let key = read.as_str();
+                        if let Some(list) = plain_writers.get(key) {
+                            for &(r, d) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = ranged_writers.get(key) {
+                            for &(r, d, _) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                    }
+                    for range in &range_writes[task] {
+                        let key = range.key();
+                        if let Some(list) = plain_writers.get(key) {
+                            for &(r, d) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = plain_readers.get(key) {
+                            for &(r, d) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = ranged_writers.get(key) {
+                            for &(r, d, other) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                if range.overlaps(other) {
+                                    candidates.push((r, d));
+                                }
+                            }
+                        }
+                        if let Some(list) = ranged_readers.get(key) {
+                            for &(r, d, other) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                if range.overlaps(other) {
+                                    candidates.push((r, d));
+                                }
+                            }
+                        }
+                    }
+                    for range in &range_reads[task] {
+                        let key = range.key();
+                        if let Some(list) = plain_writers.get(key) {
+                            for &(r, d) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                candidates.push((r, d));
+                            }
+                        }
+                        if let Some(list) = ranged_writers.get(key) {
+                            for &(r, d, other) in list {
+                                if r >= task_rank {
+                                    break;
+                                }
+                                if range.overlaps(other) {
+                                    candidates.push((r, d));
+                                }
+                            }
+                        }
+                    }
+                    if !candidates.is_empty() {
+                        candidates.sort_unstable();
+                        let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+                        for &(_, dependency) in &candidates {
+                            if dependency != task && dep_stamp[dependency] != mark {
+                                dep_stamp[dependency] = mark;
+                                deps[task].push(dependency);
+                            }
                         }
                     }
                 }
             }
-            let mut writer_by_scope: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
-            for (task, writes) in self.writes.iter().enumerate() {
-                for scope in writes {
-                    writer_by_scope.entry(scope.key()).or_default().push(task);
-                }
-            }
-            for (reader, reads) in self.reads.iter().enumerate() {
-                for scope in reads {
-                    let Some(writers) = writer_by_scope.get(scope.as_str()) else {
-                        continue;
-                    };
-                    for &writer in writers {
-                        if reader == writer
-                            || self.writes[reader]
-                                .iter()
-                                .any(|w| w.key() == scope.as_str())
-                        {
-                            continue;
-                        }
-                        if !has_path(reader, writer, &self.deps)
-                            && !has_path(writer, reader, &self.deps)
-                        {
-                            return Err(GraphError::ReadWriteConflict {
-                                reader,
-                                writer,
-                                scope: scope.clone(),
-                            });
-                        }
-                    }
-                }
-            }
         }
 
-        // Ranged scopes.
-        if self.range_writes.iter().any(|scopes| !scopes.is_empty())
-            || self.range_reads.iter().any(|scopes| !scopes.is_empty())
-        {
-            for (task, ranges) in self.range_writes.iter().enumerate() {
-                if ranges.is_empty() {
-                    continue;
-                }
-                let phase = self.task_phases[task].ok_or(GraphError::MissingPhase { task })?;
-                if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
-                    let scope = ranges.first().map(RangedScope::label).unwrap_or_default();
-                    return Err(GraphError::ReadOnlyPhaseWrite { task, phase, scope });
-                }
-            }
-            for first in 0..self.tasks.len() {
-                for second in (first + 1)..self.tasks.len() {
-                    if has_path(first, second, &self.deps) || has_path(second, first, &self.deps) {
-                        continue;
-                    }
-                    let conflict = self.range_writes[first]
-                        .iter()
-                        .find_map(|range| {
-                            self.writes[second]
-                                .iter()
-                                .find(|plain| range.conflicts_with_plain(plain))
-                                .map(|_| range.label())
-                                .or_else(|| {
-                                    self.range_writes[second]
-                                        .iter()
-                                        .find(|other| range.overlaps(other))
-                                        .map(RangedScope::label)
-                                })
-                        })
-                        .or_else(|| {
-                            self.range_writes[second].iter().find_map(|range| {
-                                self.writes[first]
-                                    .iter()
-                                    .find(|plain| range.conflicts_with_plain(plain))
-                                    .map(|_| range.label())
-                            })
-                        });
-                    if let Some(scope) = conflict {
-                        return Err(GraphError::WriteConflict {
-                            first,
-                            second,
-                            scope,
-                        });
-                    }
-                }
-            }
-            for reader in 0..self.tasks.len() {
-                for writer in 0..self.tasks.len() {
-                    if reader == writer
-                        || has_path(reader, writer, &self.deps)
-                        || has_path(writer, reader, &self.deps)
-                    {
-                        continue;
-                    }
-                    let conflict = self.range_reads[reader]
-                        .iter()
-                        .find_map(|range| {
-                            self.writes[writer]
-                                .iter()
-                                .find(|plain| range.conflicts_with_plain(plain))
-                                .map(|_| range.label())
-                                .or_else(|| {
-                                    self.range_writes[writer]
-                                        .iter()
-                                        .find(|other| range.overlaps(other))
-                                        .map(RangedScope::label)
-                                })
-                        })
-                        .or_else(|| {
-                            self.reads[reader].iter().find_map(|scope| {
-                                self.range_writes[writer]
-                                    .iter()
-                                    .find(|range| range.key() == scope)
-                                    .map(RangedScope::label)
-                            })
-                        });
-                    if let Some(scope) = conflict {
-                        return Err(GraphError::ReadWriteConflict {
-                            reader,
-                            writer,
-                            scope,
-                        });
-                    }
-                }
-            }
-        }
-
-        validate(self.tasks.len(), &self.deps)?;
-        for (task, reqs) in self.dep_outputs.iter().enumerate() {
+        // Validate structure & acyclicity once before conflict checks so reachability
+        // queries can use topological positions to check at most one direction.
+        let topo_order = validate_with_topo(n, &deps, &mut dep_stamp, &mut dep_gen)?;
+        for (task, reqs) in dep_outputs.iter().enumerate() {
             for (producer, _) in reqs {
-                if *producer >= self.tasks.len() {
+                if *producer >= n {
                     return Err(GraphError::MissingDependency {
                         task,
                         dependency: *producer,
@@ -1712,62 +1845,325 @@ impl DagBuilder {
                 }
             }
         }
+
+        let has_plain_writes = writes.iter().any(|w| !w.is_empty());
+        let has_ranged = range_writes.iter().any(|s| !s.is_empty())
+            || range_reads.iter().any(|s| !s.is_empty());
+
+        if has_plain_writes || has_ranged {
+            let mut topo_pos = vec![0usize; n];
+            for (pos, &task) in topo_order.iter().enumerate() {
+                topo_pos[task] = pos;
+            }
+            let mut reach = Reachability::new(n);
+
+            // Build writer_by_scope once for both plain and ranged conflict checks.
+            let mut writer_by_scope: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
+            if has_plain_writes {
+                for (task, task_writes) in writes.iter().enumerate() {
+                    let phase = task_phases[task].ok_or(GraphError::MissingPhase { task })?;
+                    if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
+                        if let Some(scope) = task_writes.first() {
+                            return Err(GraphError::ReadOnlyPhaseWrite {
+                                task,
+                                phase,
+                                scope: scope.key().to_string(),
+                            });
+                        }
+                    }
+                    for scope in task_writes {
+                        writer_by_scope.entry(scope.key()).or_default().push(task);
+                    }
+                }
+                for (&scope, tasks_in_scope) in &writer_by_scope {
+                    for i in 0..tasks_in_scope.len() {
+                        for j in (i + 1)..tasks_in_scope.len() {
+                            let first = tasks_in_scope[i];
+                            let second = tasks_in_scope[j];
+                            if !reach.ordered(first, second, &deps, &topo_pos) {
+                                return Err(GraphError::WriteConflict {
+                                    first,
+                                    second,
+                                    scope: scope.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                for (reader, task_reads) in reads.iter().enumerate() {
+                    for scope in task_reads {
+                        let Some(writers) = writer_by_scope.get(scope.as_str()) else {
+                            continue;
+                        };
+                        for &writer in writers {
+                            if reader == writer
+                                || writes[reader].iter().any(|w| w.key() == scope.as_str())
+                            {
+                                continue;
+                            }
+                            if !reach.ordered(reader, writer, &deps, &topo_pos) {
+                                return Err(GraphError::ReadWriteConflict {
+                                    reader,
+                                    writer,
+                                    scope: scope.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if has_ranged {
+                for (task, ranges) in range_writes.iter().enumerate() {
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    let phase = task_phases[task].ok_or(GraphError::MissingPhase { task })?;
+                    if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
+                        let scope = ranges.first().map(RangedScope::label).unwrap_or_default();
+                        return Err(GraphError::ReadOnlyPhaseWrite { task, phase, scope });
+                    }
+                }
+
+                let mut ranged_writers_by_key: HashMap<&str, Vec<(TaskId, &RangedScope)>> =
+                    HashMap::new();
+                for (task, ranges) in range_writes.iter().enumerate() {
+                    for range in ranges {
+                        ranged_writers_by_key
+                            .entry(range.key())
+                            .or_default()
+                            .push((task, range));
+                    }
+                }
+
+                // Ranged write vs plain write and ranged write vs ranged write.
+                for (task, ranges) in range_writes.iter().enumerate() {
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    for range in ranges {
+                        let key = range.key();
+                        if let Some(plain_writers) = writer_by_scope.get(key) {
+                            for &other in plain_writers {
+                                if other == task {
+                                    continue;
+                                }
+                                let (first, second) = if task < other {
+                                    (task, other)
+                                } else {
+                                    (other, task)
+                                };
+                                if !reach.ordered(first, second, &deps, &topo_pos) {
+                                    return Err(GraphError::WriteConflict {
+                                        first,
+                                        second,
+                                        scope: range.label(),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(other_ranged) = ranged_writers_by_key.get(key) {
+                            for &(other, other_range) in other_ranged {
+                                if other <= task {
+                                    continue;
+                                }
+                                if range.overlaps(other_range)
+                                    && !reach.ordered(task, other, &deps, &topo_pos)
+                                {
+                                    return Err(GraphError::WriteConflict {
+                                        first: task,
+                                        second: other,
+                                        scope: range.label(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Ranged read vs plain/ranged write.
+                for (reader, ranges) in range_reads.iter().enumerate() {
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    for range in ranges {
+                        let key = range.key();
+                        if let Some(plain_writers) = writer_by_scope.get(key) {
+                            for &writer in plain_writers {
+                                if writer != reader
+                                    && !reach.ordered(reader, writer, &deps, &topo_pos)
+                                {
+                                    return Err(GraphError::ReadWriteConflict {
+                                        reader,
+                                        writer,
+                                        scope: range.label(),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(other_ranged) = ranged_writers_by_key.get(key) {
+                            for &(writer, other_range) in other_ranged {
+                                if writer != reader
+                                    && range.overlaps(other_range)
+                                    && !reach.ordered(reader, writer, &deps, &topo_pos)
+                                {
+                                    return Err(GraphError::ReadWriteConflict {
+                                        reader,
+                                        writer,
+                                        scope: range.label(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Plain read vs ranged write.
+                if !ranged_writers_by_key.is_empty() {
+                    for (reader, task_reads) in reads.iter().enumerate() {
+                        if task_reads.is_empty() {
+                            continue;
+                        }
+                        for scope in task_reads {
+                            let Some(other_ranged) = ranged_writers_by_key.get(scope.as_str())
+                            else {
+                                continue;
+                            };
+                            for &(writer, range) in other_ranged {
+                                if writer != reader
+                                    && !reach.ordered(reader, writer, &deps, &topo_pos)
+                                {
+                                    return Err(GraphError::ReadWriteConflict {
+                                        reader,
+                                        writer,
+                                        scope: range.label(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Dag {
-            tasks: self.tasks,
-            deps: self.deps,
-            dep_outputs: self.dep_outputs,
-            resources: self.resources,
-            resource_inputs: self.resource_inputs,
-            declared_outputs: self.declared_outputs,
-            output_names: self.output_names,
-            retained_outputs: self.retained_outputs,
-            id_names: self.id_names,
-            id_defaults: self.id_defaults,
-            id_outputs: self.id_outputs,
-            id_deps: self.id_deps,
-            retained_ids: self.retained_ids,
-            task_keys: self.task_keys,
-            task_phases: self.task_phases,
-            phase_barriers: self.phase_barriers,
-            conflict_phase_barriers: self.conflict_phase_barriers,
-            writes: self.writes,
-            reads: self.reads,
-            range_writes: self.range_writes,
-            range_reads: self.range_reads,
-            priorities: self.priorities,
-            priority_explicit: self.priority_explicit,
-            auto_priority: self.auto_priority,
-            skip: self.skip,
-            task_tags: self.task_tags,
-            output_tags: self.output_tags,
-            after_task_tags: self.after_task_tags,
-            join_output_tags: self.join_output_tags,
-            event_emits: self.event_emits,
-            event_joins: self.event_joins,
-            event_modes: self.event_modes,
-            pipe_resources: self.pipe_resources,
+            tasks,
+            deps,
+            dep_outputs,
+            resources,
+            resource_inputs,
+            declared_outputs,
+            output_names,
+            retained_outputs,
+            id_names,
+            id_defaults,
+            id_outputs,
+            id_deps,
+            retained_ids,
+            task_keys,
+            task_phases,
+            phase_barriers,
+            conflict_phase_barriers,
+            writes,
+            reads,
+            range_writes,
+            range_reads,
+            priorities,
+            priority_explicit,
+            auto_priority,
+            skip,
+            task_tags,
+            output_tags,
+            after_task_tags,
+            join_output_tags,
+            event_emits,
+            event_joins,
+            event_modes,
+            pipe_resources,
         })
     }
 }
 
-fn has_path(from: TaskId, to: TaskId, deps: &[Vec<TaskId>]) -> bool {
-    let mut stack = vec![from];
-    let mut seen = vec![false; deps.len()];
-    while let Some(task) = stack.pop() {
-        if task == to {
-            return true;
-        }
-        if std::mem::replace(&mut seen[task], true) {
-            continue;
-        }
-        stack.extend(deps[task].iter().copied());
+#[inline]
+fn next_generation(stamp: &mut [u32], generation: &mut u32) -> u32 {
+    *generation = generation.wrapping_add(1);
+    if *generation == 0 {
+        stamp.fill(0);
+        *generation = 1;
     }
-    false
+    *generation
 }
 
-pub(crate) fn validate(n: usize, deps: &[Vec<TaskId>]) -> Result<(), GraphError> {
+#[inline]
+fn stamp_existing(existing: &[TaskId], stamp: &mut [u32], generation: &mut u32) -> u32 {
+    let mark = next_generation(stamp, generation);
+    for &id in existing {
+        stamp[id] = mark;
+    }
+    mark
+}
+
+struct Reachability {
+    seen: Vec<u32>,
+    generation: u32,
+    stack: Vec<TaskId>,
+}
+
+impl Reachability {
+    fn new(n: usize) -> Self {
+        Self {
+            seen: vec![0; n],
+            generation: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn ordered(&mut self, a: TaskId, b: TaskId, deps: &[Vec<TaskId>], topo_pos: &[usize]) -> bool {
+        if topo_pos[b] < topo_pos[a] {
+            self.has_path(a, b, deps, topo_pos)
+        } else if topo_pos[a] < topo_pos[b] {
+            self.has_path(b, a, deps, topo_pos)
+        } else {
+            a == b
+        }
+    }
+
+    fn has_path(
+        &mut self,
+        from: TaskId,
+        to: TaskId,
+        deps: &[Vec<TaskId>],
+        topo_pos: &[usize],
+    ) -> bool {
+        let target_pos = topo_pos[to];
+        let mark = next_generation(&mut self.seen, &mut self.generation);
+        self.stack.clear();
+        self.stack.push(from);
+        self.seen[from] = mark;
+        while let Some(task) = self.stack.pop() {
+            for &dep in &deps[task] {
+                if dep == to {
+                    return true;
+                }
+                if topo_pos[dep] > target_pos && self.seen[dep] != mark {
+                    self.seen[dep] = mark;
+                    self.stack.push(dep);
+                }
+            }
+        }
+        false
+    }
+}
+
+fn validate_with_topo(
+    n: usize,
+    deps: &[Vec<TaskId>],
+    dep_stamp: &mut [u32],
+    dep_gen: &mut u32,
+) -> Result<Vec<TaskId>, GraphError> {
     for (task, task_deps) in deps.iter().enumerate() {
-        let mut seen = BTreeSet::new();
+        let mark = next_generation(dep_stamp, dep_gen);
         for &dep in task_deps {
             if dep >= n {
                 return Err(GraphError::MissingDependency {
@@ -1775,12 +2171,13 @@ pub(crate) fn validate(n: usize, deps: &[Vec<TaskId>]) -> Result<(), GraphError>
                     dependency: dep,
                 });
             }
-            if !seen.insert(dep) {
+            if dep_stamp[dep] == mark {
                 return Err(GraphError::DuplicateDependency {
                     task,
                     dependency: dep,
                 });
             }
+            dep_stamp[dep] = mark;
         }
     }
 
@@ -1793,12 +2190,10 @@ pub(crate) fn validate(n: usize, deps: &[Vec<TaskId>]) -> Result<(), GraphError>
         }
     }
     let mut ready: Vec<TaskId> = (0..n).filter(|&i| indegree[i] == 0).collect();
-    let mut visited = 0usize;
     let mut cursor = 0usize;
     while cursor < ready.len() {
         let id = ready[cursor];
         cursor += 1;
-        visited += 1;
         for &next in &dependents[id] {
             indegree[next] -= 1;
             if indegree[next] == 0 {
@@ -1806,11 +2201,11 @@ pub(crate) fn validate(n: usize, deps: &[Vec<TaskId>]) -> Result<(), GraphError>
             }
         }
     }
-    if visited != n {
+    if ready.len() != n {
         let nodes = (0..n).filter(|&i| indegree[i] > 0).collect();
         return Err(GraphError::Cycle { nodes });
     }
-    Ok(())
+    Ok(ready)
 }
 
 /// Public alias kept for downstream error types that reference prune reasons.

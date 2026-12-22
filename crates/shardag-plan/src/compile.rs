@@ -1,7 +1,7 @@
 //! Static DAG compiler producing immutable execution plans and compile-time
 //! diagnostics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use shardag_graph::{
@@ -36,7 +36,7 @@ pub struct PlanDiagnostics {
 /// Compile a [`DagRegistry`] in one step into a [`CompiledDag`].
 pub fn compile_registry(registry: DagRegistry) -> Result<CompiledDag, RegistryError> {
     let dag = registry.build()?;
-    Ok(CompiledDag::compile(&dag))
+    Ok(CompiledDag::compile_owned(dag))
 }
 
 /// Convenience extension trait adding `.compile()` to [`DagRegistry`].
@@ -85,9 +85,21 @@ impl CompiledDag {
         }
     }
 
+    /// Compile an owned validated [`Dag`] without deep-cloning its storage.
+    pub fn compile_owned(dag: Dag) -> CompiledDag {
+        CompiledDag {
+            plan: Arc::new(CompiledPlan::build_owned(dag)),
+        }
+    }
+
     /// Alias for [`Self::compile`].
     pub fn from_dag(dag: &Dag) -> Self {
         Self::compile(dag)
+    }
+
+    /// Alias for [`Self::compile_owned`].
+    pub fn from_dag_owned(dag: Dag) -> Self {
+        Self::compile_owned(dag)
     }
 
     /// Access the underlying immutable [`CompiledPlan`].
@@ -243,12 +255,13 @@ pub struct CompiledPlan {
     id_output_ids: Vec<Vec<OutputId>>,
     id_names: Vec<String>,
     declared_outputs: Vec<Vec<String>>,
-    event_emits: Vec<Vec<(String, String)>>,
+    event_emits: Arc<Vec<Vec<(String, String)>>>,
     resource_use: Vec<Vec<ResourceId>>,
     resource_names: Vec<String>,
     topo_order: Vec<TaskId>,
     levels: Vec<Vec<TaskId>>,
     initial_ready: Vec<TaskId>,
+    initial_indegree: Vec<u32>,
     task_keys: Vec<String>,
     task_ids: BTreeMap<String, TaskId>,
     task_phases: Vec<Option<TaskPhase>>,
@@ -256,10 +269,12 @@ pub struct CompiledPlan {
     conflict_phase_barriers: bool,
     writes: Vec<Vec<WriteScope>>,
     reads: Vec<Vec<String>>,
-    priorities: Vec<u8>,
+    priorities: Arc<Vec<u8>>,
     priority_explicit: Vec<bool>,
     bottom_levels: Vec<u32>,
     skip: Vec<Option<SkipPolicy>>,
+    has_events: bool,
+    has_skip_policies: bool,
     has_external: bool,
     external_task_count: usize,
     diagnostics: PlanDiagnostics,
@@ -363,6 +378,11 @@ impl CompiledPlan {
     }
 
     #[inline]
+    pub fn event_emits_arc(&self) -> &Arc<Vec<Vec<(String, String)>>> {
+        &self.event_emits
+    }
+
+    #[inline]
     pub fn resource_use(&self) -> &[Vec<ResourceId>] {
         &self.resource_use
     }
@@ -391,6 +411,11 @@ impl CompiledPlan {
     #[inline]
     pub fn initial_ready(&self) -> &[TaskId] {
         &self.initial_ready
+    }
+
+    #[inline]
+    pub fn initial_indegree(&self) -> &[u32] {
+        &self.initial_indegree
     }
 
     #[inline]
@@ -434,6 +459,11 @@ impl CompiledPlan {
     }
 
     #[inline]
+    pub fn priorities_arc(&self) -> &Arc<Vec<u8>> {
+        &self.priorities
+    }
+
+    #[inline]
     pub fn priority_explicit(&self) -> &[bool] {
         &self.priority_explicit
     }
@@ -452,6 +482,16 @@ impl CompiledPlan {
     #[inline]
     pub fn skip(&self) -> &[Option<SkipPolicy>] {
         &self.skip
+    }
+
+    #[inline]
+    pub fn has_events(&self) -> bool {
+        self.has_events
+    }
+
+    #[inline]
+    pub fn has_skip_policies(&self) -> bool {
+        self.has_skip_policies
     }
 
     #[inline]
@@ -478,35 +518,42 @@ impl CompiledPlan {
     }
 
     fn build(dag: &Dag) -> Self {
-        let tasks = dag.tasks().to_vec();
-        let deps = dag.all_deps().to_vec();
-        let dep_outputs = dag.all_dep_outputs().to_vec();
+        Self::build_owned(dag.clone())
+    }
+
+    fn build_owned(dag: Dag) -> Self {
+        let parts = dag.into_parts();
+        let tasks = parts.tasks;
+        let deps = parts.deps;
+        let dep_outputs = parts.dep_outputs;
         let n = tasks.len();
 
         let mut dependents = vec![Vec::new(); n];
+        let mut initial_indegree = vec![0u32; n];
+        let mut max_fan_in = 0u32;
+        let mut task_edges = 0u32;
         for (task, task_deps) in deps.iter().enumerate() {
+            let deg = task_deps.len() as u32;
+            initial_indegree[task] = deg;
+            max_fan_in = max_fan_in.max(deg);
+            task_edges += deg;
             for &dep in task_deps {
                 dependents[dep].push(task);
             }
         }
         let has_dependents: Vec<bool> = dependents.iter().map(|d| !d.is_empty()).collect();
 
-        let id_names = dag.id_names().to_vec();
+        let id_names = parts.id_names;
         let mut layout = OutputLayout::new(n, id_names.len());
-        for (task, &id) in dag.id_defaults().iter().enumerate() {
+        for (task, &id) in parts.id_defaults.iter().enumerate() {
             layout.bind_default_id(task, id);
         }
-        for id in 0..id_names.len() {
-            layout.ensure_id(
-                u32::try_from(id).expect("DAG output id space exhausted (u32::MAX outputs)"),
-            );
-        }
-        for (task, ids) in dag.id_outputs().iter().enumerate() {
+        for (task, ids) in parts.id_outputs.iter().enumerate() {
             for &id in ids {
                 layout.bind_producer(task, id);
             }
         }
-        let declared_outputs = dag.all_declared_outputs().to_vec();
+        let declared_outputs = parts.declared_outputs;
         for (task, outputs) in declared_outputs.iter().enumerate() {
             for name in outputs.iter().filter(|name| *name != DEFAULT_OUTPUT) {
                 layout.ensure_named(task, name);
@@ -517,13 +564,13 @@ impl CompiledPlan {
                 layout.ensure_named(*producer, name);
             }
         }
-        for (producer, name, _) in dag.output_tags() {
+        for (producer, name, _) in &parts.output_tags {
             if name != DEFAULT_OUTPUT {
                 layout.ensure_named(*producer, name);
             }
         }
-        for (task, name) in dag
-            .retained_outputs()
+        for (task, name) in parts
+            .retained_outputs
             .iter()
             .filter(|(_, name)| name != DEFAULT_OUTPUT)
         {
@@ -556,7 +603,7 @@ impl CompiledPlan {
 
         let mut default_retained = vec![false; n];
         let mut named_retained = vec![false; layout.named_count()];
-        for (task, name) in dag.retained_outputs() {
+        for (task, name) in &parts.retained_outputs {
             if let Some(slot) = layout.slot(*task, name) {
                 match slot {
                     OutputSlot::Default(task) => default_retained[task] = true,
@@ -564,17 +611,18 @@ impl CompiledPlan {
                 }
             }
         }
-        for &id in dag.retained_ids() {
-            match layout.ensure_id(id) {
+        for &id in &parts.retained_ids {
+            let slot = layout.slot_for_id(id).unwrap_or_else(|| layout.ensure_id(id));
+            match slot {
                 OutputSlot::Default(task) => default_retained[task] = true,
                 OutputSlot::Named(slot) => named_retained[slot] = true,
             }
         }
 
         let mut id_dep_slots = vec![Vec::new(); n];
-        for (task, ids) in dag.id_deps().iter().enumerate() {
+        for (task, ids) in parts.id_deps.iter().enumerate() {
             for &id in ids {
-                let slot = layout.ensure_id(id);
+                let slot = layout.slot_for_id(id).unwrap_or_else(|| layout.ensure_id(id));
                 match slot {
                     OutputSlot::Default(task) => default_consumer_counts[task] += 1,
                     OutputSlot::Named(slot) => named_consumer_counts[slot] += 1,
@@ -582,37 +630,27 @@ impl CompiledPlan {
                 id_dep_slots[task].push(slot);
             }
         }
-        for ids in dag.id_outputs() {
-            for &id in ids {
-                layout.ensure_id(id);
-            }
-        }
 
-        let mut default_consumed: Vec<bool> = default_consumer_counts
+        let default_consumed: Vec<bool> = default_consumer_counts
             .iter()
-            .map(|count| *count > 0)
+            .zip(&default_retained)
+            .map(|(&count, &retained)| count > 0 || retained)
             .collect();
-        for (task, retained) in default_retained.iter().enumerate() {
-            default_consumed[task] |= *retained;
-        }
-        let mut named_consumed: Vec<bool> = named_consumer_counts
+        let named_consumed: Vec<bool> = named_consumer_counts
             .iter()
-            .map(|count| *count > 0)
+            .zip(&named_retained)
+            .map(|(&count, &retained)| count > 0 || retained)
             .collect();
-        for (slot, retained) in named_retained.iter().enumerate() {
-            named_consumed[slot] |= *retained;
-        }
         let liveness = Arc::new(OutputLiveness::new(default_consumed, named_consumed));
 
-        let mut indegree: Vec<u32> = deps.iter().map(|d| d.len() as u32).collect();
+        let mut indegree = initial_indegree.clone();
         let mut current: Vec<TaskId> = (0..n).filter(|&i| indegree[i] == 0).collect();
-        let mut levels = Vec::new();
+        let mut levels: Vec<Vec<TaskId>> = Vec::new();
         let mut topo_order = Vec::with_capacity(n);
         let mut max_ready_width = 0u32;
         while !current.is_empty() {
             current.sort_unstable();
             max_ready_width = max_ready_width.max(current.len() as u32);
-            levels.push(current.clone());
             let mut next = Vec::new();
             for &id in &current {
                 topo_order.push(id);
@@ -623,16 +661,8 @@ impl CompiledPlan {
                     }
                 }
             }
-            current = next;
+            levels.push(std::mem::replace(&mut current, next));
         }
-
-        let mut longest = vec![1u32; n];
-        for &id in &topo_order {
-            for &next in &dependents[id] {
-                longest[next] = longest[next].max(longest[id] + 1);
-            }
-        }
-        let critical_path = longest.iter().copied().max().unwrap_or(0);
 
         let mut bottom_levels = vec![1u32; n];
         for &id in topo_order.iter().rev() {
@@ -640,65 +670,63 @@ impl CompiledPlan {
                 bottom_levels[id] = bottom_levels[id].max(bottom_levels[next] + 1);
             }
         }
+        let critical_path = bottom_levels.iter().copied().max().unwrap_or(0);
 
-        let mut scheduler_priorities = dag.priorities().to_vec();
-        let priority_explicit = dag.priority_explicit().to_vec();
-        for id in 0..n {
-            if dag.auto_priority() && !priority_explicit[id] {
-                scheduler_priorities[id] = bottom_levels[id].min(u8::MAX as u32) as u8;
+        let mut scheduler_priorities = parts.priorities;
+        let priority_explicit = parts.priority_explicit;
+        if parts.auto_priority {
+            for id in 0..n {
+                if !priority_explicit[id] {
+                    scheduler_priorities[id] = bottom_levels[id].min(u8::MAX as u32) as u8;
+                }
             }
         }
 
-        let max_fan_in = deps
-            .iter()
-            .map(|task_deps| task_deps.len() as u32)
-            .max()
-            .unwrap_or(0);
-        let task_edges = deps.iter().map(|task_deps| task_deps.len() as u32).sum();
-
-        let mut all_names = BTreeSet::new();
-        for resources in dag.all_resources() {
+        let mut all_names: BTreeSet<&str> = BTreeSet::new();
+        for resources in &parts.resources {
             for name in resources {
-                all_names.insert(name.clone());
+                all_names.insert(name.as_str());
             }
         }
-        let resource_names: Vec<String> = all_names.into_iter().collect();
-        let name_to_resource: BTreeMap<String, ResourceId> = resource_names
+        let resource_names: Vec<String> = all_names.into_iter().map(str::to_owned).collect();
+        let name_to_resource: HashMap<&str, ResourceId> = resource_names
             .iter()
-            .cloned()
             .enumerate()
-            .map(|(id, name)| (name, id))
+            .map(|(id, name)| (name.as_str(), id))
             .collect();
-        let resource_use: Vec<Vec<ResourceId>> = dag
-            .all_resources()
+        let resource_use: Vec<Vec<ResourceId>> = parts
+            .resources
             .iter()
             .map(|resources| {
                 let mut ids: Vec<ResourceId> = resources
                     .iter()
-                    .map(|name| name_to_resource[name])
+                    .map(|name| name_to_resource[name.as_str()])
                     .collect();
-                ids.sort_unstable();
+                if !ids.is_sorted() {
+                    ids.sort_unstable();
+                }
                 ids
             })
             .collect();
 
-        let event_emits: Vec<Vec<(String, String)>> = dag
-            .event_emits()
-            .iter()
+        let event_emits: Vec<Vec<(String, String)>> = parts
+            .event_emits
+            .into_iter()
             .map(|emits| {
                 emits
-                    .iter()
-                    .map(|emit| (emit.event.clone(), emit.key.clone()))
+                    .into_iter()
+                    .map(|emit| (emit.event, emit.key))
                     .collect()
             })
             .collect();
-        let event_edges: u32 = dag
-            .event_joins()
+        let event_edges: u32 = parts
+            .event_joins
             .iter()
             .map(|joins| joins.len() as u32)
             .sum();
+        let has_events = event_edges > 0 || event_emits.iter().any(|emits| !emits.is_empty());
 
-        let task_phases = dag.task_phases().to_vec();
+        let task_phases = parts.task_phases;
         let mut phase_counts = [0u32; 5];
         for phase in task_phases.iter().flatten() {
             phase_counts[phase.rank() as usize] += 1;
@@ -706,8 +734,9 @@ impl CompiledPlan {
 
         let external_task_count = tasks.iter().filter(|t| t.is_external()).count();
         let has_external = external_task_count > 0;
+        let has_skip_policies = parts.skip.iter().any(Option::is_some);
 
-        let task_keys = dag.task_keys().to_vec();
+        let task_keys = parts.task_keys;
         let task_ids = task_keys
             .iter()
             .enumerate()
@@ -721,13 +750,13 @@ impl CompiledPlan {
             task_edges,
             output_edges,
             event_edges,
-            tag_edges: dag
-                .after_task_tags()
+            tag_edges: parts
+                .after_task_tags
                 .iter()
                 .map(|tags| tags.len() as u32)
                 .sum::<u32>()
-                + dag
-                    .join_output_tags()
+                + parts
+                    .join_output_tags
                     .iter()
                     .map(|tags| tags.len() as u32)
                     .sum::<u32>(),
@@ -750,26 +779,29 @@ impl CompiledPlan {
             dep_default,
             dep_named,
             id_dep_slots,
-            id_output_ids: dag.id_outputs().to_vec(),
+            id_output_ids: parts.id_outputs,
             id_names,
             declared_outputs,
-            event_emits,
+            event_emits: Arc::new(event_emits),
             resource_use,
             resource_names,
             initial_ready: levels.first().cloned().unwrap_or_default(),
+            initial_indegree,
             topo_order,
             levels,
             task_keys,
             task_ids,
             task_phases,
-            phase_barriers: dag.phase_barriers(),
-            conflict_phase_barriers: dag.conflict_phase_barriers(),
-            writes: dag.all_writes().to_vec(),
-            reads: dag.all_reads().to_vec(),
-            priorities: scheduler_priorities,
+            phase_barriers: parts.phase_barriers,
+            conflict_phase_barriers: parts.conflict_phase_barriers,
+            writes: parts.writes,
+            reads: parts.reads,
+            priorities: Arc::new(scheduler_priorities),
             priority_explicit,
             bottom_levels,
-            skip: dag.skip_policies().to_vec(),
+            skip: parts.skip,
+            has_events,
+            has_skip_policies,
             has_external,
             external_task_count,
             diagnostics,

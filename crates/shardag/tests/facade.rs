@@ -109,13 +109,13 @@ fn heterogeneous_gpu_and_disk_execution() {
     let gpu_task = graph
         .register_external("gpu", DeviceClass::Gpu, &[root], move |ctx| {
             let v = *ctx.get::<u64>(root)?;
-            Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(v)))
+            Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, v))
         })
         .expect("gpu");
     let disk_task = graph
         .register_external("disk", DeviceClass::DiskIo, &[root], move |ctx| {
             let v = *ctx.get::<u64>(root)?;
-            Ok(ExternalSubmitRequest::new(DeviceClass::DiskIo, Arc::new(v)))
+            Ok(ExternalSubmitRequest::typed(DeviceClass::DiskIo, v))
         })
         .expect("disk");
     let merge = graph
@@ -128,18 +128,48 @@ fn heterogeneous_gpu_and_disk_execution() {
 
     let compiled = graph.compile().expect("compile");
     let report = runner
-        .run_compiled_with(
-            &compiled,
-            RunOptions {
-                collect_timings: true,
-                ..RunOptions::default()
-            },
-        )
+        .run_compiled_with(&compiled, RunOptions::profiled())
         .expect("run");
     assert_eq!(report.get::<u64>(merge).as_deref(), Some(&140u64));
     assert_eq!(report.external_spans.len(), 2);
 
     router.shutdown();
+}
+
+#[test]
+fn dag_error_runner_variant_and_compile_profiled() {
+    use std::error::Error as _;
+
+    let runner_err = DagRunnerError {
+        workers: 4,
+        message: "spawn denied".to_string(),
+    };
+    let dag_err: DagError = runner_err.clone().into();
+    assert_eq!(dag_err, DagError::Runner(runner_err.clone()));
+    assert_eq!(dag_err.to_string(), runner_err.to_string());
+    assert!(dag_err.source().is_some());
+
+    let mut graph = DagGraph::<u32>::new("profiled_builder");
+    let root = graph
+        .register("root", |ctx| {
+            let input = *ctx.env::<u32>().expect("u32 input");
+            Ok(TaskOutputs::single(input + 1))
+        })
+        .expect("register root");
+    let compiled = graph.compile_profiled(2).expect("compile_profiled");
+    assert_eq!(compiled.runner().mode(), DagRunnerMode::Profiled);
+    let report = compiled
+        .runner()
+        .run_compiled_with(
+            compiled.dag(),
+            RunOptions {
+                env: Some(Arc::new(41u32)),
+                ..RunOptions::profiled()
+            },
+        )
+        .expect("run profiled");
+    assert_eq!(report.get::<u32>(root).as_deref(), Some(&42u32));
+    assert!(!report.timings.is_empty());
 }
 
 #[cfg(feature = "viz")]
@@ -178,7 +208,7 @@ fn viz_renders_three_lane_svg() {
     let ext = graph
         .register_external("gpu", DeviceClass::Gpu, &[root], move |ctx| {
             let v = *ctx.get::<u64>(root)?;
-            Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(v)))
+            Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, v))
         })
         .expect("gpu");
     let _merge = graph
@@ -191,37 +221,23 @@ fn viz_renders_three_lane_svg() {
 
     let compiled = graph.compile().expect("compile");
     let report = runner
-        .run_compiled_with(
-            &compiled,
-            RunOptions {
-                collect_timings: true,
-                collect_worker_trace: true,
-                ..RunOptions::default()
-            },
-        )
+        .run_compiled_with(&compiled, RunOptions::profiled())
         .expect("run");
 
     let spans = compute.take_trace();
-    let stats =
-        DagParallelStats::from_report(&report, runner.workers()).expect("parallel stats");
-    let critical_names: Vec<String> = report
-        .critical_path
-        .iter()
-        .map(|&id| compiled.task_key(id).to_string())
-        .collect();
-    let timeline =
-        DagTimeline::from_report_with_names(&report, |id| compiled.task_key(id).to_string())
-            .expect("timeline from report");
-    let svg = timeline.to_svg(
-        &SvgOptions::from_dag(&compiled, &stats)
-            .with_title("viz test")
-            .with_critical_path(critical_names)
-            .with_compute_spans(spans),
-    );
+    let svg = render_run_svg(&report, &compiled, spans, Some("viz test"))
+        .expect("render_run_svg output");
 
     assert!(svg.starts_with("<svg"), "expected SVG root element");
     assert!(svg.contains("</svg>"), "expected closing SVG tag");
     assert!(svg.contains("viz test"), "expected title in SVG");
+    assert!(svg.contains("util "), "expected summary utilization metric");
+    assert!(svg.contains("conc "), "expected summary concurrency metric");
+    assert!(
+        svg.contains("Worker phase totals"),
+        "expected wrapped worker phase totals section"
+    );
+    assert!(svg.contains("<title>"), "expected SVG tooltips");
 
     router.shutdown();
 }

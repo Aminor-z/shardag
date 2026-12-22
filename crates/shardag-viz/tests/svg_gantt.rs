@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use shardag_exec::{ComputeSpan, ExternalSpan, TaskTiming};
+use shardag_exec::{ComputeSpan, DagRunner, ExternalSpan, RunOptions, TaskTiming, WorkerPhase, WorkerSpan};
 use shardag_graph::{DagBuilder, DeviceClass, output};
 use shardag_plan::CompiledDag;
-use shardag_viz::{DagParallelStats, DagTimeline, SvgOptions, render_timeline_svg};
+use shardag_viz::{DagParallelStats, DagTimeline, SvgOptions, render_run_svg, render_timeline_svg};
 
 fn timing(id: usize, worker: usize, start_ms: u64, duration_ms: u64) -> TaskTiming {
     TaskTiming {
@@ -215,5 +215,245 @@ fn svg_options_from_dag_extracts_dependencies() {
         .expect("stats");
     let opts = SvgOptions::from_dag(&compiled, &stats);
     assert_eq!(opts.dependencies, vec![(a, b)]);
+    assert_eq!(opts.stats, Some(stats));
     assert_eq!(opts.width, 1800.0);
+}
+
+#[test]
+fn shortcut_edge_on_critical_path_is_not_highlighted_red() {
+    let timings = vec![
+        timing(0, 0, 0, 5),
+        timing(1, 0, 5, 5),
+        timing(2, 0, 10, 5),
+    ];
+    let mut timeline =
+        DagTimeline::from_timings(&timings, Duration::from_millis(15)).expect("timeline");
+    timeline.tasks[0].name = Some("a".to_string());
+    timeline.tasks[1].name = Some("b".to_string());
+    timeline.tasks[2].name = Some("c".to_string());
+
+    let options = SvgOptions::new()
+        .with_critical_path_ids(vec![0, 1, 2])
+        .with_critical_path(vec!["a".into(), "b".into(), "c".into()])
+        .with_dependencies(vec![(0, 1), (1, 2), (0, 2)])
+        .with_all_dependencies(true);
+
+    let svg = render_timeline_svg(&timeline, &options);
+    assert!(svg.contains(r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>a → b</title>"#));
+    assert!(svg.contains(r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>b → c</title>"#));
+    assert!(svg.contains(r#"class="dep" marker-end="url(#dep-arrow)"><title>a → c</title>"#));
+    assert!(!svg.contains(r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>a → c</title>"#));
+}
+
+#[test]
+fn multi_attempt_tasks_render_valid_arrows_and_narrow_labels_without_overflow() {
+    let timings = vec![
+        timing(0, 0, 0, 4),
+        timing(0, 1, 8, 4),
+        timing(1, 0, 14, 10),
+    ];
+    let mut timeline =
+        DagTimeline::from_timings(&timings, Duration::from_millis(24)).expect("timeline");
+    for task in &mut timeline.tasks {
+        task.name = Some(if task.id == 0 {
+            "very_long_yielded_task_name".to_string()
+        } else {
+            "downstream".to_string()
+        });
+    }
+    let options = SvgOptions::new()
+        .with_dependencies(vec![(0, 1)])
+        .with_all_dependencies(true)
+        .with_width(640.0);
+    let svg = render_timeline_svg(&timeline, &options);
+    assert!(svg.contains("attempt 1/2"));
+    assert!(svg.contains("attempt 2/2"));
+    // Arrow must leave worker 1 (last attempt of task 0) and enter worker 0 (task 1).
+    assert!(svg.contains("very_long_yielded_task_name → downstream"));
+    assert!(!svg.contains("NaN"));
+}
+
+#[test]
+fn overlapping_external_and_compute_spans_expand_subrows() {
+    let timings = vec![timing(0, 0, 0, 20)];
+    let external_spans = vec![
+        ExternalSpan {
+            task: 0,
+            class: DeviceClass::Gpu,
+            submitted_at: Duration::from_millis(1),
+            started_at: Some(Duration::from_millis(2)),
+            completed_at: Duration::from_millis(10),
+            woken_at: Duration::from_millis(11),
+            succeeded: true,
+        },
+        ExternalSpan {
+            task: 0,
+            class: DeviceClass::Gpu,
+            submitted_at: Duration::from_millis(3),
+            started_at: Some(Duration::from_millis(4)),
+            completed_at: Duration::from_millis(12),
+            woken_at: Duration::from_millis(13),
+            succeeded: true,
+        },
+    ];
+    let compute_spans = vec![
+        ComputeSpan {
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_millis(2),
+            end: Duration::from_millis(10),
+        },
+        ComputeSpan {
+            parent: Some(0),
+            lane: 1,
+            shard: 1,
+            worker: Some(0),
+            start: Duration::from_millis(4),
+            end: Duration::from_millis(12),
+        },
+    ];
+    let timeline = DagTimeline::from_timings(&timings, Duration::from_millis(20))
+        .expect("timeline")
+        .with_external_spans(&external_spans);
+    let options = SvgOptions::new().with_compute_spans(compute_spans);
+    let svg = render_timeline_svg(&timeline, &options);
+    // Two overlapping GPU spans expand lane height from 24 to 6 + 2 * 19 = 44.
+    assert!(svg.contains(r#"height="44.0" class="ext-lane""#));
+    // Two overlapping compute spans expand lane height from 24 to 6 + 2 * 15 = 36.
+    assert!(svg.contains(r#"height="36.0" class="compute-lane""#));
+    // External service tooltip contains started/completed timestamps.
+    assert!(svg.contains("started=2.000ms completed=10.000ms"));
+    // External device totals include avg/max/% elapsed.
+    assert!(svg.contains("avg "));
+    assert!(svg.contains("max "));
+    assert!(svg.contains("% elapsed"));
+}
+
+#[test]
+fn worker_phase_totals_wrap_and_hide_zero_phases() {
+    let timings = vec![timing(0, 0, 0, 5)];
+    let spans = vec![
+        WorkerSpan {
+            worker: 0,
+            phase: WorkerPhase::ReadyScan,
+            start: Duration::ZERO,
+            end: Duration::from_millis(1),
+        },
+        WorkerSpan {
+            worker: 0,
+            phase: WorkerPhase::Claim,
+            start: Duration::from_millis(1),
+            end: Duration::from_millis(2),
+        },
+        WorkerSpan {
+            worker: 0,
+            phase: WorkerPhase::Dispatch,
+            start: Duration::from_millis(2),
+            end: Duration::from_millis(3),
+        },
+        WorkerSpan {
+            worker: 0,
+            phase: WorkerPhase::LockWait,
+            start: Duration::from_millis(3),
+            end: Duration::from_millis(4),
+        },
+        WorkerSpan {
+            worker: 0,
+            phase: WorkerPhase::Finalize,
+            start: Duration::from_millis(4),
+            end: Duration::from_millis(5),
+        },
+        WorkerSpan {
+            worker: 0,
+            phase: WorkerPhase::Lease,
+            start: Duration::from_millis(5),
+            end: Duration::from_millis(6),
+        },
+    ];
+    let timeline = DagTimeline::from_timings(&timings, Duration::from_millis(10))
+        .expect("timeline")
+        .with_worker_spans(&spans);
+    let options = SvgOptions::new().with_width(500.0);
+    let svg = render_timeline_svg(&timeline, &options);
+    assert!(svg.contains("Worker phase totals"));
+    // Zero-duration phases like skip? or probe must be hidden.
+    assert!(!svg.contains("skip? 0ms"));
+    assert!(!svg.contains("probe 0ms"));
+    // Wrapped across multiple <text> lines inside the summary section.
+    let after_section = svg
+        .split("Worker phase totals")
+        .nth(1)
+        .expect("summary section");
+    let text_lines = after_section.matches("<text ").count();
+    assert!(text_lines >= 3, "expected wrapped worker phase lines, got {text_lines}");
+}
+
+#[test]
+fn from_run_and_render_run_svg_emit_utilization_summary() {
+    let mut builder = DagBuilder::new();
+    let a = builder.add("A", |_| {
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(output(1u32))
+    });
+    let b = builder.add_with_deps("B", &[a], |_| {
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(output(2u32))
+    });
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::profiled(2).unwrap();
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .expect("run");
+
+    let opts = SvgOptions::from_run(&compiled, &report);
+    assert!(opts.stats.is_some());
+    assert_eq!(opts.dependencies, vec![(a, b)]);
+    assert!(!opts.critical_path_ids.is_empty());
+
+    let svg = render_run_svg(&report, &compiled, Vec::new(), Some("Run Summary Test"))
+        .expect("svg");
+    assert!(svg.contains("Run Summary Test"));
+    assert!(svg.contains("util "));
+    assert!(svg.contains("conc "));
+    assert!(svg.contains("speedup "));
+    assert!(svg.contains("crit "));
+    assert!(svg.contains("legend-swatch ext-service-gpu"));
+    assert!(svg.contains("legend-swatch compute-0"));
+    assert!(svg.contains("legend-swatch compute-1"));
+    assert!(!svg.contains("NaN"));
+}
+
+#[test]
+fn worker_compute_phase_avoids_duplicate_borrowed_rects() {
+    let timings = vec![timing(0, 0, 0, 10)];
+    let worker_spans = vec![WorkerSpan {
+        worker: 0,
+        phase: WorkerPhase::Compute,
+        start: Duration::from_millis(2),
+        end: Duration::from_millis(6),
+    }];
+    let compute_spans = vec![ComputeSpan {
+        parent: Some(0),
+        lane: 0,
+        shard: 0,
+        worker: Some(0),
+        start: Duration::from_millis(2),
+        end: Duration::from_millis(6),
+    }];
+    let timeline = DagTimeline::from_timings(&timings, Duration::from_millis(10))
+        .expect("timeline")
+        .with_worker_spans(&worker_spans);
+    let options = SvgOptions::new().with_compute_spans(compute_spans);
+    let svg = render_timeline_svg(&timeline, &options);
+    assert_eq!(svg.matches(r#"class="borrowed""#).count(), 1);
+    assert!(!svg.contains("borrowed by compute"));
+    assert!(svg.contains("worker 0 compute"));
 }

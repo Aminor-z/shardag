@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use shardag::prelude::*;
 
@@ -40,14 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Heterogeneous external backends: GPU + DiskIo.
     let gpu_backend = Arc::new(ThreadedExternalBackend::new(2, 16, |req| {
-        let started = Instant::now();
         let value = *req
             .payload
             .downcast_ref::<u64>()
             .ok_or_else(|| TaskError::new("expected u64 GPU payload"))?;
         thread::sleep(Duration::from_millis(12));
         let out = spin_work(40_000) ^ value;
-        let _ = started;
         Ok(TaskOutputs::single(out))
     })?);
 
@@ -98,12 +96,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let gpu = graph.register_external("gpu_kernel", DeviceClass::Gpu, &[root], move |ctx| {
         let seed = *ctx.get::<u64>(root)?;
-        Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(seed)))
+        Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, seed))
     })?;
 
     let disk = graph.register_external("disk_flush", DeviceClass::DiskIo, &[root], move |ctx| {
         let seed = *ctx.get::<u64>(root)?;
-        Ok(ExternalSubmitRequest::new(DeviceClass::DiskIo, Arc::new(seed)))
+        Ok(ExternalSubmitRequest::typed(DeviceClass::DiskIo, seed))
     })?;
 
     let merge = graph.register_with_deps("cpu_merge", &[sharded, gpu, disk], move |ctx| {
@@ -114,43 +112,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let compiled = graph.compile()?;
-    let options = RunOptions {
-        collect_timings: true,
-        collect_worker_trace: true,
-        ..RunOptions::default()
-    };
-    let report = runner.run_compiled_with(&compiled, options)?;
+    let report = runner.run_compiled_with(&compiled, RunOptions::profiled())?;
     let result = *report
         .get::<u64>(merge)
         .ok_or("merge output missing")?;
 
     let compute_spans = compute.take_trace();
+    let compute_span_count = compute_spans.len();
     let compute_summary = summarize_compute_trace(&compute_spans);
-    let stats = DagParallelStats::from_report(&report, runner.workers())
-        .ok_or("profiled run should yield DagParallelStats")?;
-
     let critical_path_names: Vec<String> = report
         .critical_path
         .iter()
         .map(|&id| compiled.task_key(id).to_string())
         .collect();
 
-    let timeline =
-        DagTimeline::from_report_with_names(&report, |id| compiled.task_key(id).to_string())
-            .ok_or("profiled run should yield a DagTimeline")?;
-
-    let svg_options = SvgOptions::from_dag(&compiled, &stats)
-        .with_title("shardag heterogeneous 3-plane timeline")
-        .with_critical_path(critical_path_names.clone())
-        .with_compute_spans(compute_spans.clone());
-    let svg = timeline.to_svg(&svg_options);
+    let svg = render_run_svg(
+        &report,
+        &compiled,
+        compute_spans,
+        Some("shardag heterogeneous 3-plane timeline"),
+    )
+    .ok_or("profiled run should yield a Gantt SVG")?;
     std::fs::write(&out_path, &svg)?;
 
     println!("result: 0x{result:016x}");
     println!("elapsed: {:.2} ms", report.elapsed.as_secs_f64() * 1000.0);
     println!("critical_path: {:?}", critical_path_names);
     println!("external_spans: {}", report.external_spans.len());
-    println!("compute_spans: {}", compute_spans.len());
+    println!("compute_spans: {}", compute_span_count);
     for entry in &compute_summary {
         println!(
             "  compute parent={} ({}): spans={} busy={:.2}ms wall={:.2}ms imbalance={:.2}",

@@ -262,9 +262,7 @@ impl DagModules {
 impl DagRegistry {
     /// Return the module prefix of `task` if its key contains a `'/'` separator.
     pub fn module_of(&self, task: TaskId) -> Option<&str> {
-        self.task_ids()
-            .iter()
-            .find(|(_, id)| **id == task)
-            .and_then(|(key, _)| key.split_once('/').map(|(module, _)| module))
+        self.task_key(task)
+            .and_then(|key| key.split_once('/').map(|(module, _)| module))
     }
 }

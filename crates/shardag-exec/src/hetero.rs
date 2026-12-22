@@ -149,7 +149,8 @@ pub trait ExternalBackend: Send + Sync {
 /// Routes external node submissions to backends keyed by [`DeviceClass`].
 #[derive(Clone, Default)]
 pub struct ExternalRouter {
-    routes: BTreeMap<DeviceClass, Arc<dyn ExternalBackend>>,
+    fixed: [Option<Arc<dyn ExternalBackend>>; 3],
+    custom: BTreeMap<u16, Arc<dyn ExternalBackend>>,
     default_backend: Option<Arc<dyn ExternalBackend>>,
 }
 
@@ -159,7 +160,14 @@ impl ExternalRouter {
     }
 
     pub fn register(&mut self, class: DeviceClass, backend: Arc<dyn ExternalBackend>) {
-        self.routes.insert(class, backend);
+        match class {
+            DeviceClass::Gpu => self.fixed[0] = Some(backend),
+            DeviceClass::DiskIo => self.fixed[1] = Some(backend),
+            DeviceClass::NetIo => self.fixed[2] = Some(backend),
+            DeviceClass::Custom(id) => {
+                self.custom.insert(id, backend);
+            }
+        }
     }
 
     pub fn with_backend(mut self, class: DeviceClass, backend: Arc<dyn ExternalBackend>) -> Self {
@@ -177,10 +185,13 @@ impl ExternalRouter {
     }
 
     pub fn route(&self, class: DeviceClass) -> Option<Arc<dyn ExternalBackend>> {
-        self.routes
-            .get(&class)
-            .cloned()
-            .or_else(|| self.default_backend.clone())
+        let found = match class {
+            DeviceClass::Gpu => self.fixed[0].as_ref(),
+            DeviceClass::DiskIo => self.fixed[1].as_ref(),
+            DeviceClass::NetIo => self.fixed[2].as_ref(),
+            DeviceClass::Custom(id) => self.custom.get(&id),
+        };
+        found.cloned().or_else(|| self.default_backend.clone())
     }
 
     pub fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
@@ -202,7 +213,10 @@ impl ExternalRouter {
 
     /// Best-effort cancel broadcast to all registered backends and default.
     pub fn cancel(&self, request_id: u64) {
-        for backend in self.routes.values() {
+        for backend in self.fixed.iter().flatten() {
+            backend.cancel(request_id);
+        }
+        for backend in self.custom.values() {
             backend.cancel(request_id);
         }
         if let Some(default) = &self.default_backend {
@@ -211,7 +225,10 @@ impl ExternalRouter {
     }
 
     pub fn shutdown(&self) {
-        for backend in self.routes.values() {
+        for backend in self.fixed.iter().flatten() {
+            backend.shutdown();
+        }
+        for backend in self.custom.values() {
             backend.shutdown();
         }
         if let Some(default) = &self.default_backend {
@@ -222,18 +239,38 @@ impl ExternalRouter {
 
 impl std::fmt::Debug for ExternalRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut classes = Vec::with_capacity(3 + self.custom.len());
+        if self.fixed[0].is_some() {
+            classes.push(DeviceClass::Gpu);
+        }
+        if self.fixed[1].is_some() {
+            classes.push(DeviceClass::DiskIo);
+        }
+        if self.fixed[2].is_some() {
+            classes.push(DeviceClass::NetIo);
+        }
+        for &id in self.custom.keys() {
+            classes.push(DeviceClass::Custom(id));
+        }
         f.debug_struct("ExternalRouter")
-            .field("classes", &self.routes.keys().collect::<Vec<_>>())
+            .field("classes", &classes)
             .field("has_default", &self.default_backend.is_some())
             .finish()
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReqStatus {
+    Queued,
+    Active,
+    Cancelled,
+}
+
 struct ThreadedExternalState {
     queue: VecDeque<(ExternalSubmission, CompletionSink)>,
-    queued_ids: HashSet<u64>,
-    active_ids: HashSet<u64>,
-    cancelled: HashSet<u64>,
+    statuses: HashMap<u64, ReqStatus>,
+    queued_count: usize,
+    active_count: usize,
     queue_capacity: usize,
     shutdown: bool,
 }
@@ -259,9 +296,9 @@ impl ThreadedExternalBackend {
         let state = Arc::new((
             Mutex::new(ThreadedExternalState {
                 queue: VecDeque::with_capacity(queue_capacity.min(1024)),
-                queued_ids: HashSet::new(),
-                active_ids: HashSet::new(),
-                cancelled: HashSet::new(),
+                statuses: HashMap::new(),
+                queued_count: 0,
+                active_count: 0,
                 queue_capacity,
                 shutdown: false,
             }),
@@ -298,7 +335,7 @@ impl ThreadedExternalBackend {
 
     pub fn pending(&self) -> usize {
         let guard = lock(&self.state.0);
-        guard.queue.len() + guard.active_ids.len()
+        guard.queued_count + guard.active_count
     }
 }
 
@@ -313,12 +350,21 @@ fn threaded_external_worker<F>(
             let mut guard = lock(&state.0);
             loop {
                 if let Some((req, sink)) = guard.queue.pop_front() {
-                    guard.queued_ids.remove(&req.request_id);
-                    if guard.cancelled.remove(&req.request_id) {
-                        continue;
+                    match guard.statuses.get(&req.request_id).copied() {
+                        Some(ReqStatus::Queued) => {
+                            guard.queued_count -= 1;
+                            guard.active_count += 1;
+                            guard.statuses.insert(req.request_id, ReqStatus::Active);
+                            break (req, sink);
+                        }
+                        Some(ReqStatus::Cancelled) | None => {
+                            guard.statuses.remove(&req.request_id);
+                            continue;
+                        }
+                        Some(ReqStatus::Active) => {
+                            continue;
+                        }
                     }
-                    guard.active_ids.insert(req.request_id);
-                    break (req, sink);
                 }
                 if guard.shutdown {
                     return;
@@ -337,8 +383,11 @@ fn threaded_external_worker<F>(
 
         let was_cancelled = {
             let mut guard = lock(&state.0);
-            guard.active_ids.remove(&req.request_id);
-            guard.cancelled.remove(&req.request_id)
+            guard.active_count -= 1;
+            matches!(
+                guard.statuses.remove(&req.request_id),
+                Some(ReqStatus::Cancelled)
+            )
         };
 
         if !was_cancelled {
@@ -359,13 +408,29 @@ impl ExternalBackend for ThreadedExternalBackend {
         if guard.shutdown {
             return Err(TaskError::new("external backend shut down").with_code("external_shutdown"));
         }
-        if guard.queue.len() >= guard.queue_capacity {
+        if guard.queued_count >= guard.queue_capacity {
             return Err(
                 TaskError::new("external backend queue full").with_code("external_queue_full")
             );
         }
+        // Compact cancelled tombstones only when physical storage hits capacity.
+        if guard.queue.len() >= guard.queue_capacity {
+            let state = &mut *guard;
+            state.queue.retain(|(queued_req, _)| {
+                if matches!(
+                    state.statuses.get(&queued_req.request_id),
+                    Some(ReqStatus::Queued)
+                ) {
+                    true
+                } else {
+                    state.statuses.remove(&queued_req.request_id);
+                    false
+                }
+            });
+        }
         let id = req.request_id;
-        guard.queued_ids.insert(id);
+        guard.statuses.insert(id, ReqStatus::Queued);
+        guard.queued_count += 1;
         guard.queue.push_back((req, sink));
         drop(guard);
         self.state.1.notify_one();
@@ -374,16 +439,17 @@ impl ExternalBackend for ThreadedExternalBackend {
 
     fn cancel(&self, request_id: u64) {
         let mut guard = lock(&self.state.0);
-        if guard.queued_ids.remove(&request_id) {
-            if let Some(pos) = guard
-                .queue
-                .iter()
-                .position(|(req, _)| req.request_id == request_id)
-            {
-                guard.queue.remove(pos);
+        if let Some(status) = guard.statuses.get_mut(&request_id) {
+            match *status {
+                ReqStatus::Queued => {
+                    *status = ReqStatus::Cancelled;
+                    guard.queued_count -= 1;
+                }
+                ReqStatus::Active => {
+                    *status = ReqStatus::Cancelled;
+                }
+                ReqStatus::Cancelled => {}
             }
-        } else if guard.active_ids.contains(&request_id) {
-            guard.cancelled.insert(request_id);
         }
     }
 
@@ -634,19 +700,23 @@ impl<Req, Resp> ExternalQueue<Req, Resp> {
     }
 
     pub fn poll(&self, max: usize) -> Vec<PipelinedCompletion<Resp>> {
-        let raw = self.backend.poll(max);
+        let mut raw = self.backend.poll(max);
         let mut tracked = lock(&self.tracked);
-        let mut accepted = Vec::with_capacity(raw.len());
-        for completion in raw {
+        let mut stale_count = 0u64;
+        raw.retain(|completion| {
             if tracked.remove(&completion.id) {
-                accepted.push(completion);
+                true
             } else {
-                self.stale.fetch_add(1, Ordering::Relaxed);
+                stale_count += 1;
+                false
             }
-        }
+        });
         drop(tracked);
-        accepted.sort_unstable_by_key(|completion| completion.id);
-        accepted
+        if stale_count > 0 {
+            self.stale.fetch_add(stale_count, Ordering::Relaxed);
+        }
+        raw.sort_unstable_by_key(|completion| completion.id);
+        raw
     }
 
     pub fn pending(&self) -> usize {
@@ -823,9 +893,15 @@ where
         let was_full = guard.completions.len() + guard.in_flight >= guard.completion_capacity;
         let count = guard.completions.len().min(max);
         let drained = guard.completions.drain(..count).collect();
-        let should_wake = was_full && !guard.requests.is_empty() && !guard.shutdown;
+        let wake_count = if was_full && !guard.shutdown {
+            count.min(guard.requests.len())
+        } else {
+            0
+        };
         drop(guard);
-        if should_wake {
+        if wake_count == 1 {
+            self.state.1.notify_one();
+        } else if wake_count > 1 {
             self.state.1.notify_all();
         }
         drained

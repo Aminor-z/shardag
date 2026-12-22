@@ -8,7 +8,7 @@
 //! - Activation is governed by logical `activation_step` and bounded by
 //!   `max_registrations_per_step`, deferring excess entries in sorted key order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::compile::CompiledDag;
@@ -104,21 +104,15 @@ struct Slot {
     compiled: Arc<CompiledDag>,
 }
 
-struct Pending {
-    key: GraphKey,
-    compiled: Arc<CompiledDag>,
-    activation_step: u64,
-}
-
 /// Deterministic dynamic graph registry advanced via [`Self::begin_step`].
 pub struct DynamicGraphs {
     max_graphs: usize,
     max_registrations_per_step: usize,
     slots: Vec<Slot>,
     free: Vec<u32>,
-    cache: BTreeMap<GraphKey, GraphHandle>,
-    live: BTreeMap<GraphKey, GraphHandle>,
-    pending: Vec<Pending>,
+    live: HashMap<GraphKey, GraphHandle>,
+    pending: BTreeMap<(u64, GraphKey), Arc<CompiledDag>>,
+    pending_keys: HashSet<GraphKey>,
     step: u64,
     at_boundary: bool,
     deferred: usize,
@@ -138,9 +132,9 @@ impl DynamicGraphs {
             max_registrations_per_step,
             slots: Vec::new(),
             free: Vec::new(),
-            cache: BTreeMap::new(),
-            live: BTreeMap::new(),
-            pending: Vec::new(),
+            live: HashMap::new(),
+            pending: BTreeMap::new(),
+            pending_keys: HashSet::new(),
             step: 0,
             at_boundary: true,
             deferred: 0,
@@ -198,37 +192,26 @@ impl DynamicGraphs {
         if !self.at_boundary {
             return Err(DynamicError::NotAtStepBoundary);
         }
-        if let Some(handle) = self.cache.get(&key).copied() {
+        if let Some(handle) = self.live.get(&key).copied() {
             let slot = &self.slots[handle.id.0 as usize];
             if slot.generation != handle.generation || !slot.live {
-                self.cache.remove(&key);
+                self.live.remove(&key);
             } else if !Arc::ptr_eq(&slot.compiled, &compiled) {
                 return Err(DynamicError::KeyConflict { key });
             } else {
-                self.live.insert(key, handle);
                 return Ok(Some(handle));
             }
         }
-        if self.pending.iter().any(|entry| entry.key == key) {
+        if self.pending_keys.contains(&key) {
             return Err(DynamicError::KeyConflict { key });
         }
-        if self.slots.iter().filter(|slot| slot.live).count() + self.pending.len()
-            >= self.max_graphs
-        {
+        if self.live.len() + self.pending.len() >= self.max_graphs {
             return Err(DynamicError::GraphLimitReached {
                 limit: self.max_graphs,
             });
         }
-        self.pending.push(Pending {
-            key,
-            compiled,
-            activation_step,
-        });
-        self.pending.sort_by(|a, b| {
-            a.activation_step
-                .cmp(&b.activation_step)
-                .then(a.key.cmp(&b.key))
-        });
+        self.pending_keys.insert(key.clone());
+        self.pending.insert((activation_step, key), compiled);
         Ok(None)
     }
 
@@ -242,56 +225,47 @@ impl DynamicGraphs {
         );
         let mut activated = Vec::new();
         let mut budget = self.max_registrations_per_step;
-        let mut remaining = Vec::new();
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.sort_by(|a, b| {
-            a.activation_step
-                .cmp(&b.activation_step)
-                .then(a.key.cmp(&b.key))
-        });
-        for entry in pending {
-            if entry.activation_step > self.step {
-                remaining.push(entry);
-                continue;
+        while let Some(first_entry) = self.pending.first_entry() {
+            if first_entry.key().0 > self.step {
+                break;
             }
             if budget == 0 {
-                self.deferred += 1;
-                remaining.push(entry);
-                continue;
+                self.deferred += self
+                    .pending
+                    .keys()
+                    .take_while(|(step, _)| *step <= self.step)
+                    .count();
+                break;
             }
-            let slot_id = if let Some(id) = self.free.pop() {
-                id
+            let ((_, key), compiled) = first_entry.remove_entry();
+            self.pending_keys.remove(&key);
+            let (slot_id, generation) = if let Some(id) = self.free.pop() {
+                let slot = &mut self.slots[id as usize];
+                let generation = slot.generation.saturating_add(1).max(1);
+                slot.key = key.clone();
+                slot.generation = generation;
+                slot.live = true;
+                slot.compiled = compiled;
+                (id, generation)
             } else {
                 let index = u32::try_from(self.slots.len())
                     .expect("dynamic graph GraphId space exhausted (u32::MAX slots)");
                 self.slots.push(Slot {
-                    key: entry.key.clone(),
-                    generation: 0,
-                    live: false,
-                    compiled: Arc::clone(&entry.compiled),
+                    key: key.clone(),
+                    generation: 1,
+                    live: true,
+                    compiled,
                 });
-                index
-            };
-            let generation = self.slots[slot_id as usize]
-                .generation
-                .saturating_add(1)
-                .max(1);
-            self.slots[slot_id as usize] = Slot {
-                key: entry.key.clone(),
-                generation,
-                live: true,
-                compiled: entry.compiled,
+                (index, 1)
             };
             let handle = GraphHandle {
                 id: GraphId(slot_id),
                 generation,
             };
-            self.cache.insert(entry.key.clone(), handle);
-            self.live.insert(entry.key.clone(), handle);
-            activated.push((entry.key, handle));
+            self.live.insert(key.clone(), handle);
+            activated.push((key, handle));
             budget -= 1;
         }
-        self.pending = remaining;
         activated
     }
 
@@ -318,9 +292,7 @@ impl DynamicGraphs {
             slot.generation += 1;
             self.free.push(handle.id.0);
         }
-        let key = slot.key.clone();
-        self.live.remove(&key);
-        self.cache.remove(&key);
+        self.live.remove(&slot.key);
         Ok(())
     }
 

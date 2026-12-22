@@ -11,13 +11,36 @@ use std::sync::Arc;
 use shardag_exec::{CompiledGraph, DagRunner, RunReport};
 use shardag_graph::{
     DagRegistry, DagTaskGroup, DataHandle, DataInput, DeviceClass, ExternalSubmitRequest, Output,
-    RegistryError, ShardColumns, Sharded, TaskContext, TaskError, TaskId, TaskOutputs,
+    OutputHandle, ShardColumns, Sharded, TaskContext, TaskError, TaskId, TaskOutputs,
+    TaskRegistration,
 };
 use shardag_plan::{CompiledDag, compile_registry};
 
 use crate::error::DagError;
 
 /// Typed builder owning a [`DagRegistry`] for a graph with input type `I`.
+///
+/// # Example
+///
+/// ```
+/// use shardag::prelude::*;
+///
+/// # fn main() -> Result<(), DagError> {
+/// let mut graph = DagGraph::<u32>::new("doc");
+/// let seed = graph.register("seed", |ctx| {
+///     let input = *ctx.env::<u32>().expect("u32 input");
+///     Ok(TaskOutputs::single(input + 10))
+/// })?;
+/// let doubled = graph.register_with_deps("double", &[seed], move |ctx| {
+///     let value = *ctx.get::<u32>(seed)?;
+///     Ok(TaskOutputs::single(value * 2))
+/// })?;
+///
+/// let run = graph.compile_run::<u32>(2, Output::new(doubled))?;
+/// assert_eq!(run.run(5)?, 30);
+/// # Ok(())
+/// # }
+/// ```
 pub struct DagGraph<I> {
     registry: DagRegistry,
     _marker: PhantomData<fn() -> I>,
@@ -120,6 +143,59 @@ where
             .map_err(DagError::Registry)
     }
 
+    /// Register a heterogeneous external node with explicit named output deps and locks.
+    pub fn register_external_full<F>(
+        &mut self,
+        name: &str,
+        class: DeviceClass,
+        deps: &[(TaskId, &str)],
+        locks: &[&str],
+        prepare: F,
+    ) -> Result<TaskId, DagError>
+    where
+        F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
+    {
+        self.registry
+            .register_external_full(name, class, deps, locks, prepare)
+            .map_err(DagError::Registry)
+    }
+
+    /// Register a heterogeneous external node returning typed [`OutputHandle`]s.
+    pub fn register_external_id_task<B, F>(
+        &mut self,
+        name: &str,
+        class: DeviceClass,
+        inputs: &[OutputHandle],
+        outputs: &[&str],
+        locks: &[&str],
+        build: B,
+    ) -> Result<TaskRegistration, DagError>
+    where
+        B: FnOnce(TaskRegistration) -> F,
+        F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
+    {
+        self.registry
+            .register_external_id_task(name, class, inputs, outputs, locks, build)
+            .map_err(DagError::Registry)
+    }
+
+    /// Register a heterogeneous external node whose backend completion produces `T`.
+    pub fn register_external_data_task<T, F>(
+        &mut self,
+        name: &str,
+        class: DeviceClass,
+        deps: &[TaskId],
+        prepare: F,
+    ) -> Result<DataHandle<T>, DagError>
+    where
+        T: Any + Send + Sync + 'static,
+        F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
+    {
+        self.registry
+            .register_external_data_task(name, class, deps, prepare)
+            .map_err(DagError::Registry)
+    }
+
     /// Compile the registry into an immutable [`CompiledDag`] without spawning a runner.
     pub fn compile(self) -> Result<CompiledDag, DagError> {
         compile_registry(self.registry).map_err(DagError::Registry)
@@ -128,8 +204,21 @@ where
     /// Compile with a graph-owned worker pool.
     pub fn compile_with_workers(self, workers: usize) -> Result<CompiledGraph<I>, DagError> {
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
-        CompiledGraph::with_workers(dag, workers.max(1))
-            .map_err(|err| DagError::Registry(RegistryError::InvalidGraph(err.to_string())))
+        let runner = DagRunner::new(workers.max(1)).map_err(DagError::Runner)?;
+        Ok(CompiledGraph::new(dag, runner))
+    }
+
+    /// Compile with a graph-owned profiled worker pool.
+    pub fn compile_profiled(self, workers: usize) -> Result<CompiledGraph<I>, DagError> {
+        let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
+        let runner = DagRunner::profiled(workers.max(1)).map_err(DagError::Runner)?;
+        Ok(CompiledGraph::new(dag, runner))
+    }
+
+    /// Compile and attach an externally constructed [`DagRunner`].
+    pub fn compile_with_runner(self, runner: DagRunner) -> Result<CompiledGraph<I>, DagError> {
+        let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
+        Ok(CompiledGraph::new(dag, runner))
     }
 
     /// Compile with the default two-worker runner.
@@ -198,6 +287,21 @@ where
     {
         self.registry
             .register_data(name, items)
+            .map_err(DagError::Registry)
+    }
+
+    pub fn register_data_with_deps<T, It>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        items: It,
+    ) -> Result<DataHandle<ShardColumns<T>>, DagError>
+    where
+        T: Any + Clone + Send + Sync + 'static,
+        It: IntoIterator<Item = T>,
+    {
+        self.registry
+            .register_data_with_deps(name, deps, items)
             .map_err(DagError::Registry)
     }
 
@@ -304,6 +408,43 @@ where
     {
         self.registry
             .register_task(name, data, body)
+            .map_err(DagError::Registry)
+    }
+
+    pub fn register_task_with_deps<D, O, F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        data: DataHandle<D>,
+        body: F,
+    ) -> Result<DagTaskGroup, DagError>
+    where
+        D: Sharded + Any + Send + Sync + 'static,
+        O: Any + Clone + Send + Sync + 'static,
+        F: for<'a> Fn(&TaskContext, D::View<'a>) -> Result<Vec<O>, TaskError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.registry
+            .register_task_with_deps(name, deps, data, body)
+            .map_err(DagError::Registry)
+    }
+
+    pub fn register_task_slice_ctx<T, O, F, In>(
+        &mut self,
+        name: &str,
+        data: In,
+        body: F,
+    ) -> Result<DagTaskGroup, DagError>
+    where
+        T: Any + Clone + Send + Sync + 'static,
+        O: Any + Clone + Send + Sync + 'static,
+        In: DataInput<T>,
+        F: for<'a> Fn(&TaskContext, &'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
+    {
+        self.registry
+            .register_task_slice_ctx(name, data, body)
             .map_err(DagError::Registry)
     }
 
