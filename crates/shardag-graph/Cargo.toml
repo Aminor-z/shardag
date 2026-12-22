@@ -1,0 +1,9 @@
+[package]
+name = "shardag-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Graph primitives, task contracts, events, deterministic sharding, and module composition for shardag"
+
+[dependencies]

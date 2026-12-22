@@ -1,0 +1,868 @@
+//! Heterogeneous external device/IO execution backends.
+//!
+//! Provides two complementary layers:
+//!
+//! 1. **In-run backend API** ([`ExternalBackend`], [`ExternalRouter`],
+//!    [`ThreadedExternalBackend`], [`ManualExternalBackend`]): used directly by
+//!    [`crate::runner::DagRunner`] for `AwaitingExternal` DAG nodes. A CPU
+//!    worker runs the node's non-blocking prepare closure, submits the
+//!    [`ExternalSubmission`] with a [`CompletionSink`], and immediately returns
+//!    to execute other ready CPU nodes or help compute shards.
+//! 2. **Cross-epoch pipelined queue** ([`PipelinedBackend`], [`ExternalQueue`],
+//!    [`ThreadedPipelinedBackend`]): non-blocking submit/poll pipelining across
+//!    consecutive steps/epochs with pre-submit id registration, stale-completion
+//!    filtering, deterministic id-sorted completion batches, and bounded
+//!    consumer-pull backpressure.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use shardag_graph::{DeviceClass, ExternalPayload, TaskError, TaskId, TaskOutputs};
+
+// ---------------------------------------------------------------------------
+// Layer A: In-run external backend API (integrated with DagRunner)
+// ---------------------------------------------------------------------------
+
+/// Request submitted to an [`ExternalBackend`] for an in-run external DAG node.
+#[derive(Clone)]
+pub struct ExternalSubmission {
+    pub request_id: u64,
+    pub generation: u32,
+    pub task: TaskId,
+    pub class: DeviceClass,
+    pub payload: ExternalPayload,
+    pub deadline: Option<Instant>,
+}
+
+impl std::fmt::Debug for ExternalSubmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalSubmission")
+            .field("request_id", &self.request_id)
+            .field("generation", &self.generation)
+            .field("task", &self.task)
+            .field("class", &self.class)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Completion delivered back to a [`CompletionSink`] by an external backend.
+pub struct ExternalResult {
+    pub request_id: u64,
+    pub generation: u32,
+    pub outcome: Result<TaskOutputs, TaskError>,
+    pub started_at: Option<Instant>,
+    pub completed_at: Instant,
+}
+
+impl ExternalResult {
+    pub fn ok(req: &ExternalSubmission, outputs: TaskOutputs) -> Self {
+        Self {
+            request_id: req.request_id,
+            generation: req.generation,
+            outcome: Ok(outputs),
+            started_at: None,
+            completed_at: Instant::now(),
+        }
+    }
+
+    pub fn err(req: &ExternalSubmission, error: TaskError) -> Self {
+        Self {
+            request_id: req.request_id,
+            generation: req.generation,
+            outcome: Err(error),
+            started_at: None,
+            completed_at: Instant::now(),
+        }
+    }
+
+    pub fn with_started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+
+    pub fn with_completed_at(mut self, completed_at: Instant) -> Self {
+        self.completed_at = completed_at;
+        self
+    }
+}
+
+impl std::fmt::Debug for ExternalResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalResult")
+            .field("request_id", &self.request_id)
+            .field("generation", &self.generation)
+            .field("outcome_ok", &self.outcome.is_ok())
+            .field("started_at", &self.started_at)
+            .field("completed_at", &self.completed_at)
+            .finish()
+    }
+}
+
+/// Callback handle handed to [`ExternalBackend::submit`].
+///
+/// Invoking [`Self::complete`] wakes the owning [`crate::runner::DagRunner`]
+/// immediately without polling. Backends MUST call `complete` outside their
+/// own internal queue locks.
+#[derive(Clone)]
+pub struct CompletionSink {
+    callback: Arc<dyn Fn(ExternalResult) + Send + Sync>,
+}
+
+impl CompletionSink {
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: Fn(ExternalResult) + Send + Sync + 'static,
+    {
+        Self {
+            callback: Arc::new(callback),
+        }
+    }
+
+    #[inline]
+    pub fn complete(&self, result: ExternalResult) {
+        (self.callback)(result);
+    }
+}
+
+impl std::fmt::Debug for CompletionSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompletionSink(..)")
+    }
+}
+
+/// Backend executing heterogeneous external DAG nodes outside the CPU worker pool.
+///
+/// `submit` must be non-blocking: it is called by a CPU worker without holding
+/// any scheduler locks. `cancel` is best-effort and also called without holding
+/// scheduler locks.
+pub trait ExternalBackend: Send + Sync {
+    fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError>;
+    fn cancel(&self, _request_id: u64) {}
+    fn shutdown(&self) {}
+}
+
+/// Routes external node submissions to backends keyed by [`DeviceClass`].
+#[derive(Clone, Default)]
+pub struct ExternalRouter {
+    routes: BTreeMap<DeviceClass, Arc<dyn ExternalBackend>>,
+    default_backend: Option<Arc<dyn ExternalBackend>>,
+}
+
+impl ExternalRouter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, class: DeviceClass, backend: Arc<dyn ExternalBackend>) {
+        self.routes.insert(class, backend);
+    }
+
+    pub fn with_backend(mut self, class: DeviceClass, backend: Arc<dyn ExternalBackend>) -> Self {
+        self.register(class, backend);
+        self
+    }
+
+    pub fn set_default(&mut self, backend: Arc<dyn ExternalBackend>) {
+        self.default_backend = Some(backend);
+    }
+
+    pub fn with_default(mut self, backend: Arc<dyn ExternalBackend>) -> Self {
+        self.set_default(backend);
+        self
+    }
+
+    pub fn route(&self, class: DeviceClass) -> Option<Arc<dyn ExternalBackend>> {
+        self.routes
+            .get(&class)
+            .cloned()
+            .or_else(|| self.default_backend.clone())
+    }
+
+    pub fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
+        let Some(backend) = self.route(req.class) else {
+            return Err(
+                TaskError::new(format!("no external backend registered for {:?}", req.class))
+                    .with_code("no_external_backend"),
+            );
+        };
+        backend.submit(req, sink)
+    }
+
+    /// Best-effort cancel routed directly to the backend serving `class`.
+    pub fn cancel_class(&self, class: DeviceClass, request_id: u64) {
+        if let Some(backend) = self.route(class) {
+            backend.cancel(request_id);
+        }
+    }
+
+    /// Best-effort cancel broadcast to all registered backends and default.
+    pub fn cancel(&self, request_id: u64) {
+        for backend in self.routes.values() {
+            backend.cancel(request_id);
+        }
+        if let Some(default) = &self.default_backend {
+            default.cancel(request_id);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        for backend in self.routes.values() {
+            backend.shutdown();
+        }
+        if let Some(default) = &self.default_backend {
+            default.shutdown();
+        }
+    }
+}
+
+impl std::fmt::Debug for ExternalRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalRouter")
+            .field("classes", &self.routes.keys().collect::<Vec<_>>())
+            .field("has_default", &self.default_backend.is_some())
+            .finish()
+    }
+}
+
+struct ThreadedExternalState {
+    queue: VecDeque<(ExternalSubmission, CompletionSink)>,
+    queued_ids: HashSet<u64>,
+    active_ids: HashSet<u64>,
+    cancelled: HashSet<u64>,
+    queue_capacity: usize,
+    shutdown: bool,
+}
+
+/// Bounded worker-pool [`ExternalBackend`] with backpressure, cancellation, and
+/// clean shutdown.
+pub struct ThreadedExternalBackend {
+    state: Arc<(Mutex<ThreadedExternalState>, Condvar)>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl ThreadedExternalBackend {
+    pub fn new<F>(workers: usize, queue_capacity: usize, handler: F) -> Result<Self, String>
+    where
+        F: Fn(&ExternalSubmission) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
+    {
+        if workers == 0 {
+            return Err("ThreadedExternalBackend requires workers >= 1".to_string());
+        }
+        if queue_capacity == 0 {
+            return Err("ThreadedExternalBackend requires queue_capacity >= 1".to_string());
+        }
+        let state = Arc::new((
+            Mutex::new(ThreadedExternalState {
+                queue: VecDeque::with_capacity(queue_capacity.min(1024)),
+                queued_ids: HashSet::new(),
+                active_ids: HashSet::new(),
+                cancelled: HashSet::new(),
+                queue_capacity,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let handler = Arc::new(handler);
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let shared = Arc::clone(&state);
+            let handler = Arc::clone(&handler);
+            match thread::Builder::new()
+                .name(format!("shardag-ext-{index}"))
+                .spawn(move || threaded_external_worker(shared, handler))
+            {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    {
+                        let mut guard = lock(&state.0);
+                        guard.shutdown = true;
+                    }
+                    state.1.notify_all();
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("failed to spawn external worker thread: {err}"));
+                }
+            }
+        }
+        Ok(Self {
+            state,
+            handles: Mutex::new(handles),
+        })
+    }
+
+    pub fn pending(&self) -> usize {
+        let guard = lock(&self.state.0);
+        guard.queue.len() + guard.active_ids.len()
+    }
+}
+
+fn threaded_external_worker<F>(
+    state: Arc<(Mutex<ThreadedExternalState>, Condvar)>,
+    handler: Arc<F>,
+) where
+    F: Fn(&ExternalSubmission) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
+{
+    loop {
+        let (req, sink) = {
+            let mut guard = lock(&state.0);
+            loop {
+                if let Some((req, sink)) = guard.queue.pop_front() {
+                    guard.queued_ids.remove(&req.request_id);
+                    if guard.cancelled.remove(&req.request_id) {
+                        continue;
+                    }
+                    guard.active_ids.insert(req.request_id);
+                    break (req, sink);
+                }
+                if guard.shutdown {
+                    return;
+                }
+                guard = state
+                    .1
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+
+        let started_at = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| handler(&req)))
+            .unwrap_or_else(|_| Err(TaskError::new("external backend handler panicked")));
+        let completed_at = Instant::now();
+
+        let was_cancelled = {
+            let mut guard = lock(&state.0);
+            guard.active_ids.remove(&req.request_id);
+            guard.cancelled.remove(&req.request_id)
+        };
+
+        if !was_cancelled {
+            sink.complete(ExternalResult {
+                request_id: req.request_id,
+                generation: req.generation,
+                outcome,
+                started_at: Some(started_at),
+                completed_at,
+            });
+        }
+    }
+}
+
+impl ExternalBackend for ThreadedExternalBackend {
+    fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
+        let mut guard = lock(&self.state.0);
+        if guard.shutdown {
+            return Err(TaskError::new("external backend shut down").with_code("external_shutdown"));
+        }
+        if guard.queue.len() >= guard.queue_capacity {
+            return Err(
+                TaskError::new("external backend queue full").with_code("external_queue_full")
+            );
+        }
+        let id = req.request_id;
+        guard.queued_ids.insert(id);
+        guard.queue.push_back((req, sink));
+        drop(guard);
+        self.state.1.notify_one();
+        Ok(())
+    }
+
+    fn cancel(&self, request_id: u64) {
+        let mut guard = lock(&self.state.0);
+        if guard.queued_ids.remove(&request_id) {
+            if let Some(pos) = guard
+                .queue
+                .iter()
+                .position(|(req, _)| req.request_id == request_id)
+            {
+                guard.queue.remove(pos);
+            }
+        } else if guard.active_ids.contains(&request_id) {
+            guard.cancelled.insert(request_id);
+        }
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut guard = lock(&self.state.0);
+            guard.shutdown = true;
+        }
+        self.state.1.notify_all();
+        let handles = std::mem::take(&mut *lock(&self.handles));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ThreadedExternalBackend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Default)]
+struct ManualExternalState {
+    submitted: Vec<ExternalSubmission>,
+    pending: VecDeque<(ExternalSubmission, CompletionSink)>,
+    sink_history: HashMap<u64, (u32, CompletionSink)>,
+    cancelled: Vec<u64>,
+    reject_submit: Option<String>,
+    shutdown: bool,
+}
+
+/// Deterministic test [`ExternalBackend`] driven explicitly with `Condvar`s (no sleeps).
+pub struct ManualExternalBackend {
+    state: Mutex<ManualExternalState>,
+    cv: Condvar,
+}
+
+impl Default for ManualExternalBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManualExternalBackend {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ManualExternalState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Block on a `Condvar` until at least `count` submissions have been
+    /// recorded, or until `timeout` elapses. Returns all recorded submissions.
+    pub fn wait_for_submissions(&self, count: usize, timeout: Duration) -> Vec<ExternalSubmission> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock(&self.state);
+        while guard.submitted.len() < count && !guard.shutdown {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+        guard.submitted.clone()
+    }
+
+    /// Drain currently pending submissions (without forgetting sinks, so
+    /// [`Self::complete_raw`] can still inject completions).
+    pub fn take_pending(&self) -> Vec<ExternalSubmission> {
+        let mut guard = lock(&self.state);
+        guard.pending.drain(..).map(|(req, _)| req).collect()
+    }
+
+    /// Complete a pending request by `request_id` using its recorded `generation`.
+    /// Calls `sink.complete` outside the backend mutex.
+    pub fn complete(&self, request_id: u64, outcome: Result<TaskOutputs, TaskError>) -> bool {
+        let (generation, sink) = {
+            let mut guard = lock(&self.state);
+            let Some(pos) = guard
+                .pending
+                .iter()
+                .position(|(req, _)| req.request_id == request_id)
+            else {
+                return false;
+            };
+            let (req, sink) = guard.pending.remove(pos).expect("position in bounds");
+            (req.generation, sink)
+        };
+        sink.complete(ExternalResult {
+            request_id,
+            generation,
+            outcome,
+            started_at: None,
+            completed_at: Instant::now(),
+        });
+        true
+    }
+
+    /// Inject an arbitrary [`ExternalResult`] (including stale, duplicate, or
+    /// mismatched-generation completions) using the last-seen sink for
+    /// `result.request_id`. Calls `sink.complete` outside the backend mutex.
+    pub fn complete_raw(&self, result: ExternalResult) -> bool {
+        let sink = {
+            let mut guard = lock(&self.state);
+            if let Some(pos) = guard
+                .pending
+                .iter()
+                .position(|(req, _)| req.request_id == result.request_id)
+                && guard.pending[pos].0.generation == result.generation
+            {
+                let (_, sink) = guard.pending.remove(pos).expect("position in bounds");
+                Some(sink)
+            } else {
+                guard
+                    .sink_history
+                    .get(&result.request_id)
+                    .map(|(_, sink)| sink.clone())
+            }
+        };
+        let Some(sink) = sink else {
+            return false;
+        };
+        sink.complete(result);
+        true
+    }
+
+    pub fn cancelled_ids(&self) -> Vec<u64> {
+        lock(&self.state).cancelled.clone()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        lock(&self.state).pending.len()
+    }
+
+    pub fn submitted(&self) -> Vec<ExternalSubmission> {
+        lock(&self.state).submitted.clone()
+    }
+
+    /// Configure immediate failure returned by [`ExternalBackend::submit`].
+    pub fn set_reject_submit(&self, msg: Option<String>) {
+        lock(&self.state).reject_submit = msg;
+    }
+}
+
+impl ExternalBackend for ManualExternalBackend {
+    fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
+        let mut guard = lock(&self.state);
+        if guard.shutdown {
+            return Err(TaskError::new("manual backend shut down").with_code("external_shutdown"));
+        }
+        if let Some(msg) = guard.reject_submit.clone() {
+            return Err(TaskError::new(msg).with_code("external_submit_rejected"));
+        }
+        guard
+            .sink_history
+            .insert(req.request_id, (req.generation, sink.clone()));
+        guard.submitted.push(req.clone());
+        guard.pending.push_back((req, sink));
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn cancel(&self, request_id: u64) {
+        let mut guard = lock(&self.state);
+        guard.cancelled.push(request_id);
+        if let Some(pos) = guard
+            .pending
+            .iter()
+            .position(|(req, _)| req.request_id == request_id)
+        {
+            guard.pending.remove(pos);
+        }
+        self.cv.notify_all();
+    }
+
+    fn shutdown(&self) {
+        let mut guard = lock(&self.state);
+        guard.shutdown = true;
+        self.cv.notify_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer B: Cross-epoch pipelined external queue (generalized from tick_external)
+// ---------------------------------------------------------------------------
+
+/// One request submitted to a [`PipelinedBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelinedRequest<Req> {
+    pub id: u64,
+    pub class: DeviceClass,
+    pub payload: Req,
+}
+
+/// One completion returned by a [`PipelinedBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelinedCompletion<Resp> {
+    pub id: u64,
+    pub result: Result<Resp, String>,
+}
+
+/// Non-blocking cross-epoch backend trait supporting submit/poll pipelining.
+pub trait PipelinedBackend<Req, Resp>: Send + Sync {
+    fn submit(&self, request: PipelinedRequest<Req>) -> Result<(), String>;
+    fn poll(&self, max: usize) -> Vec<PipelinedCompletion<Resp>>;
+    fn pending(&self) -> usize;
+    fn shutdown(&self) {}
+}
+
+/// Request-tracking wrapper around a [`PipelinedBackend`].
+///
+/// Pre-registers request ids before calling `backend.submit` so fast workers
+/// cannot produce false-positive stale completions. `poll` drops unknown or
+/// duplicate ids (incrementing [`Self::stale`]) and returns accepted
+/// completions sorted by `id`.
+pub struct ExternalQueue<Req, Resp> {
+    backend: Arc<dyn PipelinedBackend<Req, Resp>>,
+    next_id: AtomicU64,
+    tracked: Mutex<HashSet<u64>>,
+    stale: AtomicU64,
+}
+
+impl<Req, Resp> ExternalQueue<Req, Resp> {
+    pub fn new(backend: Arc<dyn PipelinedBackend<Req, Resp>>) -> Self {
+        Self {
+            backend,
+            next_id: AtomicU64::new(1),
+            tracked: Mutex::new(HashSet::new()),
+            stale: AtomicU64::new(0),
+        }
+    }
+
+    pub fn submit(&self, class: DeviceClass, payload: Req) -> Result<u64, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // Register before handing off to the backend so fast workers completing
+        // before `submit` returns are recognized as live requests.
+        lock(&self.tracked).insert(id);
+        if let Err(err) = self.backend.submit(PipelinedRequest { id, class, payload }) {
+            lock(&self.tracked).remove(&id);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    pub fn poll(&self, max: usize) -> Vec<PipelinedCompletion<Resp>> {
+        let raw = self.backend.poll(max);
+        let mut tracked = lock(&self.tracked);
+        let mut accepted = Vec::with_capacity(raw.len());
+        for completion in raw {
+            if tracked.remove(&completion.id) {
+                accepted.push(completion);
+            } else {
+                self.stale.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        drop(tracked);
+        accepted.sort_unstable_by_key(|completion| completion.id);
+        accepted
+    }
+
+    pub fn pending(&self) -> usize {
+        self.backend.pending()
+    }
+
+    pub fn stale(&self) -> u64 {
+        self.stale.load(Ordering::Relaxed)
+    }
+
+    pub fn tracked(&self) -> usize {
+        lock(&self.tracked).len()
+    }
+
+    pub fn backend(&self) -> &Arc<dyn PipelinedBackend<Req, Resp>> {
+        &self.backend
+    }
+
+    pub fn shutdown(&self) {
+        self.backend.shutdown();
+    }
+}
+
+struct PipelinedPoolState<Req, Resp> {
+    requests: VecDeque<PipelinedRequest<Req>>,
+    completions: VecDeque<PipelinedCompletion<Resp>>,
+    request_capacity: usize,
+    completion_capacity: usize,
+    in_flight: usize,
+    shutdown: bool,
+}
+
+/// Bounded consumer-pull worker pool implementing [`PipelinedBackend`].
+///
+/// Workers pause pulling new requests when the completion buffer is full so
+/// memory stays strictly bounded. `poll` only notifies workers when the
+/// completion queue transitions out of the full state, avoiding notify storms.
+pub struct ThreadedPipelinedBackend<Req, Resp> {
+    state: Arc<(Mutex<PipelinedPoolState<Req, Resp>>, Condvar)>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl<Req, Resp> ThreadedPipelinedBackend<Req, Resp>
+where
+    Req: Send + 'static,
+    Resp: Send + 'static,
+{
+    pub fn new<F>(
+        workers: usize,
+        request_capacity: usize,
+        completion_capacity: usize,
+        handler: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(PipelinedRequest<Req>) -> Result<Resp, String> + Send + Sync + 'static,
+    {
+        if workers == 0 {
+            return Err("ThreadedPipelinedBackend requires workers >= 1".to_string());
+        }
+        if request_capacity == 0 {
+            return Err("ThreadedPipelinedBackend requires request_capacity >= 1".to_string());
+        }
+        if completion_capacity == 0 {
+            return Err("ThreadedPipelinedBackend requires completion_capacity >= 1".to_string());
+        }
+        let state = Arc::new((
+            Mutex::new(PipelinedPoolState {
+                requests: VecDeque::with_capacity(request_capacity.min(1024)),
+                completions: VecDeque::with_capacity(completion_capacity.min(1024)),
+                request_capacity,
+                completion_capacity,
+                in_flight: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let handler = Arc::new(handler);
+        let mut handles = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let shared = Arc::clone(&state);
+            let handler = Arc::clone(&handler);
+            match thread::Builder::new()
+                .name(format!("shardag-pipe-{index}"))
+                .spawn(move || pipelined_worker(shared, handler))
+            {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    {
+                        let mut guard = lock(&state.0);
+                        guard.shutdown = true;
+                    }
+                    state.1.notify_all();
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("failed to spawn pipelined worker thread: {err}"));
+                }
+            }
+        }
+        Ok(Self {
+            state,
+            handles: Mutex::new(handles),
+        })
+    }
+}
+
+fn pipelined_worker<Req, Resp, F>(
+    state: Arc<(Mutex<PipelinedPoolState<Req, Resp>>, Condvar)>,
+    handler: Arc<F>,
+) where
+    Req: Send + 'static,
+    Resp: Send + 'static,
+    F: Fn(PipelinedRequest<Req>) -> Result<Resp, String> + Send + Sync + 'static,
+{
+    loop {
+        let req = {
+            let mut guard = lock(&state.0);
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if guard.completions.len() + guard.in_flight < guard.completion_capacity
+                    && let Some(req) = guard.requests.pop_front()
+                {
+                    guard.in_flight += 1;
+                    break req;
+                }
+                guard = state
+                    .1
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+
+        let id = req.id;
+        let result = catch_unwind(AssertUnwindSafe(|| handler(req)))
+            .unwrap_or_else(|_| Err("pipelined backend handler panicked".to_string()));
+
+        let mut guard = lock(&state.0);
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        guard
+            .completions
+            .push_back(PipelinedCompletion { id, result });
+    }
+}
+
+impl<Req, Resp> PipelinedBackend<Req, Resp> for ThreadedPipelinedBackend<Req, Resp>
+where
+    Req: Send + 'static,
+    Resp: Send + 'static,
+{
+    fn submit(&self, request: PipelinedRequest<Req>) -> Result<(), String> {
+        let mut guard = lock(&self.state.0);
+        if guard.shutdown {
+            return Err("pipelined backend shut down".to_string());
+        }
+        if guard.requests.len() >= guard.request_capacity {
+            return Err("pipelined backend request queue full".to_string());
+        }
+        guard.requests.push_back(request);
+        let can_pull = guard.completions.len() + guard.in_flight < guard.completion_capacity;
+        drop(guard);
+        if can_pull {
+            self.state.1.notify_one();
+        }
+        Ok(())
+    }
+
+    fn poll(&self, max: usize) -> Vec<PipelinedCompletion<Resp>> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let mut guard = lock(&self.state.0);
+        let was_full = guard.completions.len() + guard.in_flight >= guard.completion_capacity;
+        let count = guard.completions.len().min(max);
+        let drained = guard.completions.drain(..count).collect();
+        let should_wake = was_full && !guard.requests.is_empty() && !guard.shutdown;
+        drop(guard);
+        if should_wake {
+            self.state.1.notify_all();
+        }
+        drained
+    }
+
+    fn pending(&self) -> usize {
+        let guard = lock(&self.state.0);
+        guard.requests.len() + guard.in_flight
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_inner();
+    }
+}
+
+impl<Req, Resp> ThreadedPipelinedBackend<Req, Resp> {
+    fn shutdown_inner(&self) {
+        {
+            let mut guard = lock(&self.state.0);
+            guard.shutdown = true;
+        }
+        self.state.1.notify_all();
+        let handles = std::mem::take(&mut *lock(&self.handles));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<Req, Resp> Drop for ThreadedPipelinedBackend<Req, Resp> {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

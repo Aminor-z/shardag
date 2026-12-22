@@ -1,0 +1,25 @@
+//! Unified CPU, data-plane compute, and heterogeneous external DAG execution engine.
+
+pub mod compiled_graph;
+pub mod compute;
+pub mod forkjoin;
+pub mod hetero;
+pub mod report;
+pub mod runner;
+
+pub use compiled_graph::CompiledGraph;
+pub use compute::{ComputeExecutor, ComputeSpan, TaskTraceGuard, compute_pool};
+pub use forkjoin::ForkJoin;
+pub use hetero::{
+    CompletionSink, ExternalBackend, ExternalQueue, ExternalResult, ExternalRouter,
+    ExternalSubmission, ManualExternalBackend, PipelinedBackend, PipelinedCompletion,
+    PipelinedRequest, ThreadedExternalBackend, ThreadedPipelinedBackend,
+};
+pub use report::{
+    ExternalSpan, Failure, PrunedTask, RunError, RunReport, SkipReason, SkippedTask, TaskTiming,
+    WorkerPhase, WorkerSpan,
+};
+pub use runner::{
+    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WAIT_TIMEOUT, DagRunner, DagRunnerError, DagRunnerMode,
+    FailurePolicy, OrderShim, RunOptions,
+};

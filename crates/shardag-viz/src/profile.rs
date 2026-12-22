@@ -1,0 +1,298 @@
+//! Optional cross-run DAG statistics aggregation.
+//!
+//! The recorder only runs when explicitly constructed and fed via
+//! [`DagProfile::record`]; it does not sit on the execution hot path. Each node
+//! retains a bounded ring buffer of recent samples so long-running processes
+//! stay bounded in memory, and percentiles (`p50`/`p99`) are computed only when
+//! [`DagProfile::snapshot`] is called.
+
+use std::time::Duration;
+
+use shardag_exec::RunReport;
+use shardag_graph::TaskId;
+use shardag_plan::CompiledDag;
+
+/// Cross-run statistics for a single DAG node.
+#[derive(Clone, Debug)]
+pub struct DagNodeStats {
+    pub name: String,
+    /// Number of actual executions recorded (entries present in `report.timings`).
+    pub runs: u64,
+    /// Number of times `SkipPolicy` skipped execution and published defaults.
+    pub skipped: u64,
+    /// Number of times the node did not run due to upstream failure, pruning, or abort.
+    pub not_run: u64,
+    /// Number of times the node explicitly returned `PruneReason`.
+    pub pruned: u64,
+    /// Number of failed executions.
+    pub failed: u64,
+    /// Number of runs where this node lay on `report.critical_path`.
+    pub critical_hits: u64,
+    /// Sum of recorded execution durations.
+    pub total: Duration,
+    /// Sum of recorded dependency wait durations (`mean_wait = total_wait / runs`).
+    pub total_wait: Duration,
+    /// Most recently recorded execution duration.
+    pub last: Duration,
+    pub min: Option<Duration>,
+    pub max: Duration,
+    pub max_wait: Duration,
+    pub p50: Duration,
+    pub p99: Duration,
+}
+
+/// Cross-run aggregate for a named shard group (`name` and its `name.N` shards).
+///
+/// `total` is the sum of member node durations rather than wall-clock time; when
+/// shards execute in parallel it exceeds wall latency. Use `runs`, `max`,
+/// `max_wait`, and `critical_hits` to evaluate load balance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DagGroupStats {
+    pub name: String,
+    pub tasks: usize,
+    pub runs: u64,
+    pub skipped: u64,
+    pub failed: u64,
+    pub critical_hits: u64,
+    pub total: Duration,
+    pub max: Duration,
+    pub max_wait: Duration,
+}
+
+impl DagGroupStats {
+    pub fn mean(&self) -> Duration {
+        if self.runs == 0 {
+            Duration::ZERO
+        } else {
+            self.total / self.runs as u32
+        }
+    }
+}
+
+/// Snapshot produced by [`DagProfile::snapshot`] with sorted percentiles computed.
+#[derive(Clone, Debug, Default)]
+pub struct DagProfileSnapshot {
+    pub runs: u64,
+    pub nodes: Vec<DagNodeStats>,
+}
+
+impl DagProfileSnapshot {
+    /// Aggregate the merge task `name` and its `name.N` shard tasks.
+    ///
+    /// Returns `None` when no task matches the group prefix. The aggregate is
+    /// intentionally node-sum based; use it for shard load diagnostics, not as
+    /// wall-clock latency.
+    pub fn group(&self, name: &str) -> Option<DagGroupStats> {
+        let prefix = format!("{name}.");
+        let mut stats = DagGroupStats {
+            name: name.to_string(),
+            ..DagGroupStats::default()
+        };
+        let mut matched = false;
+        for node in &self.nodes {
+            if node.name != name && !node.name.starts_with(&prefix) {
+                continue;
+            }
+            matched = true;
+            stats.tasks += 1;
+            stats.runs += node.runs;
+            stats.skipped += node.skipped;
+            stats.failed += node.failed;
+            stats.critical_hits += node.critical_hits;
+            stats.total += node.total;
+            stats.max = stats.max.max(node.max);
+            stats.max_wait = stats.max_wait.max(node.max_wait);
+        }
+        matched.then_some(stats)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NodeAccumulator {
+    runs: u64,
+    skipped: u64,
+    not_run: u64,
+    pruned: u64,
+    failed: u64,
+    critical_hits: u64,
+    total: Duration,
+    total_wait: Duration,
+    last: Duration,
+    min: Option<Duration>,
+    max: Duration,
+    max_wait: Duration,
+    /// Fixed-capacity circular sample window.
+    samples: Vec<Duration>,
+    next: usize,
+}
+
+impl NodeAccumulator {
+    fn new(capacity: usize) -> Self {
+        Self {
+            runs: 0,
+            skipped: 0,
+            not_run: 0,
+            pruned: 0,
+            failed: 0,
+            critical_hits: 0,
+            total: Duration::ZERO,
+            total_wait: Duration::ZERO,
+            last: Duration::ZERO,
+            min: None,
+            max: Duration::ZERO,
+            max_wait: Duration::ZERO,
+            samples: Vec::with_capacity(capacity),
+            next: 0,
+        }
+    }
+
+    fn record(&mut self, duration: Duration, wait: Duration) {
+        self.runs += 1;
+        self.total += duration;
+        self.total_wait += wait;
+        self.last = duration;
+        self.min = Some(self.min.map_or(duration, |current| current.min(duration)));
+        self.max = self.max.max(duration);
+        self.max_wait = self.max_wait.max(wait);
+        if self.samples.len() < self.samples.capacity() {
+            self.samples.push(duration);
+        } else if let Some(slot) = self.samples.get_mut(self.next) {
+            *slot = duration;
+        }
+        if !self.samples.is_empty() {
+            self.next = (self.next + 1) % self.samples.capacity();
+        }
+    }
+
+    fn percentile(samples: &[Duration], percent: usize) -> Duration {
+        if samples.is_empty() {
+            return Duration::ZERO;
+        }
+        let index = (samples.len() * percent / 100).min(samples.len() - 1);
+        samples[index]
+    }
+
+    fn snapshot(&self, name: String) -> DagNodeStats {
+        let mut samples = self.samples.clone();
+        samples.sort_unstable();
+        DagNodeStats {
+            name,
+            runs: self.runs,
+            skipped: self.skipped,
+            not_run: self.not_run,
+            pruned: self.pruned,
+            failed: self.failed,
+            critical_hits: self.critical_hits,
+            total: self.total,
+            total_wait: self.total_wait,
+            last: self.last,
+            min: self.min,
+            max: self.max,
+            max_wait: self.max_wait,
+            p50: Self::percentile(&samples, 50),
+            p99: Self::percentile(&samples, 99),
+        }
+    }
+}
+
+/// Cross-run DAG node profiler.
+///
+/// Only inspects [`RunReport`] when [`Self::record`] is called. If the report
+/// contains no timings (e.g., `Fast` mode), the run count advances without
+/// inventing node executions.
+pub struct DagProfile {
+    runs: u64,
+    sample_capacity: usize,
+    names: Vec<String>,
+    nodes: Vec<NodeAccumulator>,
+}
+
+impl DagProfile {
+    /// Build a profiler table for `dag`, retaining up to `sample_capacity` recent
+    /// samples per node.
+    pub fn new(dag: &CompiledDag, sample_capacity: usize) -> Self {
+        let capacity = sample_capacity.max(1);
+        let names = (0..dag.len())
+            .map(|id| dag.task_key(id).to_string())
+            .collect::<Vec<_>>();
+        let nodes = (0..dag.len())
+            .map(|_| NodeAccumulator::new(capacity))
+            .collect::<Vec<_>>();
+        Self {
+            runs: 0,
+            sample_capacity: capacity,
+            names,
+            nodes,
+        }
+    }
+
+    pub fn sample_capacity(&self) -> usize {
+        self.sample_capacity
+    }
+
+    pub fn runs(&self) -> u64 {
+        self.runs
+    }
+
+    /// Record one DAG run. Reports without timings still advance `runs`,
+    /// without fabricating per-node timing entries.
+    pub fn record(&mut self, report: &RunReport) {
+        self.runs += 1;
+        for timing in &report.timings {
+            if let Some(node) = self.nodes.get_mut(timing.id) {
+                node.record(timing.duration, timing.wait);
+            }
+        }
+        for &id in report.skipped_nodes() {
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.skipped += 1;
+            }
+        }
+        for task in report.skipped() {
+            if let Some(node) = self.nodes.get_mut(task.id) {
+                node.not_run += 1;
+            }
+        }
+        for task in report.pruned() {
+            if let Some(node) = self.nodes.get_mut(task.id) {
+                node.pruned += 1;
+            }
+        }
+        for failure in report.failures() {
+            if let Some(node) = self.nodes.get_mut(failure.task()) {
+                node.failed += 1;
+            }
+        }
+        for &id in &report.critical_path {
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.critical_hits += 1;
+            }
+        }
+    }
+
+    /// Produce a sorted snapshot. Sorting happens only here, never on `record`.
+    pub fn snapshot(&self) -> DagProfileSnapshot {
+        DagProfileSnapshot {
+            runs: self.runs,
+            nodes: self
+                .nodes
+                .iter()
+                .zip(&self.names)
+                .map(|(node, name)| node.snapshot(name.clone()))
+                .collect(),
+        }
+    }
+
+    /// Clear accumulated counters while keeping the graph layout and sample capacity.
+    pub fn reset(&mut self) {
+        self.runs = 0;
+        for node in &mut self.nodes {
+            *node = NodeAccumulator::new(self.sample_capacity);
+        }
+    }
+
+    /// Look up a node's [`TaskId`] by task key, returning `None` if absent.
+    pub fn task_id(&self, name: &str) -> Option<TaskId> {
+        self.names.iter().position(|candidate| candidate == name)
+    }
+}

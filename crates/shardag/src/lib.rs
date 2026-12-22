@@ -1,0 +1,58 @@
+//! Lightweight facade for the `shardag` workspace.
+//!
+//! Re-exports the four pure-`std` layers behind a single dependency:
+//! - [`graph`] (`shardag-graph`): DAG primitives, sharding, stage planning, events, registry.
+//! - [`plan`] (`shardag-plan`): deterministic static compilation & dynamic graph lifecycle.
+//! - [`exec`] (`shardag-exec`): unified CPU, compute-shard, and heterogeneous external execution.
+//! - `viz` (`shardag-viz`, enabled by default via the `viz` feature): profiling, timelines,
+//!   and 3-lane Gantt SVG rendering.
+
+pub use shardag_exec as exec;
+pub use shardag_graph as graph;
+pub use shardag_plan as plan;
+#[cfg(feature = "viz")]
+pub use shardag_viz as viz;
+
+pub mod error;
+pub mod graph_builder;
+pub mod prelude;
+
+// Local facade types.
+pub use error::DagError;
+pub use graph_builder::{DagGraph, GraphRun};
+
+// Layer 1: shardag-graph
+pub use shardag_graph::{
+    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DeviceClass, EventBus,
+    EventBusError, ExecKind, ExternalPayload, ExternalSubmitRequest, Output, OutputHandle,
+    OutputId, OutputKey, PruneReason, RegistryError, ShardColumns, ShardLayout, Sharded,
+    SkipPolicy, StageAccess, StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId,
+    TaskOutputs, TaskResult, named_output, output,
+};
+
+// Layer 2: shardag-plan
+pub use shardag_plan::{
+    CompileRegistryExt, CompiledDag, CompiledPlan, DynamicError, DynamicGraphs, GraphHandle,
+    GraphId, GraphKey, PlanDiagnostics, compile_registry,
+};
+
+// Layer 3: shardag-exec
+pub use shardag_exec::{
+    CompiledGraph, CompletionSink, ComputeExecutor, ComputeSpan, DagRunner, DagRunnerError,
+    DagRunnerMode, ExternalBackend, ExternalQueue, ExternalResult, ExternalRouter, ExternalSpan,
+    ExternalSubmission, FailurePolicy, ForkJoin, ManualExternalBackend, OrderShim,
+    PipelinedBackend, PipelinedCompletion, PipelinedRequest, RunError, RunOptions, RunReport,
+    TaskTiming, TaskTraceGuard, ThreadedExternalBackend, ThreadedPipelinedBackend, WorkerPhase,
+    WorkerSpan,
+};
+
+// Layer 4: shardag-viz (optional, default-enabled)
+#[cfg(feature = "viz")]
+pub use shardag_viz::parallel::{
+    ComputeParentStats, DagParallelProfile, DagParallelSnapshot, DagParallelStats, DagTimeline,
+    ExternalClassStats, ExternalTraceStats, summarize_compute_trace,
+};
+#[cfg(feature = "viz")]
+pub use shardag_viz::profile::{DagGroupStats, DagNodeStats, DagProfile, DagProfileSnapshot};
+#[cfg(feature = "viz")]
+pub use shardag_viz::svg::{SvgOptions, render_timeline_svg};

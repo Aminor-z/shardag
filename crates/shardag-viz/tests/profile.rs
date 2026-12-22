@@ -1,0 +1,140 @@
+use std::time::Duration;
+
+use shardag_exec::{DagRunner, DagRunnerMode, RunOptions};
+use shardag_graph::{DagBuilder, output};
+use shardag_plan::CompiledDag;
+use shardag_viz::DagProfile;
+
+#[test]
+fn profile_aggregates_runs_waits_and_critical_path() {
+    let mut builder = DagBuilder::new();
+    let a = builder.add("A", |_| {
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(output(1u32))
+    });
+    let b = builder.add("B", |_| {
+        std::thread::sleep(Duration::from_millis(2));
+        Ok(output(2u32))
+    });
+    let c = builder.add_with_deps("C", &[a, b], move |ctx| {
+        Ok(output(*ctx.get::<u32>(a)? + *ctx.get::<u32>(b)?))
+    });
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::profiled(2).unwrap();
+    assert_eq!(runner.mode(), DagRunnerMode::Profiled);
+    let options = RunOptions {
+        collect_timings: true,
+        ..RunOptions::default()
+    };
+    let mut profile = DagProfile::new(&compiled, 8);
+
+    for _ in 0..5 {
+        let report = runner
+            .run_compiled_with(&compiled, options.clone())
+            .expect("run");
+        assert_eq!(report.timings.len(), 3);
+        let c_timing = report
+            .timings
+            .iter()
+            .find(|timing| timing.id == c)
+            .expect("C timing");
+        assert!(
+            c_timing.wait <= c_timing.started_at,
+            "wait must not exceed relative start time"
+        );
+        assert!(
+            report.critical_path.contains(&c)
+                && (report.critical_path.contains(&a) || report.critical_path.contains(&b)),
+            "critical path should contain one dependency branch and the join node"
+        );
+        profile.record(&report);
+    }
+
+    assert_eq!(profile.runs(), 5);
+    let snapshot = profile.snapshot();
+    assert_eq!(snapshot.runs, 5);
+    assert_eq!(snapshot.nodes.len(), 3);
+    let by_name = |name: &str| {
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .expect(name)
+    };
+    for name in ["A", "B"] {
+        let node = by_name(name);
+        assert_eq!(node.runs, 5);
+        assert!(node.total >= Duration::from_millis(10));
+        assert!(node.max >= Duration::from_millis(2));
+        assert!(node.p50 <= node.p99);
+        assert!(by_name(name).min.unwrap() > Duration::ZERO);
+    }
+    let c_node = by_name("C");
+    assert_eq!(c_node.runs, 5);
+    assert_eq!(c_node.critical_hits, 5);
+    assert!(c_node.total < Duration::from_millis(10));
+    assert!(c_node.p50 <= c_node.p99);
+    assert!(by_name("A").critical_hits + by_name("B").critical_hits >= 5);
+}
+
+#[test]
+fn profile_without_timings_does_not_invent_runs() {
+    let mut builder = DagBuilder::new();
+    let a = builder.add("A", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::new(1).unwrap();
+    assert_eq!(runner.mode(), DagRunnerMode::Fast);
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .expect("run");
+    assert!(report.timings.is_empty());
+    assert!(report.critical_path.is_empty());
+
+    let mut profile = DagProfile::new(&compiled, 4);
+    profile.record(&report);
+    let snapshot = profile.snapshot();
+    assert_eq!(snapshot.runs, 1);
+    assert_eq!(snapshot.nodes[0].runs, 0);
+    assert_eq!(snapshot.nodes[0].total, Duration::ZERO);
+    assert_eq!(profile.task_id("A"), Some(a));
+}
+
+#[test]
+fn profile_aggregates_named_shard_groups() {
+    let mut builder = DagBuilder::new();
+    let first = builder.add("G.0", |_| {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(output(1u32))
+    });
+    let second = builder.add("G.1", |_| {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(output(2u32))
+    });
+    builder.add_with_deps("G", &[first, second], |_| Ok(output(3u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::profiled(2).unwrap();
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .expect("run");
+    let mut profile = DagProfile::new(&compiled, 4);
+    profile.record(&report);
+    let snapshot = profile.snapshot();
+    let group = snapshot.group("G").expect("group");
+    assert_eq!(group.tasks, 3);
+    assert_eq!(group.runs, 3);
+    assert!(group.total >= Duration::from_millis(2));
+    assert!(group.mean() > Duration::ZERO);
+    assert!(snapshot.group("missing").is_none());
+}

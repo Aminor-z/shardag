@@ -1,0 +1,1244 @@
+//! Core task contracts, typed outputs, execution context, and heterogeneous
+//! external-node definitions.
+
+use std::any::Any;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use crate::events::EventStore;
+
+pub type TaskId = usize;
+pub type ResourceId = usize;
+pub type OutputId = u32;
+
+/// Single task output: thread-safe, downcastable type-erased value.
+pub type TaskOutput = Arc<dyn Any + Send + Sync>;
+
+/// Default output name used by `add_with_deps` / `TaskContext::get`.
+pub const DEFAULT_OUTPUT: &str = "out";
+
+thread_local! {
+    static LOCAL_DISPATCH_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` when the calling worker thread is currently executing inside
+/// a nested compute dispatch (used to prevent a task from yielding to itself).
+#[inline]
+pub fn local_dispatch_active() -> bool {
+    LOCAL_DISPATCH_ACTIVE.with(Cell::get)
+}
+
+/// Plumbing for `shardag-exec`: sets the per-thread nested compute dispatch flag.
+#[inline]
+pub fn set_local_dispatch_active(active: bool) -> bool {
+    LOCAL_DISPATCH_ACTIVE.with(|flag| {
+        let prev = flag.get();
+        flag.set(active);
+        prev
+    })
+}
+
+/// Device/class label carried by a heterogeneous external DAG node.
+///
+/// The scheduler treats all external classes uniformly; the label lets the
+/// backend route requests and lets reporting attribute wait time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeviceClass {
+    Gpu,
+    DiskIo,
+    NetIo,
+    Custom(u16),
+}
+
+/// Whether a DAG node executes synchronously on a CPU worker or is prepared on
+/// CPU and dispatched asynchronously to an external backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExecKind {
+    Cpu,
+    External(DeviceClass),
+}
+
+/// Type-erased payload handed to an external backend upon submission.
+pub type ExternalPayload = Arc<dyn Any + Send + Sync>;
+
+/// Request produced by an external node's non-blocking prepare closure.
+#[derive(Clone)]
+pub struct ExternalSubmitRequest {
+    pub class: DeviceClass,
+    pub payload: ExternalPayload,
+    pub deadline: Option<Duration>,
+}
+
+impl ExternalSubmitRequest {
+    pub fn new(class: DeviceClass, payload: ExternalPayload) -> Self {
+        Self {
+            class,
+            payload,
+            deadline: None,
+        }
+    }
+
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+}
+
+impl std::fmt::Debug for ExternalSubmitRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalSubmitRequest")
+            .field("class", &self.class)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Non-blocking closure that reads upstream [`TaskContext`] inputs and builds
+/// an [`ExternalSubmitRequest`] for an external backend.
+pub type ExternalPrepareFn =
+    Arc<dyn Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static>;
+
+/// Typed handle to one task's default output.
+///
+/// Carries the producer id plus the expected output type as a compile-time
+/// marker; the runtime value still comes from the task output store.
+#[derive(Debug)]
+pub struct Output<T> {
+    task: TaskId,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Output<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Output<T> {}
+
+impl<T> Output<T> {
+    /// Plan/registry plumbing: wrap a producer `TaskId` with a typed marker.
+    pub const fn new(task: TaskId) -> Self {
+        Self {
+            task,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub const fn task(&self) -> TaskId {
+        self.task
+    }
+}
+
+/// Registration-time output handle. Hot paths carry only numeric ids; names are
+/// kept strictly for debugging and logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputHandle {
+    id: OutputId,
+    producer: TaskId,
+}
+
+impl OutputHandle {
+    /// Plan/registry plumbing: construct a handle from its assigned id and producer.
+    pub const fn new(id: OutputId, producer: TaskId) -> Self {
+        OutputHandle { id, producer }
+    }
+
+    #[inline]
+    pub const fn id(self) -> OutputId {
+        self.id
+    }
+
+    #[inline]
+    pub const fn producer(self) -> TaskId {
+        self.producer
+    }
+}
+
+/// Handles returned by registering an id-addressed task.
+#[derive(Clone, Debug)]
+pub struct TaskRegistration {
+    pub task: TaskId,
+    pub default: OutputHandle,
+    pub outputs: Vec<OutputHandle>,
+    pub output_names: Vec<String>,
+}
+
+impl TaskRegistration {
+    pub fn output(&self, index: usize) -> OutputHandle {
+        self.outputs[index]
+    }
+}
+
+/// Three-part output representation consumed by executors: default, named
+/// string outputs, and registration-time id outputs.
+pub type TaskOutputParts = (
+    Option<TaskOutput>,
+    Option<BTreeMap<String, TaskOutput>>,
+    Vec<(OutputId, TaskOutput)>,
+);
+
+/// Group of named and/or id-addressed outputs produced by a single task.
+#[derive(Default)]
+pub struct TaskOutputs {
+    default: Option<TaskOutput>,
+    named: Option<BTreeMap<String, TaskOutput>>,
+    by_id: Vec<(OutputId, TaskOutput)>,
+}
+
+impl TaskOutputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.default.is_none()
+            && self.by_id.is_empty()
+            && self.named.as_ref().is_none_or(|m| m.is_empty())
+    }
+
+    pub fn single<T: Any + Send + Sync>(value: T) -> Self {
+        Self::new().with(DEFAULT_OUTPUT, value)
+    }
+
+    /// Insert or overwrite a named output.
+    pub fn with<T: Any + Send + Sync>(mut self, name: &str, value: T) -> Self {
+        self.insert(name, Arc::new(value));
+        self
+    }
+
+    /// Hot path: record an output under its registration-time [`OutputHandle::id`].
+    #[inline]
+    pub fn with_id<T: Any + Send + Sync>(mut self, id: OutputId, value: T) -> Self {
+        self.by_id.push((id, Arc::new(value)));
+        self
+    }
+
+    /// Insert a pre-wrapped [`TaskOutput`] under its registration-time [`OutputId`].
+    #[inline]
+    pub fn with_id_raw(mut self, id: OutputId, value: TaskOutput) -> Self {
+        self.by_id.push((id, value));
+        self
+    }
+
+    #[inline]
+    pub fn get_id(&self, id: OutputId) -> Option<&TaskOutput> {
+        self.by_id
+            .iter()
+            .find_map(|(candidate, value)| (*candidate == id).then_some(value))
+    }
+
+    #[inline]
+    pub fn contains_id(&self, id: OutputId) -> bool {
+        self.get_id(id).is_some()
+    }
+
+    /// Executor plumbing: inspect id-addressed outputs for ownership checks.
+    pub fn id_pairs(&self) -> &[(OutputId, TaskOutput)] {
+        &self.by_id
+    }
+
+    pub fn insert(&mut self, name: &str, value: TaskOutput) {
+        if name == DEFAULT_OUTPUT {
+            self.default = Some(value);
+        } else {
+            self.named
+                .get_or_insert_with(BTreeMap::new)
+                .insert(name.to_string(), value);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&TaskOutput> {
+        if name == DEFAULT_OUTPUT {
+            self.default.as_ref()
+        } else {
+            self.named.as_ref().and_then(|values| values.get(name))
+        }
+    }
+
+    /// Iterate string-keyed outputs without extra map allocation.
+    pub fn into_pairs(self) -> impl Iterator<Item = (String, TaskOutput)> {
+        let default = self
+            .default
+            .map(|value| (DEFAULT_OUTPUT.to_string(), value));
+        let named = self.named.into_iter().flatten();
+        default.into_iter().chain(named)
+    }
+
+    /// Executor plumbing: decompose outputs without allocating.
+    pub fn into_parts(self) -> TaskOutputParts {
+        (self.default, self.named, self.by_id)
+    }
+
+    pub fn into_map(self) -> BTreeMap<String, TaskOutput> {
+        self.into_pairs().collect()
+    }
+}
+
+impl std::fmt::Debug for TaskOutputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskOutputs")
+            .field("default", &self.default.is_some())
+            .field("named", &self.named.as_ref().map(BTreeMap::len))
+            .field("by_id", &self.by_id.len())
+            .finish()
+    }
+}
+
+/// Convenience helper equivalent to [`TaskOutputs::single`].
+pub fn output<T: Any + Send + Sync>(value: T) -> TaskOutputs {
+    TaskOutputs::single(value)
+}
+
+/// Convenience helper for a single named output.
+pub fn named_output<T: Any + Send + Sync>(name: &str, value: T) -> TaskOutputs {
+    TaskOutputs::new().with(name, value)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskError {
+    pub message: String,
+    /// Optional stable category for callers branching without parsing `message`.
+    pub code: Option<&'static str>,
+}
+
+impl TaskError {
+    pub fn new(message: impl Into<String>) -> Self {
+        TaskError {
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+
+    pub fn missing_dependency(id: TaskId) -> Self {
+        Self::new(format!("missing output from dependency task {id}"))
+    }
+
+    pub fn missing_output(id: TaskId, name: &str) -> Self {
+        Self::new(format!("task {id} has no output {name:?}"))
+    }
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+/// Explicit successful pruning reason returned by a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneReason(pub String);
+
+impl PruneReason {
+    pub fn new(reason: impl Into<String>) -> Self {
+        PruneReason(reason.into())
+    }
+}
+
+impl std::fmt::Display for PruneReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Continuation state carried when a task yields at a cooperative checkpoint.
+pub type TaskContinuation = Box<dyn Any + Send + Sync>;
+
+/// Task execution outcome: completed, pruned, failed, or cooperatively yielded.
+pub enum TaskResult {
+    Done(TaskOutputs),
+    Prune(PruneReason),
+    Failed(TaskError),
+    Yield(TaskContinuation),
+}
+
+impl std::fmt::Debug for TaskResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskResult::Done(outputs) => f.debug_tuple("Done").field(outputs).finish(),
+            TaskResult::Prune(reason) => f.debug_tuple("Prune").field(reason).finish(),
+            TaskResult::Failed(err) => f.debug_tuple("Failed").field(err).finish(),
+            TaskResult::Yield(_) => f.write_str("Yield(..)"),
+        }
+    }
+}
+
+impl TaskResult {
+    pub fn done(outputs: TaskOutputs) -> Self {
+        TaskResult::Done(outputs)
+    }
+
+    pub fn prune(reason: impl Into<String>) -> Self {
+        TaskResult::Prune(PruneReason::new(reason))
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        TaskResult::Failed(TaskError::new(message))
+    }
+
+    /// Yield at a checkpoint and hand continuation state back to the scheduler.
+    pub fn yielded(state: impl Any + Send + Sync) -> Self {
+        TaskResult::Yield(Box::new(state))
+    }
+}
+
+impl From<Result<TaskOutputs, TaskError>> for TaskResult {
+    fn from(value: Result<TaskOutputs, TaskError>) -> Self {
+        match value {
+            Ok(outputs) => TaskResult::Done(outputs),
+            Err(err) => TaskResult::Failed(err),
+        }
+    }
+}
+
+/// Scheduler-time skip policy evaluated after dependencies complete and before
+/// dispatching a task body to a worker.
+#[derive(Clone)]
+pub struct SkipPolicy {
+    skip_if: Arc<dyn Fn(&TaskContext) -> bool + Send + Sync>,
+    default_outputs: Arc<dyn Fn(&TaskContext) -> TaskOutputs + Send + Sync>,
+}
+
+impl SkipPolicy {
+    /// Constant default outputs independent of the current step context.
+    pub fn new<S, D>(skip_if: S, default_outputs: D) -> Self
+    where
+        S: Fn(&TaskContext) -> bool + Send + Sync + 'static,
+        D: Fn() -> TaskOutputs + Send + Sync + 'static,
+    {
+        Self {
+            skip_if: Arc::new(skip_if),
+            default_outputs: Arc::new(move |_| default_outputs()),
+        }
+    }
+
+    /// Default outputs that read from the current [`TaskContext`].
+    pub fn with_context<S, D>(skip_if: S, default_outputs: D) -> Self
+    where
+        S: Fn(&TaskContext) -> bool + Send + Sync + 'static,
+        D: Fn(&TaskContext) -> TaskOutputs + Send + Sync + 'static,
+    {
+        Self {
+            skip_if: Arc::new(skip_if),
+            default_outputs: Arc::new(default_outputs),
+        }
+    }
+
+    #[inline]
+    pub fn should_skip(&self, ctx: &TaskContext) -> bool {
+        (self.skip_if)(ctx)
+    }
+
+    #[inline]
+    pub fn defaults(&self, ctx: &TaskContext) -> TaskOutputs {
+        (self.default_outputs)(ctx)
+    }
+}
+
+/// Storage tier for a compiled output slot.
+///
+/// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputSlot {
+    /// Default output indexed directly by `TaskId`.
+    Default(TaskId),
+    /// Named or id-addressed output indexed in the named slot vector.
+    Named(usize),
+}
+
+/// Compile-time resolved output location for zero-lookup runtime reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputKey(OutputSlot);
+
+impl OutputKey {
+    /// Plan/exec plumbing: wrap a resolved [`OutputSlot`].
+    #[inline]
+    pub const fn from_slot(slot: OutputSlot) -> Self {
+        Self(slot)
+    }
+
+    /// Plan/exec plumbing: unwrap the underlying [`OutputSlot`].
+    #[inline]
+    pub const fn slot(self) -> OutputSlot {
+        self.0
+    }
+}
+
+/// Compile-time resolved output slot layout.
+///
+/// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing so runtime
+/// reads and writes use direct slice indexing instead of string maps.
+pub struct OutputLayout {
+    named: Vec<Option<BTreeMap<String, usize>>>,
+    id_slots: Vec<Option<OutputSlot>>,
+    id_producers: Vec<Option<TaskId>>,
+    named_count: usize,
+    tasks: usize,
+}
+
+impl OutputLayout {
+    /// Plan/exec plumbing: allocate a layout for `tasks` tasks and `output_ids` ids.
+    pub fn new(tasks: usize, output_ids: usize) -> Self {
+        OutputLayout {
+            named: vec![None; tasks],
+            id_slots: vec![None; output_ids],
+            id_producers: vec![None; output_ids],
+            named_count: 0,
+            tasks,
+        }
+    }
+
+    /// Plan plumbing: bind a task's default [`OutputId`] to its default slot.
+    pub fn bind_default_id(&mut self, task: TaskId, id: OutputId) {
+        self.id_slots[id as usize] = Some(OutputSlot::Default(task));
+        self.id_producers[id as usize] = Some(task);
+    }
+
+    /// Plan plumbing: bind the unique producer for an [`OutputId`].
+    pub fn bind_producer(&mut self, task: TaskId, id: OutputId) {
+        if let Some(slot) = self.id_slots.get_mut(id as usize) {
+            if slot.is_none() {
+                *slot = Some(OutputSlot::Named(self.named_count));
+                self.named_count += 1;
+            }
+            self.id_producers[id as usize] = Some(task);
+        }
+    }
+
+    /// Exec plumbing: return the unique producer registered for `id`.
+    pub fn producer_of_id(&self, id: OutputId) -> Option<TaskId> {
+        self.id_producers.get(id as usize).copied().flatten()
+    }
+
+    /// Exec plumbing: check whether `id` is within the compiled id table.
+    pub fn knows_id(&self, id: OutputId) -> bool {
+        (id as usize) < self.id_slots.len()
+    }
+
+    /// Plan plumbing: ensure a named output slot exists for `(task, name)`.
+    pub fn ensure_named(&mut self, task: TaskId, name: &str) -> usize {
+        if name == DEFAULT_OUTPUT {
+            unreachable!("default output does not belong in the named layer");
+        }
+        if let Some(slot) = self
+            .named
+            .get(task)
+            .and_then(|map| map.as_ref())
+            .and_then(|map| map.get(name))
+        {
+            return *slot;
+        }
+        let slot = self.named_count;
+        self.named_count += 1;
+        self.named[task]
+            .get_or_insert_with(BTreeMap::new)
+            .insert(name.to_string(), slot);
+        slot
+    }
+
+    /// Plan plumbing: ensure an [`OutputSlot`] exists for `id`.
+    pub fn ensure_id(&mut self, id: OutputId) -> OutputSlot {
+        let index = id as usize;
+        if let Some(slot) = self.id_slots.get(index).copied().flatten() {
+            return slot;
+        }
+        let slot = OutputSlot::Named(self.named_count);
+        self.named_count += 1;
+        self.id_slots[index] = Some(slot);
+        slot
+    }
+
+    /// Plan/exec plumbing: look up the slot assigned to `id`.
+    pub fn slot_for_id(&self, id: OutputId) -> Option<OutputSlot> {
+        self.id_slots.get(id as usize).copied().flatten()
+    }
+
+    /// Plan/exec plumbing: look up the slot assigned to `(task, name)`.
+    pub fn slot(&self, task: TaskId, name: &str) -> Option<OutputSlot> {
+        if task >= self.tasks {
+            return None;
+        }
+        if name == DEFAULT_OUTPUT {
+            return Some(OutputSlot::Default(task));
+        }
+        self.named[task]
+            .as_ref()
+            .and_then(|map| map.get(name))
+            .map(|&slot| OutputSlot::Named(slot))
+    }
+
+    /// Plan/exec plumbing: number of allocated named output slots.
+    pub fn named_count(&self) -> usize {
+        self.named_count
+    }
+
+    /// Plan/exec plumbing: number of task default output slots.
+    pub fn tasks(&self) -> usize {
+        self.tasks
+    }
+}
+
+/// Two-tier output storage separating default per-task slots from named slots.
+///
+/// Exposed as `pub` for `shardag-exec` plumbing.
+pub struct OutputStore {
+    pub defaults: Vec<Option<TaskOutput>>,
+    pub named: Vec<Option<TaskOutput>>,
+}
+
+impl OutputStore {
+    pub fn new(tasks: usize, named: usize) -> Self {
+        OutputStore {
+            defaults: vec![None; tasks],
+            named: vec![None; named],
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, slot: OutputSlot) -> Option<&TaskOutput> {
+        match slot {
+            OutputSlot::Default(task) => self.defaults.get(task).and_then(|v| v.as_ref()),
+            OutputSlot::Named(slot) => self.named.get(slot).and_then(|v| v.as_ref()),
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, slot: OutputSlot, value: TaskOutput) {
+        match slot {
+            OutputSlot::Default(task) => self.defaults[task] = Some(value),
+            OutputSlot::Named(slot) => self.named[slot] = Some(value),
+        }
+    }
+
+    #[inline]
+    pub fn take(&mut self, slot: OutputSlot) -> Option<TaskOutput> {
+        match slot {
+            OutputSlot::Default(task) => self.defaults.get_mut(task).and_then(Option::take),
+            OutputSlot::Named(slot) => self.named.get_mut(slot).and_then(Option::take),
+        }
+    }
+}
+
+impl Default for OutputStore {
+    fn default() -> Self {
+        OutputStore::new(0, 0)
+    }
+}
+
+/// Compile-time output liveness flags powering [`TaskContext::is_consumed`].
+///
+/// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing.
+pub struct OutputLiveness {
+    default_consumed: Vec<bool>,
+    named_consumed: Vec<bool>,
+}
+
+impl OutputLiveness {
+    pub fn new(default_consumed: Vec<bool>, named_consumed: Vec<bool>) -> Self {
+        OutputLiveness {
+            default_consumed,
+            named_consumed,
+        }
+    }
+
+    #[inline]
+    pub fn consumed(&self, slot: OutputSlot) -> bool {
+        match slot {
+            OutputSlot::Default(task) => self.default_consumed.get(task).copied().unwrap_or(false),
+            OutputSlot::Named(slot) => self.named_consumed.get(slot).copied().unwrap_or(false),
+        }
+    }
+}
+
+/// Executor plumbing: validate a task's outputs against its declared string and
+/// id outputs, check id bounds/ownership/uniqueness, and fail before any slot
+/// is mutated.
+pub fn validate_task_outputs(
+    layout: &OutputLayout,
+    task: TaskId,
+    declared_outputs: &[String],
+    declared_id_outputs: &[OutputId],
+    values: &TaskOutputs,
+) -> Result<(), TaskError> {
+    for name in declared_outputs {
+        if values.get(name).is_none() {
+            return Err(TaskError::new(format!(
+                "declared output resource {name:?} was not produced"
+            )));
+        }
+    }
+    for &output_id in declared_id_outputs {
+        if !values.contains_id(output_id) {
+            return Err(TaskError::new(format!(
+                "declared output id {output_id} was not produced"
+            )));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for (output_id, _) in values.id_pairs() {
+        if !layout.knows_id(*output_id) {
+            return Err(TaskError::new(format!("unknown output id {output_id}")));
+        }
+        match layout.producer_of_id(*output_id) {
+            Some(producer) if producer != task => {
+                return Err(TaskError::new(format!(
+                    "task {task} attempted to write output {output_id} owned by task {producer}"
+                )));
+            }
+            _ => {}
+        }
+        if !seen.insert(*output_id) {
+            return Err(TaskError::new(format!(
+                "task {task} wrote output {output_id} more than once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Executor plumbing: validate and record a task's outputs into `outputs`,
+/// dropping outputs with zero consumers unless retained or belonging to a leaf.
+/// Returns the number of outputs immediately released.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_and_record_outputs(
+    layout: &OutputLayout,
+    outputs: &Arc<RwLock<OutputStore>>,
+    task: TaskId,
+    leaf: bool,
+    declared_outputs: &[String],
+    declared_id_outputs: &[OutputId],
+    default_consumer_counts: &[u32],
+    default_retained: &[bool],
+    named_consumer_counts: &[u32],
+    named_retained: &[bool],
+    values: TaskOutputs,
+) -> Result<usize, TaskError> {
+    validate_task_outputs(layout, task, declared_outputs, declared_id_outputs, &values)?;
+    if values.is_empty() {
+        return Ok(0);
+    }
+    let mut released = 0usize;
+    let mut store = match outputs.write() {
+        Ok(store) => store,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let (default, named, by_id) = values.into_parts();
+    if let Some(value) = default {
+        if default_consumer_counts[task] > 0 || leaf || default_retained[task] {
+            store.defaults[task] = Some(value);
+        } else {
+            released += 1;
+        }
+    }
+    for (output_id, value) in by_id {
+        match layout.slot_for_id(output_id) {
+            Some(slot) => {
+                let (needed, retained) = match slot {
+                    OutputSlot::Default(t) => (default_consumer_counts[t], default_retained[t]),
+                    OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
+                };
+                if needed > 0 || leaf || retained {
+                    store.set(slot, value);
+                } else {
+                    released += 1;
+                }
+            }
+            None => released += 1,
+        }
+    }
+    if let Some(named) = named {
+        for (name, value) in named {
+            let Some(slot) = layout.slot(task, &name) else {
+                released += 1;
+                continue;
+            };
+            let (needed, retained) = match slot {
+                OutputSlot::Default(t) => (default_consumer_counts[t], default_retained[t]),
+                OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
+            };
+            if needed > 0 || leaf || retained {
+                store.set(slot, value);
+            } else {
+                released += 1;
+            }
+        }
+    }
+    Ok(released)
+}
+
+struct ContextShared {
+    outputs: Arc<RwLock<OutputStore>>,
+    events: Arc<Mutex<EventStore>>,
+    layout: Arc<OutputLayout>,
+    liveness: Arc<OutputLiveness>,
+    env: Option<Arc<dyn Any + Send + Sync>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    preempt: Arc<std::sync::atomic::AtomicBool>,
+    event_emits: Vec<Vec<(String, String)>>,
+}
+
+/// Execution context passed to tasks; reads only still-live dependency outputs.
+pub struct TaskContext {
+    shared: Arc<ContextShared>,
+    task: TaskId,
+}
+
+impl TaskContext {
+    /// Executor plumbing: construct a root context shared across all tasks in a run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        outputs: Arc<RwLock<OutputStore>>,
+        events: Arc<Mutex<EventStore>>,
+        layout: Arc<OutputLayout>,
+        liveness: Arc<OutputLiveness>,
+        env: Option<Arc<dyn Any + Send + Sync>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        preempt: Arc<std::sync::atomic::AtomicBool>,
+        event_emits: Vec<Vec<(String, String)>>,
+    ) -> Self {
+        TaskContext {
+            shared: Arc::new(ContextShared {
+                outputs,
+                events,
+                layout,
+                liveness,
+                env,
+                cancelled,
+                preempt,
+                event_emits,
+            }),
+            task: usize::MAX,
+        }
+    }
+
+    /// True while a compute dispatch is waiting for DAG workers to help.
+    #[inline]
+    pub fn preempt_requested(&self) -> bool {
+        if local_dispatch_active() {
+            return false;
+        }
+        self.shared
+            .preempt
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True once the owning runner is being dropped or retired.
+    #[inline]
+    pub fn cancelled(&self) -> bool {
+        self.shared
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Executor plumbing: derive a task-scoped context with a single `Arc::clone`.
+    #[inline]
+    pub fn for_task(&self, task: TaskId) -> TaskContext {
+        TaskContext {
+            shared: Arc::clone(&self.shared),
+            task,
+        }
+    }
+
+    #[inline]
+    pub fn task_id(&self) -> TaskId {
+        self.task
+    }
+
+    /// Read caller-injected environment state for this run.
+    pub fn env<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.shared
+            .env
+            .as_ref()
+            .and_then(|env| Arc::clone(env).downcast::<T>().ok())
+    }
+
+    /// Read a dependency's default output.
+    pub fn get<T: Any + Send + Sync>(&self, id: TaskId) -> Result<Arc<T>, TaskError> {
+        self.get_named(id, DEFAULT_OUTPUT)
+    }
+
+    /// Take a dependency's default output out of the store (sole-consumer handoff).
+    pub fn take<T: Any + Send + Sync>(&self, id: TaskId) -> Result<T, TaskError> {
+        self.take_named(id, DEFAULT_OUTPUT)
+    }
+
+    /// Take a dependency's named output out of the store (sole-consumer handoff).
+    pub fn take_named<T: Any + Send + Sync>(&self, id: TaskId, name: &str) -> Result<T, TaskError> {
+        let slot = self
+            .shared
+            .layout
+            .slot(id, name)
+            .ok_or_else(|| TaskError::missing_output(id, name))?;
+        self.take_slot(slot, || format!("task {id} output {name:?}"))
+    }
+
+    /// Read a dependency's named output.
+    pub fn get_named<T: Any + Send + Sync>(
+        &self,
+        id: TaskId,
+        name: &str,
+    ) -> Result<Arc<T>, TaskError> {
+        let slot = self
+            .shared
+            .layout
+            .slot(id, name)
+            .ok_or_else(|| TaskError::missing_output(id, name))?;
+        self.get_slot(slot, || format!("task {id} output {name:?}"))
+    }
+
+    /// Read a compile-time resolved [`OutputKey`] without repeating string lookup.
+    pub fn get_key<T: Any + Send + Sync>(&self, key: OutputKey) -> Result<Arc<T>, TaskError> {
+        self.get_slot(key.0, || "resolved task output".to_string())
+    }
+
+    /// Hot path: read an output directly by its registration-time [`OutputId`].
+    #[inline]
+    pub fn get_id<T: Any + Send + Sync>(&self, id: OutputId) -> Result<Arc<T>, TaskError> {
+        let slot = self
+            .shared
+            .layout
+            .slot_for_id(id)
+            .ok_or_else(|| TaskError::new(format!("unknown output id {id}")))?;
+        self.get_slot(slot, || format!("output id {id}"))
+    }
+
+    fn get_slot<T: Any + Send + Sync>(
+        &self,
+        slot: OutputSlot,
+        label: impl Fn() -> String,
+    ) -> Result<Arc<T>, TaskError> {
+        let guard = self.outputs()?;
+        guard
+            .get(slot)
+            .cloned()
+            .ok_or_else(|| TaskError::new(format!("{} has not been produced", label())))?
+            .downcast::<T>()
+            .map_err(|_| TaskError::new(format!("{} type mismatch", label())))
+    }
+
+    fn take_slot<T: Any + Send + Sync>(
+        &self,
+        slot: OutputSlot,
+        label: impl Fn() -> String,
+    ) -> Result<T, TaskError> {
+        let mut guard = self
+            .shared
+            .outputs
+            .write()
+            .map_err(|_| TaskError::new("output store lock poisoned"))?;
+        let value = guard
+            .take(slot)
+            .ok_or_else(|| TaskError::new(format!("{} has not been produced", label())))?;
+        let value = value
+            .downcast::<T>()
+            .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
+        Arc::try_unwrap(value).map_err(|_| {
+            TaskError::new(format!("{} still has other readers, cannot take ownership", label()))
+        })
+    }
+
+    fn outputs(&self) -> Result<std::sync::RwLockReadGuard<'_, OutputStore>, TaskError> {
+        self.shared
+            .outputs
+            .read()
+            .map_err(|_| TaskError::new("output store lock poisoned"))
+    }
+
+    pub fn contains(&self, id: TaskId) -> bool {
+        self.contains_named(id, DEFAULT_OUTPUT)
+    }
+
+    pub fn contains_named(&self, id: TaskId, name: &str) -> bool {
+        self.shared
+            .layout
+            .slot(id, name)
+            .is_some_and(|slot| self.outputs().is_ok_and(|guard| guard.get(slot).is_some()))
+    }
+
+    /// True if the named output declared by the current task has a consumer or retain.
+    pub fn is_consumed(&self, name: &str) -> bool {
+        self.shared
+            .layout
+            .slot(self.task, name)
+            .is_some_and(|slot| self.shared.liveness.consumed(slot))
+    }
+
+    /// True if the registration-time [`OutputId`] has a consumer or retain.
+    pub fn is_consumed_id(&self, id: OutputId) -> bool {
+        self.shared
+            .layout
+            .slot_for_id(id)
+            .is_some_and(|slot| self.shared.liveness.consumed(slot))
+    }
+
+    /// Emit a static event for this step; `(event, key)` must be declared at registration.
+    pub fn emit<T: Any + Send + Sync>(
+        &self,
+        event: &str,
+        key: &str,
+        value: T,
+    ) -> Result<(), TaskError> {
+        let declared = self
+            .shared
+            .event_emits
+            .get(self.task)
+            .is_some_and(|list| list.iter().any(|(e, k)| e == event && k == key));
+        if !declared {
+            return Err(TaskError::new(format!(
+                "task {} did not declare event {event:?}/{key:?}",
+                self.task
+            )));
+        }
+        let mut store = self
+            .shared
+            .events
+            .lock()
+            .map_err(|_| TaskError::new("event store lock poisoned"))?;
+        store.insert(event, key, self.task, Arc::new(value));
+        Ok(())
+    }
+
+    /// Read all static event payloads for `(event, key)` ordered by producer `TaskId`.
+    pub fn events<T: Any + Send + Sync>(
+        &self,
+        event: &str,
+        key: &str,
+    ) -> Result<Vec<(TaskId, Arc<T>)>, TaskError> {
+        let store = self
+            .shared
+            .events
+            .lock()
+            .map_err(|_| TaskError::new("event store lock poisoned"))?;
+        let Some(values) = store.get(event, key) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(values.len());
+        for (producer, value) in values {
+            let typed = Arc::clone(value)
+                .downcast::<T>()
+                .map_err(|_| TaskError::new(format!("event {event:?}/{key:?} type mismatch")))?;
+            out.push((*producer, typed));
+        }
+        Ok(out)
+    }
+}
+
+pub trait DagTask: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// Execution kind: CPU worker task or heterogeneous external device node.
+    fn exec_kind(&self) -> ExecKind {
+        ExecKind::Cpu
+    }
+
+    /// Returns `true` for nodes dispatched to an external backend.
+    fn is_external(&self) -> bool {
+        matches!(self.exec_kind(), ExecKind::External(_))
+    }
+
+    /// Non-blocking submit-request builder for external nodes.
+    fn external_prepare(&self) -> Option<&ExternalPrepareFn> {
+        None
+    }
+
+    /// Fallible CPU task entry returning outputs or error.
+    fn run(&self, ctx: &TaskContext) -> Result<TaskOutputs, TaskError>;
+
+    /// Full outcome entry supporting explicit pruning.
+    fn run_outcome(&self, ctx: &TaskContext) -> TaskResult {
+        TaskResult::from(self.run(ctx))
+    }
+
+    /// Preemption/resume entry receiving an optional prior [`TaskContinuation`].
+    fn run_outcome_with_continuation(
+        &self,
+        ctx: &TaskContext,
+        continuation: Option<TaskContinuation>,
+    ) -> TaskResult {
+        if continuation.is_some() {
+            return TaskResult::Failed(TaskError::new(
+                "task does not support preemption continuation",
+            ));
+        }
+        self.run_outcome(ctx)
+    }
+}
+
+impl dyn DagTask {
+    /// Construct a first-class external DAG node carrying a [`DeviceClass`] and
+    /// a non-blocking prepare closure.
+    pub fn new_external(
+        name: impl Into<String>,
+        class: DeviceClass,
+        prepare: ExternalPrepareFn,
+    ) -> Arc<dyn DagTask> {
+        Arc::new(ExternalTask {
+            name: name.into(),
+            class,
+            prepare,
+        })
+    }
+
+    /// Construct a first-class external DAG node from any compatible closure.
+    pub fn new_external_with_meta<F>(
+        name: impl Into<String>,
+        class: DeviceClass,
+        prepare: F,
+    ) -> Arc<dyn DagTask>
+    where
+        F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
+    {
+        Arc::new(ExternalTask {
+            name: name.into(),
+            class,
+            prepare: Arc::new(prepare),
+        })
+    }
+}
+
+/// First-class heterogeneous DAG node executed outside the CPU worker pool.
+pub struct ExternalTask {
+    name: String,
+    class: DeviceClass,
+    prepare: ExternalPrepareFn,
+}
+
+impl ExternalTask {
+    pub fn new(name: impl Into<String>, class: DeviceClass, prepare: ExternalPrepareFn) -> Self {
+        Self {
+            name: name.into(),
+            class,
+            prepare,
+        }
+    }
+
+    #[inline]
+    pub fn class(&self) -> DeviceClass {
+        self.class
+    }
+
+    #[inline]
+    pub fn prepare(&self) -> &ExternalPrepareFn {
+        &self.prepare
+    }
+}
+
+impl DagTask for ExternalTask {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn exec_kind(&self) -> ExecKind {
+        ExecKind::External(self.class)
+    }
+
+    fn external_prepare(&self) -> Option<&ExternalPrepareFn> {
+        Some(&self.prepare)
+    }
+
+    fn run(&self, _ctx: &TaskContext) -> Result<TaskOutputs, TaskError> {
+        Err(TaskError::new(format!(
+            "external task {:?} ({:?}) must be dispatched through an external backend",
+            self.name, self.class
+        )))
+    }
+}
+
+pub(crate) struct ClosureTask<F> {
+    pub(crate) name: String,
+    pub(crate) f: F,
+}
+
+impl<F> DagTask for ClosureTask<F>
+where
+    F: Fn(&TaskContext) -> Result<TaskOutputs, TaskError> + Send + Sync,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn run(&self, ctx: &TaskContext) -> Result<TaskOutputs, TaskError> {
+        (self.f)(ctx)
+    }
+}
+
+pub(crate) struct OutcomeTask<F> {
+    pub(crate) name: String,
+    pub(crate) f: F,
+}
+
+impl<F> DagTask for OutcomeTask<F>
+where
+    F: Fn(&TaskContext) -> TaskResult + Send + Sync,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn run(&self, ctx: &TaskContext) -> Result<TaskOutputs, TaskError> {
+        match (self.f)(ctx) {
+            TaskResult::Done(outputs) => Ok(outputs),
+            TaskResult::Prune(reason) => Err(TaskError::new(format!("pruned: {reason}"))),
+            TaskResult::Failed(err) => Err(err),
+            TaskResult::Yield(_) => Err(TaskError::new(
+                "task returned Yield through the non-continuation run() API",
+            )),
+        }
+    }
+
+    fn run_outcome(&self, ctx: &TaskContext) -> TaskResult {
+        (self.f)(ctx)
+    }
+}
+
+pub(crate) struct ContinuationTask<F> {
+    pub(crate) name: String,
+    pub(crate) f: F,
+}
+
+impl<F> DagTask for ContinuationTask<F>
+where
+    F: Fn(&TaskContext, Option<TaskContinuation>) -> TaskResult + Send + Sync,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn run(&self, ctx: &TaskContext) -> Result<TaskOutputs, TaskError> {
+        match (self.f)(ctx, None) {
+            TaskResult::Done(outputs) => Ok(outputs),
+            TaskResult::Prune(reason) => Err(TaskError::new(format!("pruned: {reason}"))),
+            TaskResult::Failed(err) => Err(err),
+            TaskResult::Yield(_) => Err(TaskError::new(
+                "preemptible task yielded through the non-continuation run() API",
+            )),
+        }
+    }
+
+    fn run_outcome(&self, ctx: &TaskContext) -> TaskResult {
+        (self.f)(ctx, None)
+    }
+
+    fn run_outcome_with_continuation(
+        &self,
+        ctx: &TaskContext,
+        continuation: Option<TaskContinuation>,
+    ) -> TaskResult {
+        (self.f)(ctx, continuation)
+    }
+}

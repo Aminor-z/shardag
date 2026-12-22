@@ -1,0 +1,655 @@
+//! Generic shard planning for deterministic parallel stages.
+//!
+//! A shard is a stable range of logical items. Shard boundaries depend only
+//! on the item count, the state shard size and the caller's worker budget — never
+//! on which worker happens to pick the range. Results therefore merge by shard
+//! index instead of completion order.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Number of shard items a worker should see on a busy stage.
+pub const SHARD_ITEMS_PER_WORKER: u32 = 4;
+/// Default compiled slot ceiling for an automatically registered sharded task.
+pub const DEFAULT_SHARD_TASKS: usize = 64;
+
+/// Stable shard layout for a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardLayout {
+    total: u32,
+    shard_len: u32,
+}
+
+impl ShardLayout {
+    /// Build a layout with a fixed shard length.
+    ///
+    /// A total of zero is valid and produces zero shards; `shard_len` must be
+    /// non-zero so range arithmetic never divides by zero.
+    pub fn new(total: u32, shard_len: u32) -> Self {
+        assert!(shard_len > 0, "shard_len must be > 0");
+        Self { total, shard_len }
+    }
+
+    /// Derive a shard layout from a state shard size and a worker budget.
+    pub fn auto(total: u32, state_shard_len: u32, workers: u32) -> Self {
+        let state_shard_len = state_shard_len.max(1);
+        let state_shards = total.div_ceil(state_shard_len);
+        let target_items = state_shards
+            .min(workers.max(1).saturating_mul(SHARD_ITEMS_PER_WORKER))
+            .max(1);
+        let span = state_shards.div_ceil(target_items).max(1);
+        let shard_len = u64::from(state_shard_len)
+            .saturating_mul(u64::from(span))
+            .min(u64::from(total.max(1)))
+            .max(1) as u32;
+        Self { total, shard_len }
+    }
+
+    /// Derive one stable shard per available worker, capped by item count.
+    pub fn auto_shards(total: u32, workers: u32) -> Self {
+        let shard_count = total.min(workers.max(1)).max(1);
+        let shard_len = total.div_ceil(shard_count).max(1);
+        Self::new(total, shard_len)
+    }
+
+    pub fn total(&self) -> u32 {
+        self.total
+    }
+
+    pub fn shard_len(&self) -> u32 {
+        self.shard_len
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        self.total.div_ceil(self.shard_len)
+    }
+
+    /// Return the stable range for `index`, or `None` for an out-of-range shard.
+    pub fn range(&self, index: u32) -> Option<ShardRange> {
+        if index >= self.shard_count() {
+            return None;
+        }
+        let start = index.saturating_mul(self.shard_len);
+        let end = start.saturating_add(self.shard_len).min(self.total);
+        Some(ShardRange { index, start, end })
+    }
+
+    /// Iterate all ranges in stable order.
+    pub fn ranges(&self) -> impl Iterator<Item = ShardRange> + '_ {
+        (0..self.shard_count()).filter_map(move |index| self.range(index))
+    }
+}
+
+/// A per-step range decision produced by a lower-layer system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangePlan {
+    layout: ShardLayout,
+}
+
+impl RangePlan {
+    /// Build a plan for `total` items bounded by `slot_ceiling` and `workers`.
+    pub fn new(total: u32, slot_ceiling: usize, workers: usize) -> Self {
+        let slots = slot_ceiling.max(1).min(u32::MAX as usize) as u32;
+        let worker_target = (workers.max(1) as u64)
+            .saturating_mul(u64::from(SHARD_ITEMS_PER_WORKER))
+            .min(u64::from(slots)) as u32;
+        let target = worker_target.max(1);
+        let shard_len = if total == 0 {
+            1
+        } else {
+            total.div_ceil(target).max(1)
+        };
+        Self {
+            layout: ShardLayout::new(total, shard_len),
+        }
+    }
+
+    pub fn from_layout(layout: ShardLayout) -> Self {
+        Self { layout }
+    }
+
+    pub fn layout(self) -> ShardLayout {
+        self.layout
+    }
+
+    pub fn total(self) -> u32 {
+        self.layout.total()
+    }
+
+    pub fn active_shards(self) -> u32 {
+        self.layout.shard_count()
+    }
+
+    pub fn is_active(self, index: u32) -> bool {
+        index < self.active_shards()
+    }
+
+    pub fn ranges(self) -> Vec<ShardRange> {
+        self.layout.ranges().collect()
+    }
+}
+
+/// A stable half-open range of logical items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardRange {
+    /// Merge key. Always the shard's position in [`ShardLayout`].
+    pub index: u32,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl ShardRange {
+    pub fn len(&self) -> u32 {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// A disjoint mutable range over a single slice.
+pub struct RangeSlice<T> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+    range: ShardRange,
+}
+
+// SAFETY: `RangeSlice::split` yields distinct non-overlapping subranges of the
+// same allocation.
+unsafe impl<T: Send> Send for RangeSlice<T> {}
+unsafe impl<T: Sync> Sync for RangeSlice<T> {}
+
+impl<T> RangeSlice<T> {
+    /// Split `slice` according to `layout`. Empty ranges are omitted.
+    pub fn split(slice: &mut [T], layout: ShardLayout) -> Vec<Self> {
+        let total = (layout.total() as usize).min(slice.len());
+        let base = slice.as_mut_ptr();
+        layout
+            .ranges()
+            .filter(|range| range.start < total as u32)
+            .map(|range| {
+                let start = range.start as usize;
+                let end = (range.end as usize).min(total);
+                Self {
+                    // SAFETY: non-empty subrange inside `slice`, disjoint by construction.
+                    ptr: unsafe { std::ptr::NonNull::new_unchecked(base.add(start)) },
+                    len: end.saturating_sub(start),
+                    range,
+                }
+            })
+            .filter(|range| range.len > 0)
+            .collect()
+    }
+
+    pub fn range(&self) -> ShardRange {
+        self.range
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: source slice outlives this range and sibling ranges are disjoint.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `&mut self` guarantees exclusive access to this disjoint subrange.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T> std::fmt::Debug for RangeSlice<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RangeSlice")
+            .field("range", &self.range)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Saturating shard cursor for work-stealing claims.
+#[derive(Debug)]
+pub struct ShardCursor {
+    spec: ShardLayout,
+    next: AtomicU64,
+}
+
+impl ShardCursor {
+    pub fn new(spec: ShardLayout) -> Self {
+        Self {
+            spec,
+            next: AtomicU64::new(0),
+        }
+    }
+
+    pub fn spec(&self) -> ShardLayout {
+        self.spec
+    }
+
+    pub fn reset(&mut self, spec: ShardLayout) {
+        self.spec = spec;
+        self.next = AtomicU64::new(0);
+    }
+
+    pub fn claim(&self) -> Option<ShardRange> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        if index > u64::from(u32::MAX) {
+            return None;
+        }
+        self.spec.range(index as u32)
+    }
+}
+
+/// Shared, resettable shard claimer for a group of long-lived work tasks.
+#[derive(Debug)]
+pub struct ShardClaimer {
+    spec: AtomicU64,
+    next: AtomicU64,
+}
+
+impl ShardClaimer {
+    pub fn new(spec: ShardLayout) -> Self {
+        Self {
+            spec: AtomicU64::new(Self::pack(spec)),
+            next: AtomicU64::new(0),
+        }
+    }
+
+    fn pack(spec: ShardLayout) -> u64 {
+        (u64::from(spec.total) << 32) | u64::from(spec.shard_len)
+    }
+
+    fn unpack(bits: u64) -> ShardLayout {
+        ShardLayout::new((bits >> 32) as u32, (bits & u64::from(u32::MAX)) as u32)
+    }
+
+    pub fn spec(&self) -> ShardLayout {
+        Self::unpack(self.spec.load(Ordering::Relaxed))
+    }
+
+    /// Install a new layout and restart the claim sequence at a step boundary.
+    pub fn reset(&self, spec: ShardLayout) {
+        self.spec.store(Self::pack(spec), Ordering::Relaxed);
+        self.next.store(0, Ordering::Relaxed);
+    }
+
+    /// Claim the next shard. `None` means every shard has been claimed.
+    pub fn claim(&self) -> Option<ShardRange> {
+        let spec = self.spec();
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        if index > u64::from(u32::MAX) {
+            return None;
+        }
+        spec.range(index as u32)
+    }
+}
+
+/// A borrowed per-shard view with a cheap emptiness check.
+pub trait ShardView {
+    fn is_empty(&self) -> bool;
+}
+
+/// A data product that can be read shard by shard.
+pub trait Sharded {
+    type View<'a>: ShardView
+    where
+        Self: 'a;
+
+    fn shard_count(&self) -> u32;
+
+    fn view(&self, index: u32) -> Option<Self::View<'_>>;
+}
+
+impl<T> ShardView for ShardColumnsView<'_, T> {
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+impl<T> Sharded for ShardColumns<T> {
+    type View<'a>
+        = ShardColumnsView<'a, T>
+    where
+        Self: 'a;
+
+    fn shard_count(&self) -> u32 {
+        self.layout.shard_count()
+    }
+
+    fn view(&self, index: u32) -> Option<Self::View<'_>> {
+        ShardColumns::view(self, index)
+    }
+}
+
+/// Column-wise partitioned input for a sharded stage.
+#[derive(Clone, Debug)]
+pub struct ShardColumns<T> {
+    layout: ShardLayout,
+    ordinals: Vec<u32>,
+    values: Vec<T>,
+    offsets: Vec<u32>,
+}
+
+impl<T> ShardColumns<T> {
+    pub fn new(layout: ShardLayout) -> Self {
+        let offsets = vec![0; layout.shard_count() as usize + 1];
+        Self {
+            layout,
+            ordinals: Vec::new(),
+            values: Vec::new(),
+            offsets,
+        }
+    }
+
+    /// Partition `(slot, ordinal, value)` entries by owner slot while preserving
+    /// ordinal order inside each shard. Out-of-range slots clamp to the last shard.
+    pub fn partition<I>(layout: ShardLayout, entries: I) -> Result<Self, ShardLayoutError>
+    where
+        I: IntoIterator<Item = (u32, u32, T)>,
+    {
+        let shard_count = layout.shard_count();
+        if shard_count == 0 {
+            return Err(ShardLayoutError::Empty);
+        }
+        let mut records = entries
+            .into_iter()
+            .map(|(slot, ordinal, value)| {
+                let index = if slot >= layout.total() {
+                    shard_count - 1
+                } else {
+                    slot / layout.shard_len()
+                };
+                (index, ordinal, value)
+            })
+            .collect::<Vec<_>>();
+        records.sort_by_key(|(index, ordinal, _)| (*index, *ordinal));
+
+        let mut offsets = vec![0u32; shard_count as usize + 1];
+        for &(index, _, _) in &records {
+            offsets[index as usize + 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut ordinals = Vec::with_capacity(records.len());
+        let mut values = Vec::with_capacity(records.len());
+        for (_, ordinal, value) in records {
+            ordinals.push(ordinal);
+            values.push(value);
+        }
+        Ok(Self {
+            layout,
+            ordinals,
+            values,
+            offsets,
+        })
+    }
+
+    pub fn layout(&self) -> ShardLayout {
+        self.layout
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn ordinals(&self) -> &[u32] {
+        &self.ordinals
+    }
+
+    pub fn values(&self) -> &[T] {
+        &self.values
+    }
+
+    pub fn view(&self, index: u32) -> Option<ShardColumnsView<'_, T>> {
+        if index >= self.layout.shard_count() {
+            return None;
+        }
+        let start = self.offsets[index as usize] as usize;
+        let end = self.offsets[index as usize + 1] as usize;
+        Some(ShardColumnsView {
+            range: self.layout.range(index)?,
+            ordinals: &self.ordinals[start..end],
+            values: &self.values[start..end],
+        })
+    }
+
+    pub fn views(&self) -> impl Iterator<Item = ShardColumnsView<'_, T>> + '_ {
+        (0..self.layout.shard_count()).filter_map(|index| self.view(index))
+    }
+
+    /// Flatten entries and restore the caller's original ordinal order.
+    pub fn into_ordered_entries(self) -> Vec<(u32, T)> {
+        let mut entries = self
+            .ordinals
+            .into_iter()
+            .zip(self.values)
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        entries
+    }
+}
+
+/// Borrowed, contiguous slice of one shard's columns.
+#[derive(Clone, Copy, Debug)]
+pub struct ShardColumnsView<'a, T> {
+    range: ShardRange,
+    ordinals: &'a [u32],
+    values: &'a [T],
+}
+
+impl<'a, T> ShardColumnsView<'a, T> {
+    pub fn range(&self) -> ShardRange {
+        self.range
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn ordinals(&self) -> &'a [u32] {
+        self.ordinals
+    }
+
+    pub fn values(&self) -> &'a [T] {
+        self.values
+    }
+
+    pub fn get(&self, index: usize) -> Option<(u32, &'a T)> {
+        let ordinal = *self.ordinals.get(index)?;
+        let value = self.values.get(index)?;
+        Some((ordinal, value))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &'a T)> + '_ {
+        self.ordinals.iter().copied().zip(self.values.iter())
+    }
+}
+
+/// Result of one independently executed shard.
+pub type ShardPart<T> = (ShardRange, T);
+
+/// Ordered output slots for a sharded stage, with completeness checks.
+#[derive(Debug)]
+pub struct ShardParts<T> {
+    spec: ShardLayout,
+    shards: Vec<Option<T>>,
+}
+
+impl<T> ShardParts<T> {
+    pub fn new(spec: ShardLayout) -> Self {
+        Self {
+            spec,
+            shards: (0..spec.shard_count()).map(|_| None).collect(),
+        }
+    }
+
+    pub fn spec(&self) -> ShardLayout {
+        self.spec
+    }
+
+    pub fn insert(&mut self, shard: ShardPart<T>) -> Result<(), ShardLayoutError> {
+        let (range, value) = shard;
+        let slot = range.index as usize;
+        let Some(dest) = self.shards.get_mut(slot) else {
+            return Err(ShardLayoutError::OutOfRange {
+                shard: range.index,
+                total: self.spec.shard_count(),
+            });
+        };
+        if dest.is_some() {
+            return Err(ShardLayoutError::Duplicate { shard: range.index });
+        }
+        *dest = Some(value);
+        Ok(())
+    }
+
+    /// Consume the shards and return values in stable shard order.
+    pub fn finish(self) -> Result<Vec<T>, ShardLayoutError> {
+        let mut out = Vec::with_capacity(self.shards.len());
+        for (index, shard) in self.shards.into_iter().enumerate() {
+            let Some(value) = shard else {
+                return Err(ShardLayoutError::Missing {
+                    shard: index as u32,
+                });
+            };
+            out.push(value);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShardLayoutError {
+    Empty,
+    Missing { shard: u32 },
+    Duplicate { shard: u32 },
+    OutOfRange { shard: u32, total: u32 },
+}
+
+impl std::fmt::Display for ShardLayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "shard layout has no shards"),
+            Self::Missing { shard } => write!(f, "shard {shard} has no result"),
+            Self::Duplicate { shard } => write!(f, "shard {shard} was submitted twice"),
+            Self::OutOfRange { shard, total } => {
+                write!(f, "shard {shard} is outside total {total}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShardLayoutError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_matches_work_claim_rule() {
+        assert_eq!(ShardLayout::auto(0, 1024, 8), ShardLayout::new(0, 1));
+        let spec = ShardLayout::auto(1_000_000, 1024, 8);
+        assert_eq!(spec.shard_len(), 31 * 1024);
+        assert_eq!(spec.shard_count(), 1_000_000u32.div_ceil(31 * 1024));
+        assert_eq!(spec.shard_len() % 1024, 0);
+        assert_eq!(ShardLayout::auto(10, 4, 8).shard_len(), 4);
+    }
+
+    #[test]
+    fn ranges_cover_every_item_once_and_are_stable() {
+        let spec = ShardLayout::new(10, 3);
+        let ranges = spec.ranges().collect::<Vec<_>>();
+        assert_eq!(ranges.iter().map(ShardRange::len).sum::<u32>(), 10);
+        assert_eq!(ranges.len(), 4);
+        assert!(spec.range(4).is_none());
+    }
+
+    #[test]
+    fn auto_shards_follows_workers_and_item_count() {
+        let spec = ShardLayout::auto_shards(125, 8);
+        assert_eq!(spec.shard_count(), 8);
+        assert_eq!(spec.shard_len(), 16);
+        assert_eq!(spec.ranges().last().unwrap().end, 125);
+
+        let small = ShardLayout::auto_shards(5, 8);
+        assert_eq!(small.shard_count(), 5);
+        assert_eq!(small.shard_len(), 1);
+
+        let empty = ShardLayout::auto_shards(0, 8);
+        assert_eq!(empty.shard_count(), 0);
+    }
+
+    #[test]
+    fn cursor_and_claimer_distribute_every_range_once() {
+        let cursor = ShardCursor::new(ShardLayout::new(11, 2));
+        let mut claimed = Vec::new();
+        while let Some(range) = cursor.claim() {
+            claimed.push(range.index);
+        }
+        claimed.sort_unstable();
+        assert_eq!(claimed, vec![0, 1, 2, 3, 4, 5]);
+        assert!(cursor.claim().is_none());
+
+        let claimer = ShardClaimer::new(ShardLayout::new(10, 3));
+        assert_eq!(claimer.claim().unwrap().index, 0);
+        claimer.reset(ShardLayout::new(5, 5));
+        let only = claimer.claim().unwrap();
+        assert_eq!((only.index, only.start, only.end), (0, 0, 5));
+        assert!(claimer.claim().is_none());
+    }
+
+    #[test]
+    fn shard_columns_preserve_ordinals_and_parts_validate() {
+        let layout = ShardLayout::new(10, 4);
+        let columns =
+            ShardColumns::partition(layout, [(0, 3, "c"), (4, 1, "b"), (9, 0, "a")]).unwrap();
+        assert_eq!(
+            columns.into_ordered_entries(),
+            vec![(0, "a"), (1, "b"), (3, "c")]
+        );
+        assert!(ShardColumns::<u8>::partition(ShardLayout::new(0, 1), []).is_err());
+
+        let spec = ShardLayout::new(5, 2);
+        let mut shards = ShardParts::new(spec);
+        shards.insert((spec.range(1).unwrap(), "b")).unwrap();
+        shards.insert((spec.range(0).unwrap(), "a")).unwrap();
+        shards.insert((spec.range(2).unwrap(), "c")).unwrap();
+        assert_eq!(shards.finish().unwrap(), vec!["a", "b", "c"]);
+
+        let mut missing = ShardParts::new(spec);
+        missing.insert((spec.range(0).unwrap(), "a")).unwrap();
+        assert_eq!(
+            missing.finish(),
+            Err(ShardLayoutError::Missing { shard: 1 })
+        );
+    }
+
+    #[test]
+    fn range_slices_are_disjoint_and_cover_every_item() {
+        let mut values: Vec<u32> = (0..11).collect();
+        let layout = ShardLayout::new(values.len() as u32, 3);
+        let mut ranges = RangeSlice::split(&mut values, layout);
+        assert_eq!(ranges.len(), 4);
+        for range in &mut ranges {
+            for value in range.as_mut_slice() {
+                *value += 1;
+            }
+        }
+        assert_eq!(values, (1..=11).collect::<Vec<_>>());
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "shardag-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Static DAG compiler, diagnostics, and deterministic dynamic graph lifecycle for shardag"
+
+[dependencies]
+shardag-graph.workspace = true

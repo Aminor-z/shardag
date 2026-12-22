@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/shardag-graph",
+    "crates/shardag-plan",
+    "crates/shardag-exec",
+    "crates/shardag-viz",
+    "crates/shardag",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+shardag-graph = { path = "crates/shardag-graph" }
+shardag-plan = { path = "crates/shardag-plan" }
+shardag-exec = { path = "crates/shardag-exec" }
+shardag-viz = { path = "crates/shardag-viz" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1

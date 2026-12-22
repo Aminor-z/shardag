@@ -1,0 +1,1313 @@
+//! Parallel-efficiency metrics, exact active-task timelines, compute-shard
+//! summaries, and heterogeneous external-device trace statistics for `Profiled`
+//! DAG runs.
+//!
+//! Everything in this module is derived from existing [`TaskTiming`],
+//! [`WorkerSpan`], [`ComputeSpan`], and [`ExternalSpan`] records. No timer or
+//! counter is added to the `Fast` execution path. [`DagParallelStats::from_report`]
+//! and [`DagTimeline::from_report`] return `None` for a `Fast` run (empty
+//! timings), so callers can keep the "statistics disabled" state explicit.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::Duration;
+
+use shardag_exec::{ComputeSpan, ExternalSpan, RunReport, TaskTiming, WorkerPhase, WorkerSpan};
+use shardag_graph::{DeviceClass, TaskId};
+
+/// Per-outer-task summary of `ComputeExecutor` shard spans.
+///
+/// `parent` is the scheduler task id reported by [`ComputeSpan::parent`].
+/// `imbalance` is `longest_shard / mean_shard`; values near 1 mean the task's
+/// internal shards finished together, larger values mean one shard dominated.
+/// `wall` is the union span of all shards belonging to that task.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ComputeParentStats {
+    pub parent: usize,
+    pub spans: usize,
+    pub busy: Duration,
+    pub wall: Duration,
+    pub longest_shard: Duration,
+    pub imbalance: f32,
+}
+
+/// Aggregate compute-shard trace spans by parent task id, busiest first.
+pub fn summarize_compute_trace(spans: &[ComputeSpan]) -> Vec<ComputeParentStats> {
+    struct Acc {
+        spans: usize,
+        busy: Duration,
+        start: Duration,
+        end: Duration,
+        longest: Duration,
+    }
+    let mut by_parent: BTreeMap<usize, Acc> = BTreeMap::new();
+    for span in spans {
+        let Some(parent) = span.parent else {
+            continue;
+        };
+        let duration = span.end.saturating_sub(span.start);
+        let entry = by_parent.entry(parent).or_insert(Acc {
+            spans: 0,
+            busy: Duration::ZERO,
+            start: Duration::MAX,
+            end: Duration::ZERO,
+            longest: Duration::ZERO,
+        });
+        entry.spans += 1;
+        entry.busy = entry.busy.saturating_add(duration);
+        entry.start = entry.start.min(span.start);
+        entry.end = entry.end.max(span.end);
+        entry.longest = entry.longest.max(duration);
+    }
+    let mut stats: Vec<ComputeParentStats> = by_parent
+        .into_iter()
+        .map(|(parent, acc)| {
+            let mean = if acc.spans == 0 {
+                Duration::ZERO
+            } else {
+                acc.busy / acc.spans as u32
+            };
+            ComputeParentStats {
+                parent,
+                spans: acc.spans,
+                busy: acc.busy,
+                wall: acc.end.saturating_sub(acc.start),
+                longest_shard: acc.longest,
+                imbalance: ratio(acc.longest, mean),
+            }
+        })
+        .collect();
+    stats.sort_by(|a, b| b.busy.cmp(&a.busy).then(a.parent.cmp(&b.parent)));
+    stats
+}
+
+/// Per-[`DeviceClass`] breakdown of heterogeneous [`ExternalSpan`] timings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalClassStats {
+    pub class: DeviceClass,
+    pub count: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub queue_wait: Duration,
+    pub device_service: Duration,
+    pub wake_delay: Duration,
+    pub total: Duration,
+}
+
+/// Aggregate heterogeneous external-device trace statistics for one timeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalTraceStats {
+    pub total_spans: usize,
+    pub total_queue_wait: Duration,
+    pub total_device_service: Duration,
+    pub total_wake_delay: Duration,
+    pub total_duration: Duration,
+    pub by_class: Vec<ExternalClassStats>,
+}
+
+/// Decompose one [`ExternalSpan`] into `(queue_wait, device_service, wake_delay, total)`.
+pub(crate) fn external_span_durations(span: &ExternalSpan) -> (Duration, Duration, Duration, Duration) {
+    let (queue_wait, device_service) = match span.started_at {
+        Some(started) => (
+            started.saturating_sub(span.submitted_at),
+            span.completed_at.saturating_sub(started),
+        ),
+        None => (
+            Duration::ZERO,
+            span.completed_at.saturating_sub(span.submitted_at),
+        ),
+    };
+    let wake_delay = span.woken_at.saturating_sub(span.completed_at);
+    let total = span
+        .woken_at
+        .max(span.completed_at)
+        .saturating_sub(span.submitted_at);
+    (queue_wait, device_service, wake_delay, total)
+}
+
+/// Per-worker busy time and utilization for one run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DagWorkerStat {
+    pub worker: usize,
+    pub tasks: u64,
+    pub busy: Duration,
+    pub idle: Duration,
+    pub utilization: f32,
+    /// Longest contiguous gap with no task on this worker, including the
+    /// periods before the first and after the last task of the run.
+    pub longest_idle: Duration,
+    /// Number of gaps longer than zero between active intervals.
+    pub idle_segments: usize,
+}
+
+/// Parallel-efficiency metrics for one `Profiled` DAG run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DagParallelStats {
+    pub workers: usize,
+    pub elapsed: Duration,
+    /// Sum of actual task durations; excludes skipped/pruned/failed branches.
+    pub busy: Duration,
+    /// Longest actual dependency chain duration.
+    pub critical_path: Duration,
+    pub tasks: usize,
+    pub max_concurrency: usize,
+    pub active_workers: usize,
+    /// `busy / elapsed`; average number of concurrently executing tasks.
+    pub mean_concurrency: f32,
+    /// `busy / (workers * elapsed)`; fraction of worker capacity used.
+    pub worker_utilization: f32,
+    /// `critical_path / elapsed`; how close wall time is to the DAG lower bound.
+    pub critical_path_utilization: f32,
+    /// `busy / critical_path`; upper bound on speedup with unlimited workers.
+    pub max_speedup: f32,
+    /// `(busy - critical_path) / ((workers - 1) * critical_path)`, clamped to `0..=1`.
+    pub overlap_ratio: f32,
+    /// Sum of task waits; tasks can wait concurrently, so this is not wall idle.
+    pub total_wait: Duration,
+    pub max_wait: Duration,
+    pub per_worker: Vec<DagWorkerStat>,
+    /// Wall time with zero active tasks (scheduler gap, not worker count).
+    pub idle_time: Duration,
+    /// Longest contiguous zero-active-task interval.
+    pub longest_idle: Duration,
+    /// `idle_time * workers`: worker-time lost because no task was runnable.
+    pub scheduler_idle_capacity: Duration,
+    /// Worker-time lost while at least one task ran but concurrency stayed
+    /// below `workers`; this is the share caused by a serial/narrow chain.
+    pub low_parallelism_capacity: Duration,
+    /// `scheduler_idle_capacity / (workers * elapsed)`.
+    pub scheduler_idle_ratio: f32,
+    /// `low_parallelism_capacity / (workers * elapsed)`.
+    pub low_parallelism_ratio: f32,
+    /// Measured Amdahl serial fraction implied by `speedup = busy / elapsed`:
+    /// `s = (workers / speedup - 1) / (workers - 1)`, clamped to `0..=1`.
+    pub serial_fraction: f32,
+    /// Exact active-task concurrency histogram `(level, duration)`.
+    pub concurrency_histogram: Vec<(usize, Duration)>,
+}
+
+impl DagParallelStats {
+    /// Total time covered by the concurrency histogram; equals the run's
+    /// `elapsed` for a well-formed timeline.
+    pub fn concurrency_histogram_sum(&self) -> Duration {
+        self.concurrency_histogram
+            .iter()
+            .fold(Duration::ZERO, |total, (_, duration)| {
+                total.saturating_add(*duration)
+            })
+    }
+
+    /// Time spent with at most `level` tasks active.
+    pub fn time_at_or_below_concurrency(&self, level: usize) -> Duration {
+        self.concurrency_histogram
+            .iter()
+            .filter(|(current, _)| *current <= level)
+            .fold(Duration::ZERO, |total, (_, duration)| {
+                total.saturating_add(*duration)
+            })
+    }
+
+    /// Build metrics from a `Profiled` report. `Fast` runs have empty timings
+    /// and return `None`.
+    pub fn from_report(report: &RunReport, workers: usize) -> Option<Self> {
+        Self::from_timings(
+            &report.timings,
+            &report.critical_path,
+            report.elapsed,
+            report.max_concurrency,
+            workers,
+        )
+    }
+
+    /// Build metrics from explicit timing records.
+    pub fn from_timings(
+        timings: &[TaskTiming],
+        critical_path: &[TaskId],
+        elapsed: Duration,
+        max_concurrency: usize,
+        workers: usize,
+    ) -> Option<Self> {
+        if timings.is_empty() {
+            return None;
+        }
+        let workers = workers.max(1);
+        let mut busy = Duration::ZERO;
+        let mut total_wait = Duration::ZERO;
+        let mut max_wait = Duration::ZERO;
+        let mut worker_busy = vec![Duration::ZERO; workers];
+        let mut worker_tasks = vec![0u64; workers];
+        let mut worker_intervals: Vec<Vec<(Duration, Duration)>> = vec![Vec::new(); workers];
+
+        for timing in timings {
+            busy = busy.saturating_add(timing.duration);
+            total_wait = total_wait.saturating_add(timing.wait);
+            max_wait = max_wait.max(timing.wait);
+            // Keep the aggregation total even if a hand-built test record has a
+            // worker index out of range, rather than panicking in diagnostics.
+            let worker = timing.worker.min(workers - 1);
+            worker_busy[worker] = worker_busy[worker].saturating_add(timing.duration);
+            worker_tasks[worker] += 1;
+            let end = timing.started_at.saturating_add(timing.duration);
+            if end > timing.started_at {
+                worker_intervals[worker].push((timing.started_at, end));
+            }
+        }
+
+        let active_workers = worker_busy
+            .iter()
+            .filter(|busy| **busy > Duration::ZERO)
+            .count();
+        let per_worker = worker_busy
+            .into_iter()
+            .zip(worker_tasks)
+            .zip(worker_intervals)
+            .enumerate()
+            .map(|(worker, ((busy, tasks), mut intervals))| {
+                let (idle, longest_idle, idle_segments) = idle_gaps(&mut intervals, elapsed);
+                DagWorkerStat {
+                    worker,
+                    tasks,
+                    busy,
+                    idle,
+                    utilization: ratio(busy, elapsed),
+                    longest_idle,
+                    idle_segments,
+                }
+            })
+            .collect();
+
+        let critical_path = critical_path_duration(timings, critical_path);
+        let capacity = mul_duration(elapsed, workers);
+        let mean_concurrency = if elapsed.is_zero() {
+            0.0
+        } else {
+            ratio(busy, elapsed)
+        };
+        let overlap_ratio = if workers <= 1 || critical_path.is_zero() {
+            0.0
+        } else {
+            let extra = busy.saturating_sub(critical_path);
+            let ideal_extra = mul_duration(critical_path, workers - 1);
+            ratio(extra, ideal_extra).clamp(0.0, 1.0)
+        };
+
+        let timeline = DagTimeline::from_timings(timings, elapsed);
+        let idle_time = timeline
+            .as_ref()
+            .map(DagTimeline::idle_time)
+            .unwrap_or_default();
+        let longest_idle = timeline
+            .as_ref()
+            .map(DagTimeline::longest_idle)
+            .unwrap_or_default();
+        let concurrency_histogram = timeline
+            .as_ref()
+            .map(DagTimeline::concurrency_histogram)
+            .unwrap_or_default();
+        let scheduler_idle_capacity = mul_duration(idle_time, workers);
+        let low_parallelism_capacity = capacity
+            .saturating_sub(busy)
+            .saturating_sub(scheduler_idle_capacity);
+        let scheduler_idle_ratio = ratio(scheduler_idle_capacity, capacity).clamp(0.0, 1.0);
+        let low_parallelism_ratio = ratio(low_parallelism_capacity, capacity).clamp(0.0, 1.0);
+        let serial_fraction = serial_fraction(workers, elapsed, busy);
+
+        Some(Self {
+            workers,
+            elapsed,
+            busy,
+            critical_path,
+            tasks: timings.len(),
+            max_concurrency,
+            active_workers,
+            mean_concurrency,
+            worker_utilization: ratio(busy, capacity).clamp(0.0, 1.0),
+            critical_path_utilization: ratio(critical_path, elapsed).clamp(0.0, 1.0),
+            max_speedup: if critical_path.is_zero() {
+                0.0
+            } else {
+                ratio(busy, critical_path)
+            },
+            overlap_ratio,
+            total_wait,
+            max_wait,
+            per_worker,
+            idle_time,
+            longest_idle,
+            scheduler_idle_capacity,
+            low_parallelism_capacity,
+            scheduler_idle_ratio,
+            low_parallelism_ratio,
+            serial_fraction,
+            concurrency_histogram,
+        })
+    }
+}
+
+/// Return `(idle_time, longest_idle, idle_segments)` for one worker lane,
+/// treating intervals as half-open and merging overlaps first.
+fn idle_gaps(
+    intervals: &mut Vec<(Duration, Duration)>,
+    elapsed: Duration,
+) -> (Duration, Duration, usize) {
+    if elapsed.is_zero() {
+        return (Duration::ZERO, Duration::ZERO, 0);
+    }
+    intervals.sort_unstable();
+    let mut idle = Duration::ZERO;
+    let mut longest = Duration::ZERO;
+    let mut segments = 0usize;
+    let mut cursor = Duration::ZERO;
+    for (start, end) in intervals.iter().copied() {
+        let start = start.min(elapsed);
+        let end = end.min(elapsed);
+        if start > cursor {
+            let gap = start.saturating_sub(cursor);
+            if !gap.is_zero() {
+                idle = idle.saturating_add(gap);
+                longest = longest.max(gap);
+                segments += 1;
+            }
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < elapsed {
+        let gap = elapsed.saturating_sub(cursor);
+        if !gap.is_zero() {
+            idle = idle.saturating_add(gap);
+            longest = longest.max(gap);
+            segments += 1;
+        }
+    }
+    (idle, longest, segments)
+}
+
+/// One task's active interval in a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagTimelineTask {
+    pub id: TaskId,
+    /// Filled by [`DagTimeline::from_report_with_names`]; `from_report` leaves
+    /// this `None`.
+    pub name: Option<String>,
+    pub worker: usize,
+    pub start: Duration,
+    pub end: Duration,
+    /// 1-based attempt number for this task id across cooperative yields.
+    pub attempt: u32,
+    /// Total number of timing records for this task id in the run.
+    pub attempts: u32,
+}
+
+/// A maximal interval during which the active-task set is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagTimelineSegment {
+    pub start: Duration,
+    pub end: Duration,
+    /// Sorted by task id.
+    pub active: Vec<TaskId>,
+    /// Sorted and deduplicated worker indices.
+    pub active_workers: Vec<usize>,
+}
+
+/// Instrumentation slop below this threshold is folded away instead of being
+/// painted as an `Unaccounted` interval.
+const TRACE_GAP_EPSILON: Duration = Duration::from_micros(20);
+
+/// Per-worker phase totals derived from [`DagTimeline::worker_spans`].
+///
+/// `unaccounted` is intentionally a first-class phase: it is the part of a
+/// worker lane that current instrumentation cannot explain, not idle time.
+/// Gaps shorter than [`TRACE_GAP_EPSILON`] are ignored by the coverage pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkerTraceWorkerStat {
+    pub worker: usize,
+    pub scheduler: Duration,
+    pub ready_scan: Duration,
+    pub skip_check: Duration,
+    pub claim: Duration,
+    pub dispatch: Duration,
+    pub lock_wait: Duration,
+    pub job_handoff: Duration,
+    pub wake: Duration,
+    pub job_wait: Duration,
+    pub parked: Duration,
+    pub compute: Duration,
+    pub compute_probe: Duration,
+    pub scheduled_out: Duration,
+    pub skip: Duration,
+    pub task: Duration,
+    pub finalize: Duration,
+    pub lease: Duration,
+    pub unaccounted: Duration,
+    pub unaccounted_spans: usize,
+    pub longest_unaccounted: Duration,
+    /// `unaccounted / elapsed` for this worker.
+    pub unaccounted_ratio: f64,
+}
+
+/// Aggregate scheduler trace coverage for one timeline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkerTraceStats {
+    pub elapsed: Duration,
+    pub workers: usize,
+    pub unaccounted: Duration,
+    pub unaccounted_spans: usize,
+    pub unaccounted_ratio: f64,
+    pub per_worker: Vec<WorkerTraceWorkerStat>,
+}
+
+/// Exact active-task timeline reconstructed from task start/end timestamps.
+///
+/// Uses half-open intervals `[start, end)`: a task ending at `t` is not active
+/// at `t`, while a task starting at `t` is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DagTimeline {
+    pub elapsed: Duration,
+    pub tasks: Vec<DagTimelineTask>,
+    pub segments: Vec<DagTimelineSegment>,
+    /// Scheduler-level worker phases captured by the `Profiled` runner.
+    pub worker_spans: Vec<WorkerSpan>,
+    /// Heterogeneous external-device spans captured by the `Profiled` runner.
+    pub external_spans: Vec<ExternalSpan>,
+}
+
+impl DagTimeline {
+    /// Build an ID-only timeline from a `Profiled` report.
+    pub fn from_report(report: &RunReport) -> Option<Self> {
+        Self::from_timings(&report.timings, report.elapsed).map(|timeline| {
+            timeline
+                .with_worker_spans(&report.worker_spans)
+                .with_external_spans(&report.external_spans)
+        })
+    }
+
+    /// Add scheduler phase spans and fill every worker lane from `0..elapsed`.
+    ///
+    /// Sub-[`TRACE_GAP_EPSILON`] holes are timestamp slop and are left blank;
+    /// wider gaps are classified from the surrounding phase and only genuinely
+    /// unexplained scheduler holes remain `Unaccounted`.
+    pub fn with_worker_spans(mut self, worker_spans: &[WorkerSpan]) -> Self {
+        let mut spans = worker_spans.to_vec();
+        for task in &self.tasks {
+            if task.end <= task.start {
+                continue;
+            }
+            spans.push(WorkerSpan {
+                worker: task.worker,
+                phase: WorkerPhase::Task,
+                start: task.start,
+                end: task.end,
+            });
+        }
+        let max_worker = spans.iter().map(|span| span.worker).max().unwrap_or(0);
+        let mut covered: Vec<WorkerSpan> = Vec::with_capacity(spans.len() + max_worker + 1);
+        for worker in 0..=max_worker {
+            let mut intervals: Vec<&WorkerSpan> = spans
+                .iter()
+                .filter(|span| span.worker == worker && span.end > span.start)
+                .collect();
+            intervals.sort_by_key(|span| (span.start, span.end));
+            let mut cursor = Duration::ZERO;
+            let mut last_phase: Option<WorkerPhase> = None;
+            for span in intervals {
+                let gap = span.start.saturating_sub(cursor);
+                if gap > TRACE_GAP_EPSILON {
+                    let phase = match last_phase {
+                        None => WorkerPhase::Parked,
+                        Some(WorkerPhase::Wake) | Some(WorkerPhase::Compute) => {
+                            WorkerPhase::ScheduledOut
+                        }
+                        Some(WorkerPhase::Task) | Some(WorkerPhase::Finalize) => {
+                            WorkerPhase::JobHandoff
+                        }
+                        Some(WorkerPhase::Parked) => WorkerPhase::Parked,
+                        _ => WorkerPhase::Unaccounted,
+                    };
+                    if gap > Duration::ZERO {
+                        covered.push(WorkerSpan {
+                            worker,
+                            phase,
+                            start: cursor,
+                            end: span.start,
+                        });
+                    }
+                }
+                if span.end > cursor {
+                    last_phase = Some(span.phase);
+                    cursor = span.end;
+                } else if span.end == cursor
+                    && !matches!(span.phase, WorkerPhase::Task | WorkerPhase::Scheduler)
+                {
+                    last_phase = Some(span.phase);
+                }
+            }
+            let tail = self.elapsed.saturating_sub(cursor);
+            if tail > TRACE_GAP_EPSILON {
+                let phase = match last_phase {
+                    Some(WorkerPhase::Wake) | Some(WorkerPhase::Compute) => {
+                        WorkerPhase::ScheduledOut
+                    }
+                    Some(WorkerPhase::Parked) | None => WorkerPhase::Parked,
+                    Some(WorkerPhase::JobWait) => WorkerPhase::JobWait,
+                    _ => WorkerPhase::JobHandoff,
+                };
+                if tail > Duration::ZERO {
+                    covered.push(WorkerSpan {
+                        worker,
+                        phase,
+                        start: cursor,
+                        end: self.elapsed,
+                    });
+                }
+            }
+        }
+        covered.extend(spans);
+        covered.sort_by(|a, b| {
+            a.worker
+                .cmp(&b.worker)
+                .then(a.start.cmp(&b.start))
+                .then(a.end.cmp(&b.end))
+        });
+        self.worker_spans = covered;
+        self
+    }
+
+    /// Attach heterogeneous external-device spans to this timeline, extending
+    /// `elapsed` if any span finishes later.
+    pub fn with_external_spans(mut self, spans: &[ExternalSpan]) -> Self {
+        self.external_spans = spans.to_vec();
+        for span in &self.external_spans {
+            self.elapsed = self
+                .elapsed
+                .max(span.submitted_at)
+                .max(span.completed_at)
+                .max(span.woken_at);
+            if let Some(started) = span.started_at {
+                self.elapsed = self.elapsed.max(started);
+            }
+        }
+        self
+    }
+
+    /// Summarize heterogeneous external-device spans grouped by [`DeviceClass`].
+    pub fn external_trace_stats(&self) -> ExternalTraceStats {
+        let mut by_class: BTreeMap<DeviceClass, ExternalClassStats> = BTreeMap::new();
+        let mut stats = ExternalTraceStats::default();
+        for span in &self.external_spans {
+            let (queue_wait, device_service, wake_delay, total) = external_span_durations(span);
+            let entry = by_class.entry(span.class).or_insert(ExternalClassStats {
+                class: span.class,
+                count: 0,
+                succeeded: 0,
+                failed: 0,
+                queue_wait: Duration::ZERO,
+                device_service: Duration::ZERO,
+                wake_delay: Duration::ZERO,
+                total: Duration::ZERO,
+            });
+            entry.count += 1;
+            if span.succeeded {
+                entry.succeeded += 1;
+            } else {
+                entry.failed += 1;
+            }
+            entry.queue_wait = entry.queue_wait.saturating_add(queue_wait);
+            entry.device_service = entry.device_service.saturating_add(device_service);
+            entry.wake_delay = entry.wake_delay.saturating_add(wake_delay);
+            entry.total = entry.total.saturating_add(total);
+
+            stats.total_spans += 1;
+            stats.total_queue_wait = stats.total_queue_wait.saturating_add(queue_wait);
+            stats.total_device_service = stats.total_device_service.saturating_add(device_service);
+            stats.total_wake_delay = stats.total_wake_delay.saturating_add(wake_delay);
+            stats.total_duration = stats.total_duration.saturating_add(total);
+        }
+        stats.by_class = by_class.into_values().collect();
+        stats
+    }
+
+    /// Render this timeline as a 3-lane unified Gantt SVG document.
+    pub fn to_svg(&self, options: &crate::svg::SvgOptions) -> String {
+        crate::svg::render_timeline_svg(self, options)
+    }
+
+    /// Build a timeline and attach task names resolved by `name`.
+    pub fn from_report_with_names<F>(report: &RunReport, mut name: F) -> Option<Self>
+    where
+        F: FnMut(TaskId) -> String,
+    {
+        let mut timeline = Self::from_report(report)?;
+        for task in &mut timeline.tasks {
+            let resolved = name(task.id);
+            task.name = Some(if resolved.is_empty() {
+                format!("task#{}", task.id)
+            } else {
+                resolved
+            });
+        }
+        Some(timeline)
+    }
+
+    /// Build an ID-only timeline from explicit timings.
+    pub fn from_timings(timings: &[TaskTiming], elapsed: Duration) -> Option<Self> {
+        if timings.is_empty() {
+            return None;
+        }
+
+        let mut tasks: Vec<DagTimelineTask> = timings
+            .iter()
+            .map(|timing| {
+                let start = timing.started_at;
+                DagTimelineTask {
+                    id: timing.id,
+                    name: None,
+                    worker: timing.worker,
+                    start,
+                    end: start.saturating_add(timing.duration),
+                    attempt: 1,
+                    attempts: 1,
+                }
+            })
+            .collect();
+        let mut attempts_by_id: HashMap<TaskId, Vec<(Duration, usize)>> = HashMap::new();
+        for (index, task) in tasks.iter().enumerate() {
+            attempts_by_id
+                .entry(task.id)
+                .or_default()
+                .push((task.start, index));
+        }
+        for records in attempts_by_id.values_mut() {
+            records.sort_unstable();
+            let total = records.len() as u32;
+            for (ordinal, &(_, index)) in records.iter().enumerate() {
+                tasks[index].attempt = ordinal as u32 + 1;
+                tasks[index].attempts = total;
+            }
+        }
+        tasks.sort_by_key(|task| task.id);
+
+        let mut events = Vec::with_capacity(tasks.len() * 2);
+        for (index, task) in tasks.iter().enumerate() {
+            if task.end <= task.start {
+                continue;
+            }
+            events.push(Event {
+                at: task.start,
+                is_end: false,
+                task: index,
+            });
+            events.push(Event {
+                at: task.end,
+                is_end: true,
+                task: index,
+            });
+        }
+        events.sort_by(|a, b| {
+            a.at.cmp(&b.at)
+                .then_with(|| b.is_end.cmp(&a.is_end))
+                .then_with(|| tasks[a.task].id.cmp(&tasks[b.task].id))
+        });
+
+        let span = tasks.iter().fold(elapsed, |span, task| span.max(task.end));
+        let mut active = BTreeSet::new();
+        let mut segments = Vec::new();
+        let mut previous = Duration::ZERO;
+        let mut index = 0;
+        while index < events.len() {
+            let at = events[index].at;
+            if at > previous {
+                push_segment(&mut segments, previous, at, &active, &tasks);
+            }
+            let mut next = index;
+            while next < events.len() && events[next].at == at {
+                next += 1;
+            }
+            // End events before start events at one timestamp, matching half-open semantics.
+            for event in &events[index..next] {
+                if event.is_end {
+                    active.remove(&event.task);
+                }
+            }
+            for event in &events[index..next] {
+                if !event.is_end {
+                    active.insert(event.task);
+                }
+            }
+            previous = at;
+            index = next;
+        }
+        if previous < span {
+            push_segment(&mut segments, previous, span, &active, &tasks);
+        }
+
+        Some(Self {
+            elapsed: span,
+            tasks,
+            segments,
+            worker_spans: Vec::new(),
+            external_spans: Vec::new(),
+        })
+    }
+
+    /// Tasks active at `at`. Boundaries are half-open; `at == end` is empty.
+    pub fn active_at(&self, at: Duration) -> &[TaskId] {
+        let index = self.segments.partition_point(|segment| segment.end <= at);
+        self.segments
+            .get(index)
+            .filter(|segment| segment.start <= at && at < segment.end)
+            .map_or(&[], |segment| segment.active.as_slice())
+    }
+
+    /// Workers active at `at`.
+    pub fn active_workers_at(&self, at: Duration) -> &[usize] {
+        let index = self.segments.partition_point(|segment| segment.end <= at);
+        self.segments
+            .get(index)
+            .filter(|segment| segment.start <= at && at < segment.end)
+            .map_or(&[], |segment| segment.active_workers.as_slice())
+    }
+
+    /// Look up a task record by id.
+    pub fn task(&self, id: TaskId) -> Option<&DagTimelineTask> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
+    /// Maximum number of tasks active at once.
+    pub fn max_concurrency(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|segment| segment.active.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Total time in this run during which no task was active.
+    pub fn idle_time(&self) -> Duration {
+        self.segments
+            .iter()
+            .filter(|segment| segment.active.is_empty())
+            .fold(Duration::ZERO, |total, segment| {
+                total.saturating_add(segment.end.saturating_sub(segment.start))
+            })
+    }
+
+    /// Longest contiguous no-task interval in this run.
+    pub fn longest_idle(&self) -> Duration {
+        self.segments
+            .iter()
+            .filter(|segment| segment.active.is_empty())
+            .map(|segment| segment.end.saturating_sub(segment.start))
+            .max()
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Summarize scheduler phase coverage, including `Unaccounted` spans.
+    pub fn worker_trace_stats(&self) -> WorkerTraceStats {
+        let workers = self
+            .tasks
+            .iter()
+            .map(|task| task.worker)
+            .chain(self.worker_spans.iter().map(|span| span.worker))
+            .max()
+            .map(|worker| worker + 1)
+            .unwrap_or(0);
+        let mut per_worker = vec![WorkerTraceWorkerStat::default(); workers];
+        for (worker, stat) in per_worker.iter_mut().enumerate() {
+            stat.worker = worker;
+        }
+        let mut total_unaccounted = Duration::ZERO;
+        let mut total_unaccounted_spans = 0;
+        for span in &self.worker_spans {
+            if span.worker >= workers || span.end <= span.start {
+                continue;
+            }
+            let duration = span.end.saturating_sub(span.start);
+            let stat = &mut per_worker[span.worker];
+            match span.phase {
+                WorkerPhase::Scheduler => stat.scheduler += duration,
+                WorkerPhase::ReadyScan => stat.ready_scan += duration,
+                WorkerPhase::SkipCheck => stat.skip_check += duration,
+                WorkerPhase::Claim => stat.claim += duration,
+                WorkerPhase::Dispatch => stat.dispatch += duration,
+                WorkerPhase::LockWait => stat.lock_wait += duration,
+                WorkerPhase::JobHandoff => stat.job_handoff += duration,
+                WorkerPhase::Wake => stat.wake += duration,
+                WorkerPhase::JobWait => stat.job_wait += duration,
+                WorkerPhase::Parked => stat.parked += duration,
+                WorkerPhase::Compute => stat.compute += duration,
+                WorkerPhase::ComputeProbe => stat.compute_probe += duration,
+                WorkerPhase::ScheduledOut => stat.scheduled_out += duration,
+                WorkerPhase::Skip => stat.skip += duration,
+                WorkerPhase::Task => stat.task += duration,
+                WorkerPhase::Finalize => stat.finalize += duration,
+                WorkerPhase::Lease => stat.lease += duration,
+                WorkerPhase::Unaccounted => {
+                    stat.unaccounted += duration;
+                    stat.unaccounted_spans += 1;
+                    stat.longest_unaccounted = stat.longest_unaccounted.max(duration);
+                    total_unaccounted += duration;
+                    total_unaccounted_spans += 1;
+                }
+            }
+        }
+        let elapsed = self.elapsed;
+        for stat in &mut per_worker {
+            stat.unaccounted_ratio = if elapsed.is_zero() {
+                0.0
+            } else {
+                stat.unaccounted.as_secs_f64() / elapsed.as_secs_f64()
+            };
+        }
+        let capacity = elapsed.mul_f64(workers as f64);
+        WorkerTraceStats {
+            elapsed: self.elapsed,
+            workers,
+            unaccounted: total_unaccounted,
+            unaccounted_spans: total_unaccounted_spans,
+            unaccounted_ratio: if capacity.is_zero() {
+                0.0
+            } else {
+                total_unaccounted.as_secs_f64() / capacity.as_secs_f64()
+            },
+            per_worker,
+        }
+    }
+
+    /// Time spent at each exact concurrency level, sorted by level.
+    pub fn concurrency_histogram(&self) -> Vec<(usize, Duration)> {
+        let mut histogram: Vec<(usize, Duration)> = Vec::new();
+        for segment in &self.segments {
+            let duration = segment.end.saturating_sub(segment.start);
+            if duration.is_zero() {
+                continue;
+            }
+            if let Some(last) = histogram.last_mut()
+                && last.0 == segment.active.len()
+            {
+                last.1 = last.1.saturating_add(duration);
+                continue;
+            }
+            histogram.push((segment.active.len(), duration));
+        }
+        histogram.sort_by_key(|(level, _)| *level);
+        let mut merged: Vec<(usize, Duration)> = Vec::with_capacity(histogram.len());
+        for (level, duration) in histogram {
+            if let Some(last) = merged.last_mut()
+                && last.0 == level
+            {
+                last.1 = last.1.saturating_add(duration);
+                continue;
+            }
+            merged.push((level, duration));
+        }
+        merged
+    }
+
+    /// Human-readable active task names at `at`; unnamed tasks use `"task"`.
+    pub fn active_names_at(&self, at: Duration) -> Vec<&str> {
+        self.active_at(at)
+            .iter()
+            .map(|id| {
+                self.task(*id)
+                    .and_then(|task| task.name.as_deref())
+                    .unwrap_or("task")
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Event {
+    at: Duration,
+    is_end: bool,
+    task: usize,
+}
+
+fn push_segment(
+    segments: &mut Vec<DagTimelineSegment>,
+    start: Duration,
+    end: Duration,
+    active: &BTreeSet<usize>,
+    tasks: &[DagTimelineTask],
+) {
+    if end <= start {
+        return;
+    }
+    let active_ids: Vec<TaskId> = active.iter().map(|index| tasks[*index].id).collect();
+    let mut active_workers: Vec<usize> = active.iter().map(|index| tasks[*index].worker).collect();
+    active_workers.sort_unstable();
+    active_workers.dedup();
+    if let Some(last) = segments.last_mut()
+        && last.end == start
+        && last.active == active_ids
+        && last.active_workers == active_workers
+    {
+        last.end = end;
+        return;
+    }
+    segments.push(DagTimelineSegment {
+        start,
+        end,
+        active: active_ids,
+        active_workers,
+    });
+}
+
+/// One run's compact parallel sample retained by [`DagParallelProfile`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DagParallelSample {
+    pub elapsed: Duration,
+    pub busy: Duration,
+    pub critical_path: Duration,
+    pub tasks: usize,
+    pub max_concurrency: usize,
+    pub worker_utilization: f32,
+    pub critical_path_utilization: f32,
+    pub total_wait: Duration,
+}
+
+impl From<&DagParallelStats> for DagParallelSample {
+    fn from(stats: &DagParallelStats) -> Self {
+        Self {
+            elapsed: stats.elapsed,
+            busy: stats.busy,
+            critical_path: stats.critical_path,
+            tasks: stats.tasks,
+            max_concurrency: stats.max_concurrency,
+            worker_utilization: stats.worker_utilization,
+            critical_path_utilization: stats.critical_path_utilization,
+            total_wait: stats.total_wait,
+        }
+    }
+}
+
+/// Cross-run aggregate of [`DagParallelStats`].
+#[derive(Clone, Debug)]
+pub struct DagParallelProfile {
+    sample_capacity: usize,
+    samples: VecDeque<DagParallelSample>,
+    runs: u64,
+    idle_runs: u64,
+    workers: usize,
+    total_elapsed: Duration,
+    total_busy: Duration,
+    total_critical_path: Duration,
+    total_wait: Duration,
+    total_capacity: Duration,
+    total_idle_time: Duration,
+    total_scheduler_idle_capacity: Duration,
+    total_low_parallelism_capacity: Duration,
+    total_histogram: Vec<Duration>,
+    worker_busy: Vec<Duration>,
+    worker_tasks: Vec<u64>,
+}
+
+impl DagParallelProfile {
+    pub fn new(sample_capacity: usize) -> Self {
+        Self {
+            sample_capacity: sample_capacity.max(1),
+            samples: VecDeque::new(),
+            runs: 0,
+            idle_runs: 0,
+            workers: 1,
+            total_elapsed: Duration::ZERO,
+            total_busy: Duration::ZERO,
+            total_critical_path: Duration::ZERO,
+            total_wait: Duration::ZERO,
+            total_capacity: Duration::ZERO,
+            total_idle_time: Duration::ZERO,
+            total_scheduler_idle_capacity: Duration::ZERO,
+            total_low_parallelism_capacity: Duration::ZERO,
+            total_histogram: Vec::new(),
+            worker_busy: vec![Duration::ZERO],
+            worker_tasks: vec![0],
+        }
+    }
+
+    /// Record one `Profiled` run. A `Fast`/empty run returns `None` and does not
+    /// advance the run count.
+    pub fn record(&mut self, report: &RunReport, workers: usize) -> Option<DagParallelStats> {
+        let stats = DagParallelStats::from_report(report, workers)?;
+        self.record_stats(&stats);
+        Some(stats)
+    }
+
+    /// Record already-computed stats. Useful for deterministic tests.
+    pub fn record_stats(&mut self, stats: &DagParallelStats) {
+        if self.runs == 0 || self.workers != stats.workers {
+            self.workers = stats.workers;
+            self.worker_busy = vec![Duration::ZERO; stats.workers];
+            self.worker_tasks = vec![0; stats.workers];
+            self.samples.clear();
+            self.total_elapsed = Duration::ZERO;
+            self.total_busy = Duration::ZERO;
+            self.total_critical_path = Duration::ZERO;
+            self.total_wait = Duration::ZERO;
+            self.total_capacity = Duration::ZERO;
+            self.total_idle_time = Duration::ZERO;
+            self.total_scheduler_idle_capacity = Duration::ZERO;
+            self.total_low_parallelism_capacity = Duration::ZERO;
+            self.total_histogram.clear();
+            self.runs = 0;
+            self.idle_runs = 0;
+        }
+        self.runs += 1;
+        if stats.tasks == 0 {
+            self.idle_runs += 1;
+        }
+        self.total_elapsed = self.total_elapsed.saturating_add(stats.elapsed);
+        self.total_busy = self.total_busy.saturating_add(stats.busy);
+        self.total_critical_path = self.total_critical_path.saturating_add(stats.critical_path);
+        self.total_wait = self.total_wait.saturating_add(stats.total_wait);
+        self.total_capacity = self
+            .total_capacity
+            .saturating_add(mul_duration(stats.elapsed, stats.workers));
+        self.total_idle_time = self.total_idle_time.saturating_add(stats.idle_time);
+        self.total_scheduler_idle_capacity = self
+            .total_scheduler_idle_capacity
+            .saturating_add(stats.scheduler_idle_capacity);
+        self.total_low_parallelism_capacity = self
+            .total_low_parallelism_capacity
+            .saturating_add(stats.low_parallelism_capacity);
+        for (level, duration) in &stats.concurrency_histogram {
+            if self.total_histogram.len() <= *level {
+                self.total_histogram.resize(level + 1, Duration::ZERO);
+            }
+            self.total_histogram[*level] = self.total_histogram[*level].saturating_add(*duration);
+        }
+        for worker in &stats.per_worker {
+            self.worker_busy[worker.worker] =
+                self.worker_busy[worker.worker].saturating_add(worker.busy);
+            self.worker_tasks[worker.worker] += worker.tasks;
+        }
+        self.samples.push_back(DagParallelSample::from(stats));
+        while self.samples.len() > self.sample_capacity {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn runs(&self) -> u64 {
+        self.runs
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.runs = 0;
+        self.idle_runs = 0;
+        self.total_elapsed = Duration::ZERO;
+        self.total_busy = Duration::ZERO;
+        self.total_critical_path = Duration::ZERO;
+        self.total_wait = Duration::ZERO;
+        self.total_capacity = Duration::ZERO;
+        self.total_idle_time = Duration::ZERO;
+        self.total_scheduler_idle_capacity = Duration::ZERO;
+        self.total_low_parallelism_capacity = Duration::ZERO;
+        self.total_histogram.clear();
+        self.worker_busy.fill(Duration::ZERO);
+        self.worker_tasks.fill(0);
+    }
+
+    pub fn snapshot(&self) -> DagParallelSnapshot {
+        let mut worker_utilization = Vec::with_capacity(self.samples.len());
+        let mut critical_utilization = Vec::with_capacity(self.samples.len());
+        let mut max_concurrency = 0;
+        for sample in &self.samples {
+            worker_utilization.push(sample.worker_utilization);
+            critical_utilization.push(sample.critical_path_utilization);
+            max_concurrency = max_concurrency.max(sample.max_concurrency);
+        }
+        let per_worker = (0..self.workers)
+            .map(|worker| DagWorkerStat {
+                worker,
+                tasks: self.worker_tasks.get(worker).copied().unwrap_or(0),
+                busy: self.worker_busy.get(worker).copied().unwrap_or_default(),
+                idle: self
+                    .total_elapsed
+                    .saturating_sub(self.worker_busy.get(worker).copied().unwrap_or_default()),
+                utilization: ratio(
+                    self.worker_busy.get(worker).copied().unwrap_or_default(),
+                    self.total_elapsed,
+                ),
+                longest_idle: Duration::ZERO,
+                idle_segments: 0,
+            })
+            .collect();
+        DagParallelSnapshot {
+            runs: self.runs,
+            idle_runs: self.idle_runs,
+            workers: self.workers,
+            total_elapsed: self.total_elapsed,
+            total_busy: self.total_busy,
+            total_critical_path: self.total_critical_path,
+            total_wait: self.total_wait,
+            worker_utilization: ratio(self.total_busy, self.total_capacity).clamp(0.0, 1.0),
+            critical_path_utilization: ratio(self.total_critical_path, self.total_elapsed)
+                .clamp(0.0, 1.0),
+            mean_concurrency: ratio(self.total_busy, self.total_elapsed),
+            max_speedup: ratio(self.total_busy, self.total_critical_path),
+            overlap_ratio: if self.workers <= 1 || self.total_critical_path.is_zero() {
+                0.0
+            } else {
+                ratio(
+                    self.total_busy.saturating_sub(self.total_critical_path),
+                    mul_duration(self.total_critical_path, self.workers - 1),
+                )
+                .clamp(0.0, 1.0)
+            },
+            max_concurrency,
+            p50_worker_utilization: percentile_f32(&mut worker_utilization.clone(), 0.50),
+            p99_worker_utilization: percentile_f32(&mut worker_utilization, 0.99),
+            p50_critical_path_utilization: percentile_f32(&mut critical_utilization.clone(), 0.50),
+            p99_critical_path_utilization: percentile_f32(&mut critical_utilization, 0.99),
+            total_idle_time: self.total_idle_time,
+            total_scheduler_idle_capacity: self.total_scheduler_idle_capacity,
+            total_low_parallelism_capacity: self.total_low_parallelism_capacity,
+            scheduler_idle_ratio: ratio(self.total_scheduler_idle_capacity, self.total_capacity)
+                .clamp(0.0, 1.0),
+            low_parallelism_ratio: ratio(self.total_low_parallelism_capacity, self.total_capacity)
+                .clamp(0.0, 1.0),
+            serial_fraction: serial_fraction(self.workers, self.total_elapsed, self.total_busy),
+            concurrency_histogram: self
+                .total_histogram
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, duration)| !duration.is_zero())
+                .collect(),
+            per_worker,
+        }
+    }
+}
+
+/// Cross-run parallel-efficiency summary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DagParallelSnapshot {
+    pub runs: u64,
+    pub idle_runs: u64,
+    pub workers: usize,
+    pub total_elapsed: Duration,
+    pub total_busy: Duration,
+    pub total_critical_path: Duration,
+    pub total_wait: Duration,
+    /// `total_busy / total_capacity`; aggregate ratio, not mean of per-run ratios.
+    pub worker_utilization: f32,
+    pub critical_path_utilization: f32,
+    pub mean_concurrency: f32,
+    pub max_speedup: f32,
+    /// Aggregate `(busy - critical_path) / ((workers - 1) * critical_path)`.
+    pub overlap_ratio: f32,
+    pub max_concurrency: usize,
+    pub p50_worker_utilization: f32,
+    pub p99_worker_utilization: f32,
+    pub p50_critical_path_utilization: f32,
+    pub p99_critical_path_utilization: f32,
+    /// Aggregate wall time with zero active tasks.
+    pub total_idle_time: Duration,
+    /// Aggregate `idle_time * workers`.
+    pub total_scheduler_idle_capacity: Duration,
+    /// Aggregate worker-time lost while concurrency stayed below `workers`.
+    pub total_low_parallelism_capacity: Duration,
+    /// `total_scheduler_idle_capacity / total_capacity`.
+    pub scheduler_idle_ratio: f32,
+    /// `total_low_parallelism_capacity / total_capacity`.
+    pub low_parallelism_ratio: f32,
+    /// Measured Amdahl serial fraction across all recorded runs.
+    pub serial_fraction: f32,
+    /// Summed active-task concurrency histogram over recorded runs.
+    pub concurrency_histogram: Vec<(usize, Duration)>,
+    pub per_worker: Vec<DagWorkerStat>,
+}
+
+fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> Duration {
+    if critical_path.is_empty() {
+        return Duration::ZERO;
+    }
+    let max_id = timings.iter().map(|timing| timing.id).max().unwrap_or(0);
+    let mut durations = vec![Duration::ZERO; max_id + 1];
+    for timing in timings {
+        durations[timing.id] = timing.duration;
+    }
+    critical_path
+        .iter()
+        .filter_map(|id| durations.get(*id).copied())
+        .fold(Duration::ZERO, Duration::saturating_add)
+        .min(timings.iter().fold(Duration::ZERO, |total, timing| {
+            total.saturating_add(timing.duration)
+        }))
+}
+
+fn ratio(value: Duration, total: Duration) -> f32 {
+    if total.is_zero() {
+        0.0
+    } else {
+        (value.as_secs_f64() / total.as_secs_f64()) as f32
+    }
+}
+
+fn serial_fraction(workers: usize, elapsed: Duration, busy: Duration) -> f32 {
+    if workers <= 1 || elapsed.is_zero() {
+        return 0.0;
+    }
+    let speedup = ratio(busy, elapsed);
+    if speedup <= 0.0 {
+        return 1.0;
+    }
+    (((workers as f32 / speedup) - 1.0) / (workers as f32 - 1.0)).clamp(0.0, 1.0)
+}
+
+fn mul_duration(value: Duration, factor: usize) -> Duration {
+    if factor == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = value.as_nanos().saturating_mul(factor as u128);
+    Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+}
+
+fn percentile_f32(values: &mut [f32], percentile: f32) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let index = ((values.len() - 1) as f32 * percentile).round() as usize;
+    values[index.min(values.len() - 1)]
+}
+
+#[cfg(test)]
+mod compute_trace_tests {
+    use super::*;
+
+    fn span(parent: usize, shard: usize, start_ms: u64, end_ms: u64) -> ComputeSpan {
+        ComputeSpan {
+            parent: Some(parent),
+            lane: 0,
+            shard,
+            worker: Some(shard),
+            start: Duration::from_millis(start_ms),
+            end: Duration::from_millis(end_ms),
+        }
+    }
+
+    #[test]
+    fn compute_trace_groups_by_parent_and_reports_imbalance() {
+        let spans = vec![
+            span(3, 0, 0, 4),
+            span(3, 1, 0, 2),
+            span(5, 0, 1, 9),
+            ComputeSpan {
+                parent: None,
+                ..span(0, 0, 0, 100)
+            },
+        ];
+        let stats = summarize_compute_trace(&spans);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].parent, 5);
+        assert_eq!(stats[0].busy, Duration::from_millis(8));
+        assert_eq!(stats[0].wall, Duration::from_millis(8));
+        assert_eq!(stats[0].imbalance, 1.0);
+        assert_eq!(stats[1].parent, 3);
+        assert_eq!(stats[1].spans, 2);
+        assert_eq!(stats[1].busy, Duration::from_millis(6));
+        assert_eq!(stats[1].wall, Duration::from_millis(4));
+        assert_eq!(stats[1].longest_shard, Duration::from_millis(4));
+        assert!((stats[1].imbalance - 4.0 / 3.0).abs() < 0.001);
+    }
+}

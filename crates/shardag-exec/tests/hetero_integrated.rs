@@ -1,0 +1,591 @@
+//! Integrated heterogeneous external-node tests on `DagRunner` (zero sleeps).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use shardag_exec::{
+    DagRunner, ExternalResult, ExternalRouter, ManualExternalBackend, RunError, RunOptions,
+    ThreadedExternalBackend,
+};
+use shardag_graph::{
+    DagBuilder, DeviceClass, ExternalSubmitRequest, TaskError, TaskOutputs, output,
+};
+use shardag_plan::CompiledDag;
+
+#[derive(Default)]
+struct Log {
+    entries: Mutex<Vec<&'static str>>,
+    cv: Condvar,
+}
+
+impl Log {
+    fn push(&self, entry: &'static str) {
+        self.entries.lock().unwrap().push(entry);
+        self.cv.notify_all();
+    }
+
+    fn contains(&self, entry: &str) -> bool {
+        self.entries.lock().unwrap().iter().any(|e| *e == entry)
+    }
+
+    fn wait_for(&self, entry: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.entries.lock().unwrap();
+        while !guard.iter().any(|e| *e == entry) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GpuBuffer {
+    label: String,
+    values: Vec<i32>,
+}
+
+struct LeaseBuffer {
+    payload: u32,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for LeaseBuffer {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// 1. External wait releases CPU worker (`workers = 1`): unrelated CPU branch
+///    runs to completion while the external node is awaiting completion.
+#[test]
+fn external_wait_releases_single_cpu_worker() {
+    let log = Arc::new(Log::default());
+    let mut b = DagBuilder::new();
+
+    let submit_log = Arc::clone(&log);
+    let submit = b.add("cpu.submit", move |_| {
+        submit_log.push("submit");
+        Ok(output(7u32))
+    });
+
+    let gpu = b.add_external(
+        "gpu.wait",
+        DeviceClass::Gpu,
+        &[submit],
+        Arc::new(move |ctx| {
+            let seed = *ctx.get::<u32>(submit)?;
+            Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(seed)))
+        }),
+    );
+
+    let apply_log = Arc::clone(&log);
+    let apply = b.add_with_deps("cpu.apply", &[gpu], move |ctx| {
+        let val = *ctx.get::<u32>(gpu)?;
+        apply_log.push("apply");
+        Ok(output(val + 1))
+    });
+
+    let other_log = Arc::clone(&log);
+    let other = b.add("cpu.other", move |_| {
+        other_log.push("other");
+        Ok(output(99u32))
+    });
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(1).unwrap());
+    runner.attach_external_backend(DeviceClass::Gpu, backend.clone());
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let reqs = backend.wait_for_submissions(1, Duration::from_secs(2));
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].class, DeviceClass::Gpu);
+    assert_eq!(*reqs[0].payload.downcast_ref::<u32>().unwrap(), 7);
+    assert!(log.wait_for("submit", Duration::from_secs(2)));
+    assert!(
+        log.wait_for("other", Duration::from_secs(2)),
+        "single CPU worker must run unrelated ready CPU node while GPU waits"
+    );
+    assert!(!log.contains("apply"));
+
+    assert!(backend.complete(reqs[0].request_id, Ok(output(20u32))));
+    let report = run.join().unwrap().unwrap();
+    assert_eq!(*report.get::<u32>(apply).unwrap(), 21);
+    assert_eq!(*report.get::<u32>(other).unwrap(), 99);
+    assert!(log.contains("apply"));
+}
+
+/// 2. Interleaved chain CPU0 -> GPU1 -> CPU2 -> IO3 -> CPU4 with typed outputs.
+#[test]
+fn interleaved_chain_preserves_typed_outputs() {
+    let mut b = DagBuilder::new();
+    let cpu0 = b.add("cpu0", |_| Ok(output("seed".to_string())));
+    let gpu1 = b.add_external(
+        "gpu1",
+        DeviceClass::Gpu,
+        &[cpu0],
+        Arc::new(move |ctx| {
+            let s = ctx.get::<String>(cpu0)?;
+            Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, s))
+        }),
+    );
+    let cpu2 = b.add_with_deps("cpu2", &[gpu1], move |ctx| {
+        let buf = ctx.get::<GpuBuffer>(gpu1)?;
+        Ok(output(format!("{}:{}", buf.label, buf.values.len())))
+    });
+    let io3 = b.add_external(
+        "io3",
+        DeviceClass::DiskIo,
+        &[cpu2],
+        Arc::new(move |ctx| {
+            let tag = ctx.get::<String>(cpu2)?;
+            Ok(ExternalSubmitRequest::new(DeviceClass::DiskIo, tag))
+        }),
+    );
+    let cpu4 = b.add_with_deps("cpu4", &[io3], move |ctx| {
+        let final_buf = ctx.get::<GpuBuffer>(io3)?;
+        Ok(output(final_buf.as_ref().clone()))
+    });
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let gpu_backend = Arc::new(ManualExternalBackend::new());
+    let io_backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    let mut router = ExternalRouter::new();
+    router.register(DeviceClass::Gpu, gpu_backend.clone());
+    router.register(DeviceClass::DiskIo, io_backend.clone());
+    runner.attach_external_router(Arc::new(router));
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let gpu_reqs = gpu_backend.wait_for_submissions(1, Duration::from_secs(2));
+    assert_eq!(gpu_reqs.len(), 1);
+    assert_eq!(gpu_reqs[0].task, gpu1);
+    assert_eq!(gpu_reqs[0].payload.downcast_ref::<String>().unwrap(), "seed");
+    assert!(gpu_backend.complete(
+        gpu_reqs[0].request_id,
+        Ok(output(GpuBuffer {
+            label: "gpu-out".to_string(),
+            values: vec![1, 2, 3],
+        }))
+    ));
+
+    let io_reqs = io_backend.wait_for_submissions(1, Duration::from_secs(2));
+    assert_eq!(io_reqs.len(), 1);
+    assert_eq!(io_reqs[0].task, io3);
+    assert_eq!(
+        io_reqs[0].payload.downcast_ref::<String>().unwrap(),
+        "gpu-out:3"
+    );
+    assert!(io_backend.complete(
+        io_reqs[0].request_id,
+        Ok(output(GpuBuffer {
+            label: "io-final".to_string(),
+            values: vec![10, 20],
+        }))
+    ));
+
+    let report = run.join().unwrap().unwrap();
+    assert_eq!(
+        *report.get::<GpuBuffer>(cpu4).unwrap(),
+        GpuBuffer {
+            label: "io-final".to_string(),
+            values: vec![10, 20],
+        }
+    );
+}
+
+/// 3. Out-of-order completions produce deterministic outputs.
+#[test]
+fn out_of_order_completions_keep_deterministic_outputs() {
+    let mut b = DagBuilder::new();
+    let a = b.add_external(
+        "a.gpu",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new("A")))),
+    );
+    let c = b.add_external(
+        "c.gpu",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new("C")))),
+    );
+    let join = b.add_with_deps("join", &[a, c], move |ctx| {
+        Ok(output(format!(
+            "{}|{}",
+            ctx.get::<String>(a)?,
+            ctx.get::<String>(c)?
+        )))
+    });
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    runner.attach_external_backend(DeviceClass::Gpu, backend.clone());
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let reqs = backend.wait_for_submissions(2, Duration::from_secs(2));
+    assert_eq!(reqs.len(), 2);
+    let req_a = reqs.iter().find(|r| r.task == a).unwrap();
+    let req_c = reqs.iter().find(|r| r.task == c).unwrap();
+
+    // Complete C before A.
+    assert!(backend.complete(req_c.request_id, Ok(output("second".to_string()))));
+    assert!(backend.complete(req_a.request_id, Ok(output("first".to_string()))));
+
+    let report = run.join().unwrap().unwrap();
+    assert_eq!(&*report.get::<String>(join).unwrap(), "first|second");
+}
+
+/// 4. DeviceClass routing sends Gpu and DiskIo to distinct backends.
+#[test]
+fn device_class_routing_hits_distinct_backends() {
+    let mut b = DagBuilder::new();
+    let gpu = b.add_external(
+        "gpu",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u8)))),
+    );
+    let disk = b.add_external(
+        "disk",
+        DeviceClass::DiskIo,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::DiskIo, Arc::new(2u8)))),
+    );
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let gpu_backend = Arc::new(ManualExternalBackend::new());
+    let disk_backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    runner.attach_external_backend(DeviceClass::Gpu, gpu_backend.clone());
+    runner.attach_external_backend(DeviceClass::DiskIo, disk_backend.clone());
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let gpu_reqs = gpu_backend.wait_for_submissions(1, Duration::from_secs(2));
+    let disk_reqs = disk_backend.wait_for_submissions(1, Duration::from_secs(2));
+    assert_eq!(gpu_reqs.len(), 1);
+    assert_eq!(disk_reqs.len(), 1);
+    assert_eq!(gpu_reqs[0].task, gpu);
+    assert_eq!(disk_reqs[0].task, disk);
+
+    assert!(gpu_backend.complete(gpu_reqs[0].request_id, Ok(output("g".to_string()))));
+    assert!(disk_backend.complete(disk_reqs[0].request_id, Ok(output("d".to_string()))));
+
+    let report = run.join().unwrap().unwrap();
+    assert_eq!(&*report.get::<String>(gpu).unwrap(), "g");
+    assert_eq!(&*report.get::<String>(disk).unwrap(), "d");
+}
+
+/// 5. Stale / mismatched-generation / duplicate completions are safely ignored.
+#[test]
+fn stale_and_duplicate_completions_are_dropped_safely() {
+    let mut b = DagBuilder::new();
+    let ext = b.add_external(
+        "ext",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(0u32)))),
+    );
+    let consumer = b.add_with_deps("consumer", &[ext], move |ctx| {
+        Ok(output(*ctx.get::<u32>(ext)?))
+    });
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(1).unwrap());
+    runner.attach_external_backend(DeviceClass::Gpu, backend.clone());
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let reqs = backend.wait_for_submissions(1, Duration::from_secs(2));
+    let req = &reqs[0];
+
+    // Wrong generation must be dropped (task remains pending).
+    assert!(backend.complete_raw(ExternalResult {
+        request_id: req.request_id,
+        generation: req.generation + 99,
+        outcome: Ok(output(999u32)),
+        started_at: None,
+        completed_at: Instant::now(),
+    }));
+    // Valid completion wins.
+    assert!(backend.complete(req.request_id, Ok(output(42u32))));
+    // Duplicate completion after completion must be silently ignored.
+    assert!(backend.complete_raw(ExternalResult {
+        request_id: req.request_id,
+        generation: req.generation,
+        outcome: Err(TaskError::new("late duplicate failure")),
+        started_at: None,
+        completed_at: Instant::now(),
+    }));
+
+    let report = run.join().unwrap().unwrap();
+    assert_eq!(*report.get::<u32>(consumer).unwrap(), 42);
+}
+
+/// 6. Deadline timeout cancels request and fails with `external_timeout` under
+///    both `AbortRun` and `BranchSkip`.
+#[test]
+fn deadline_timeout_cancels_request_for_abort_and_branch_skip() {
+    // Case A: AbortRun
+    {
+        let mut b = DagBuilder::new();
+        let ext = b.add_external(
+            "slow_gpu",
+            DeviceClass::Gpu,
+            &[],
+            Arc::new(|_| {
+                Ok(
+                    ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32))
+                        .with_deadline(Duration::from_millis(40)),
+                )
+            }),
+        );
+        let compiled = CompiledDag::compile(&b.build().unwrap());
+        let backend = Arc::new(ManualExternalBackend::new());
+        let runner = DagRunner::new(1).unwrap();
+        runner.attach_external_backend(DeviceClass::Gpu, backend.clone());
+
+        let err = runner.run_compiled(&compiled).unwrap_err();
+        match err {
+            RunError::TaskFailed { failure, .. } => {
+                assert_eq!(failure.task(), ext);
+                assert_eq!(failure.code(), Some("external_timeout"));
+            }
+            other => panic!("expected TaskFailed timeout, got {other:?}"),
+        }
+        assert_eq!(backend.cancelled_ids().len(), 1);
+    }
+
+    // Case B: BranchSkip
+    {
+        let mut b = DagBuilder::new();
+        let ext = b.add_external(
+            "slow_gpu",
+            DeviceClass::Gpu,
+            &[],
+            Arc::new(|_| {
+                Ok(
+                    ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32))
+                        .with_deadline(Duration::from_millis(40)),
+                )
+            }),
+        );
+        let downstream = b.add_with_deps("after", &[ext], |_| Ok(output(10u32)));
+        let independent = b.add("independent", |_| Ok(output(77u32)));
+
+        let compiled = CompiledDag::compile(&b.build().unwrap());
+        let backend = Arc::new(ManualExternalBackend::new());
+        let runner = DagRunner::new(1).unwrap();
+        runner.attach_external_backend(DeviceClass::Gpu, backend.clone());
+
+        let report = runner
+            .run_compiled_with(&compiled, RunOptions::branch_skip())
+            .unwrap();
+        assert_eq!(report.failures().len(), 1);
+        assert_eq!(report.failures()[0].task(), ext);
+        assert_eq!(report.failures()[0].code(), Some("external_timeout"));
+        assert!(report.skipped().iter().any(|s| s.id == downstream));
+        assert_eq!(*report.get::<u32>(independent).unwrap(), 77);
+        assert_eq!(backend.cancelled_ids().len(), 1);
+    }
+}
+
+/// 7. Immediate submit error propagates cleanly without deadlock.
+#[test]
+fn immediate_submit_error_propagates_without_deadlock() {
+    let mut b = DagBuilder::new();
+    let ext = b.add_external(
+        "gpu",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32)))),
+    );
+    b.add_with_deps("after", &[ext], |_| Ok(output(2u32)));
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    backend.set_reject_submit(Some("queue saturated".to_string()));
+    let runner = DagRunner::new(1).unwrap();
+    runner.attach_external_backend(DeviceClass::Gpu, backend);
+
+    let err = runner.run_compiled(&compiled).unwrap_err();
+    match err {
+        RunError::TaskFailed { failure, .. } => {
+            assert_eq!(failure.task(), ext);
+            assert!(failure.message().contains("queue saturated"));
+        }
+        other => panic!("expected TaskFailed, got {other:?}"),
+    }
+}
+
+/// 8. `AbortRun` cancels other in-flight external requests and returns promptly.
+#[test]
+fn abort_run_cancels_other_in_flight_external_requests() {
+    let mut b = DagBuilder::new();
+    let e1 = b.add_external(
+        "ext1",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32)))),
+    );
+    let e2 = b.add_external(
+        "ext2",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(2u32)))),
+    );
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    runner.attach_external_backend(DeviceClass::Gpu, backend.clone());
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let reqs = backend.wait_for_submissions(2, Duration::from_secs(2));
+    assert_eq!(reqs.len(), 2);
+    let req1 = reqs.iter().find(|r| r.task == e1).unwrap();
+    let req2 = reqs.iter().find(|r| r.task == e2).unwrap();
+
+    // Failing e1 must cancel e2 and finish without waiting for e2.
+    assert!(backend.complete(req1.request_id, Err(TaskError::new("gpu lost"))));
+
+    let err = run.join().unwrap().unwrap_err();
+    match err {
+        RunError::TaskFailed { failure, .. } => {
+            assert_eq!(failure.task(), e1);
+            assert!(failure.message().contains("gpu lost"));
+        }
+        other => panic!("expected TaskFailed, got {other:?}"),
+    }
+    assert!(backend.cancelled_ids().contains(&req2.request_id));
+}
+
+/// 9. `ThreadedExternalBackend` end-to-end run in `Profiled` mode records
+///    `ExternalSpan`s and `TaskTiming`s.
+#[test]
+fn threaded_external_backend_records_profiled_spans_and_timings() {
+    let mut b = DagBuilder::new();
+    let cpu0 = b.add("cpu0", |_| Ok(output(12u32)));
+    let gpu = b.add_external(
+        "gpu.compute",
+        DeviceClass::Gpu,
+        &[cpu0],
+        Arc::new(move |ctx| {
+            let v = *ctx.get::<u32>(cpu0)?;
+            Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(v)))
+        }),
+    );
+    let cpu1 = b.add_with_deps("cpu1", &[gpu], move |ctx| {
+        Ok(output(*ctx.get::<u32>(gpu)? + 3))
+    });
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(
+        ThreadedExternalBackend::new(2, 8, |req| {
+            let input = *req.payload.downcast_ref::<u32>().unwrap();
+            Ok(TaskOutputs::single(input * 4))
+        })
+        .unwrap(),
+    );
+
+    let runner = DagRunner::profiled(2).unwrap();
+    runner.attach_external_backend(DeviceClass::Gpu, backend);
+
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(*report.get::<u32>(cpu1).unwrap(), 51);
+    assert_eq!(report.external_spans().len(), 1);
+    let span = &report.external_spans()[0];
+    assert_eq!(span.task, gpu);
+    assert_eq!(span.class, DeviceClass::Gpu);
+    assert!(span.succeeded);
+    assert!(span.started_at.is_some());
+    assert!(span.completed_at >= span.submitted_at);
+    assert!(span.woken_at >= span.completed_at);
+    assert!(report.timings().iter().any(|t| t.id == gpu));
+    assert!(!report.critical_path().is_empty());
+}
+
+/// 10. Refcounted buffer lease outputs are dropped right after their last consumer.
+#[test]
+fn external_buffer_lease_drops_on_last_consumer() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let drops_for_backend = Arc::clone(&drops);
+
+    let mut b = DagBuilder::new();
+    let gpu = b.add_external(
+        "gpu.alloc",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(7u32)))),
+    );
+    let c1 = b.add_with_deps("c1", &[gpu], move |ctx| {
+        Ok(output(ctx.get::<LeaseBuffer>(gpu)?.payload + 1))
+    });
+    let c2 = b.add_with_deps("c2", &[gpu], move |ctx| {
+        Ok(output(ctx.get::<LeaseBuffer>(gpu)?.payload + 2))
+    });
+    let join = b.add_with_deps("join", &[c1, c2], move |ctx| {
+        Ok(output(*ctx.get::<u32>(c1)? + *ctx.get::<u32>(c2)?))
+    });
+
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(
+        ThreadedExternalBackend::new(1, 4, move |req| {
+            let v = *req.payload.downcast_ref::<u32>().unwrap();
+            Ok(output(LeaseBuffer {
+                payload: v,
+                drops: Arc::clone(&drops_for_backend),
+            }))
+        })
+        .unwrap(),
+    );
+
+    let runner = DagRunner::new(2).unwrap();
+    runner.attach_external_backend(DeviceClass::Gpu, backend);
+
+    let report = runner.run_compiled(&compiled).unwrap();
+    assert_eq!(*report.get::<u32>(join).unwrap(), 17);
+    assert!(!report.contains(gpu));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}

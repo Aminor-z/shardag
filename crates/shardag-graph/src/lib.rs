@@ -1,0 +1,36 @@
+//! Layer 1 (`shardag-graph`): pure-`std` DAG primitives, task contracts,
+//! heterogeneous external-node descriptors, static/dynamic events,
+//! deterministic sharding, stage planning, registry, and module composition.
+
+pub mod events;
+pub mod graph;
+pub mod modules;
+pub mod registry;
+pub mod shard;
+pub mod stage;
+pub mod task;
+
+pub use events::{EventBus, EventBusError, EventStore, SymbolHandle};
+pub use graph::{
+    Dag, DagBuilder, DagPruneReason, EventEmit, EventJoin, EventMode, GraphError, RangedScope,
+    TaskAccess, TaskPhase, WriteScope,
+};
+pub use modules::{DagModules, ModuleInfo, ModuleRegistry};
+pub use registry::{
+    DagRegistry, DagTaskGroup, DataBundle, DataBundleView, DataHandle, DataInput, DataKey,
+    DataShard, RegistryError, ShardTaskGroup,
+};
+pub use shard::{
+    DEFAULT_SHARD_TASKS, RangePlan, RangeSlice, SHARD_ITEMS_PER_WORKER, ShardClaimer, ShardColumns,
+    ShardColumnsView, ShardCursor, ShardLayout, ShardLayoutError, ShardPart, ShardParts,
+    ShardRange, ShardView, Sharded,
+};
+pub use stage::{ItemCost, ParallelPlan, StageAccess, StageLoad, StagePolicy};
+pub use task::{
+    DEFAULT_OUTPUT, DagTask, DeviceClass, ExecKind, ExternalPayload, ExternalPrepareFn,
+    ExternalSubmitRequest, ExternalTask, Output, OutputHandle, OutputId, OutputKey, OutputLayout,
+    OutputLiveness, OutputSlot, OutputStore, PruneReason, ResourceId, SkipPolicy, TaskContext,
+    TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputParts, TaskOutputs,
+    TaskRegistration, TaskResult, local_dispatch_active, named_output, output,
+    set_local_dispatch_active, validate_and_record_outputs, validate_task_outputs,
+};

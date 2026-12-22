@@ -1,0 +1,22 @@
+[package]
+name = "shardag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sharded, deterministic, heterogeneous DAG execution engine with built-in profiling and Gantt SVG visualization"
+
+[features]
+default = ["viz"]
+viz = ["dep:shardag-viz"]
+test-hooks = ["shardag-exec/test-hooks"]
+
+[dependencies]
+shardag-graph.workspace = true
+shardag-plan.workspace = true
+shardag-exec.workspace = true
+shardag-viz = { workspace = true, optional = true }
+
+[[example]]
+name = "hetero_gantt"
+required-features = ["viz"]

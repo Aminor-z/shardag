@@ -1,0 +1,15 @@
+[package]
+name = "shardag-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unified CPU, data-plane compute, and heterogeneous external DAG execution engine for shardag"
+
+[features]
+default = []
+test-hooks = []
+
+[dependencies]
+shardag-graph.workspace = true
+shardag-plan.workspace = true
