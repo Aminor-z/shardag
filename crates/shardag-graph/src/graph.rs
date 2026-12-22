@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::events::EventTopic;
 use crate::task::{
     ClosureTask, ContinuationTask, DEFAULT_OUTPUT, DagTask, DeviceClass, ExternalPrepareFn,
-    OutcomeTask, OutputHandle, OutputId, PruneReason, SkipPolicy, TaskContext, TaskContinuation,
-    TaskError, TaskId, TaskOutputs, TaskRegistration, TaskResult,
+    OutcomeTask, OutputHandle, OutputId, PruneReason, ResourceLock, ScopeName, SkipPolicy,
+    TaskContext, TaskContinuation, TaskError, TaskId, TaskOutputs, TaskRegistration, TaskResult,
 };
 
 /// Event join completion semantics.
@@ -474,7 +475,7 @@ impl Dag {
     }
 
     pub fn task(&self, id: TaskId) -> &Arc<dyn DagTask> {
-        &self.tasks[id]
+        &self.tasks[id.index()]
     }
 
     pub fn tasks(&self) -> &[Arc<dyn DagTask>] {
@@ -490,7 +491,7 @@ impl Dag {
     }
 
     pub fn dependencies(&self, id: TaskId) -> &[TaskId] {
-        &self.deps[id]
+        &self.deps[id.index()]
     }
 
     pub fn all_deps(&self) -> &[Vec<TaskId>] {
@@ -498,7 +499,7 @@ impl Dag {
     }
 
     pub fn dependency_outputs(&self, id: TaskId) -> &[(TaskId, String)] {
-        &self.dep_outputs[id]
+        &self.dep_outputs[id.index()]
     }
 
     pub fn all_dep_outputs(&self) -> &[Vec<(TaskId, String)>] {
@@ -546,12 +547,12 @@ impl Dag {
     }
 
     pub fn name(&self, id: TaskId) -> &str {
-        self.tasks[id].name()
+        self.tasks[id.index()].name()
     }
 
     /// Stable task key used for logs, diagnostics, and deterministic ordering.
     pub fn task_key(&self, id: TaskId) -> &str {
-        &self.task_keys[id]
+        &self.task_keys[id.index()]
     }
 
     pub fn task_keys(&self) -> &[String] {
@@ -559,7 +560,7 @@ impl Dag {
     }
 
     pub fn task_phase(&self, id: TaskId) -> Option<TaskPhase> {
-        self.task_phases[id]
+        self.task_phases[id.index()]
     }
 
     pub fn task_phases(&self) -> &[Option<TaskPhase>] {
@@ -575,7 +576,7 @@ impl Dag {
     }
 
     pub fn writes(&self, id: TaskId) -> &[WriteScope] {
-        &self.writes[id]
+        &self.writes[id.index()]
     }
 
     pub fn all_writes(&self) -> &[Vec<WriteScope>] {
@@ -583,7 +584,7 @@ impl Dag {
     }
 
     pub fn reads(&self, id: TaskId) -> &[String] {
-        &self.reads[id]
+        &self.reads[id.index()]
     }
 
     pub fn all_reads(&self) -> &[Vec<String>] {
@@ -591,7 +592,7 @@ impl Dag {
     }
 
     pub fn range_writes(&self, id: TaskId) -> &[RangedScope] {
-        &self.range_writes[id]
+        &self.range_writes[id.index()]
     }
 
     pub fn all_range_writes(&self) -> &[Vec<RangedScope>] {
@@ -599,7 +600,7 @@ impl Dag {
     }
 
     pub fn range_reads(&self, id: TaskId) -> &[RangedScope] {
-        &self.range_reads[id]
+        &self.range_reads[id.index()]
     }
 
     pub fn all_range_reads(&self) -> &[Vec<RangedScope>] {
@@ -656,7 +657,7 @@ impl Dag {
 
     /// Debug helper: resolve an [`OutputId`] back to its registration name.
     pub fn output_name(&self, id: OutputId) -> Option<&str> {
-        self.id_names.get(id as usize).map(String::as_str)
+        self.id_names.get(id.index()).map(String::as_str)
     }
 }
 
@@ -731,7 +732,7 @@ impl DagBuilder {
     }
 
     pub fn task_key(&self, task: TaskId) -> Option<&str> {
-        self.task_keys.get(task).map(String::as_str)
+        self.task_keys.get(task.index()).map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
@@ -769,6 +770,20 @@ impl DagBuilder {
     {
         let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
         self.add_with_output_deps(name, &outputs, resources, f)
+    }
+
+    pub fn add_with_locks<F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        locks: &[ResourceLock],
+        f: F,
+    ) -> TaskId
+    where
+        F: Fn(&TaskContext) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
+    {
+        let names: Vec<&str> = locks.iter().map(|lock| lock.as_str()).collect();
+        self.add_with_resources(name, deps, &names, f)
     }
 
     pub fn add_with_output_deps<F>(
@@ -921,7 +936,7 @@ impl DagBuilder {
     ) -> TaskId {
         let name = self.qualify(name);
         let name = name.as_str();
-        let id = self.tasks.len();
+        let id = TaskId::new(self.tasks.len());
         let default_id = self.alloc_output(&format!("{name}.{DEFAULT_OUTPUT}"));
         let mut dep_ids = Vec::new();
         let mut requirements: Vec<(TaskId, String)> = Vec::new();
@@ -972,8 +987,8 @@ impl DagBuilder {
             return OutputId::MAX;
         }
         let id = self.next_output_id;
-        match self.next_output_id.checked_add(1) {
-            Some(next) => self.next_output_id = next,
+        match self.next_output_id.raw().checked_add(1) {
+            Some(next) => self.next_output_id = OutputId::from_u32(next),
             None => self.output_capacity_exceeded = true,
         }
         self.id_names.push(debug_name.to_string());
@@ -994,7 +1009,7 @@ impl DagBuilder {
     {
         let name = self.qualify(name);
         let name = name.as_str();
-        let id = self.tasks.len();
+        let id = TaskId::new(self.tasks.len());
         let default_id = self.alloc_output(&format!("{name}.{DEFAULT_OUTPUT}"));
         let mut handles = Vec::with_capacity(outputs.len());
         let mut output_ids = Vec::with_capacity(outputs.len());
@@ -1124,9 +1139,9 @@ impl DagBuilder {
         let mut out_names: Vec<String> = outputs.iter().map(|s| s.to_string()).collect();
         out_names.sort();
         out_names.dedup();
-        self.resource_inputs[id] = in_names;
-        self.declared_outputs[id] = out_names.clone();
-        self.output_names[id] = out_names;
+        self.resource_inputs[id.index()] = in_names;
+        self.declared_outputs[id.index()] = out_names.clone();
+        self.output_names[id.index()] = out_names;
         id
     }
 
@@ -1139,27 +1154,27 @@ impl DagBuilder {
     }
 
     pub fn add_output_dependency(&mut self, task: TaskId, dependency: TaskId, output: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        if dependency >= self.tasks.len() {
+        if dependency.index() >= self.tasks.len() {
             self.invalid_dependency = Some((task, dependency));
             return;
         }
-        if !self.deps[task].contains(&dependency) {
-            self.deps[task].push(dependency);
+        if !self.deps[task.index()].contains(&dependency) {
+            self.deps[task.index()].push(dependency);
         }
         let req = (dependency, output.to_string());
-        if self.dep_outputs[task].contains(&req) {
+        if self.dep_outputs[task.index()].contains(&req) {
             self.duplicate = Some((task, dependency));
         } else {
-            self.dep_outputs[task].push(req);
+            self.dep_outputs[task.index()].push(req);
         }
     }
 
     pub fn retain_output(&mut self, task: TaskId, output: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
@@ -1175,19 +1190,22 @@ impl DagBuilder {
     }
 
     pub fn tag_task(&mut self, task: TaskId, tags: &[&str]) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
         for tag in tags {
-            if !self.task_tags[task].iter().any(|existing| existing == tag) {
-                self.task_tags[task].push(tag.to_string());
+            if !self.task_tags[task.index()]
+                .iter()
+                .any(|existing| existing == tag)
+            {
+                self.task_tags[task.index()].push(tag.to_string());
             }
         }
     }
 
     pub fn tag_output(&mut self, task: TaskId, output: &str, tags: &[&str]) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
@@ -1198,28 +1216,28 @@ impl DagBuilder {
     }
 
     pub fn after_task_tag(&mut self, task: TaskId, tag: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        if !self.after_task_tags[task]
+        if !self.after_task_tags[task.index()]
             .iter()
             .any(|existing| existing == tag)
         {
-            self.after_task_tags[task].push(tag.to_string());
+            self.after_task_tags[task.index()].push(tag.to_string());
         }
     }
 
     pub fn join_output_tag(&mut self, task: TaskId, tag: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        if !self.join_output_tags[task]
+        if !self.join_output_tags[task.index()]
             .iter()
             .any(|existing| existing == tag)
         {
-            self.join_output_tags[task].push(tag.to_string());
+            self.join_output_tags[task.index()].push(tag.to_string());
         }
     }
 
@@ -1228,70 +1246,81 @@ impl DagBuilder {
     }
 
     pub fn set_priority(&mut self, task: TaskId, priority: u8) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        self.priorities[task] = priority;
-        self.priority_explicit[task] = true;
+        self.priorities[task.index()] = priority;
+        self.priority_explicit[task.index()] = true;
     }
 
     pub fn set_skip_policy(&mut self, task: TaskId, policy: SkipPolicy) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        self.skip[task] = Some(policy);
+        self.skip[task.index()] = Some(policy);
     }
 
     pub fn set_phase(&mut self, task: TaskId, phase: TaskPhase) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        self.task_phases[task] = Some(phase);
+        self.task_phases[task.index()] = Some(phase);
     }
 
     pub fn declare_write(&mut self, task: TaskId, scope: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
         let scope = WriteScope::new(scope);
-        if !self.writes[task].contains(&scope) {
-            self.writes[task].push(scope);
+        if !self.writes[task.index()].contains(&scope) {
+            self.writes[task.index()].push(scope);
         }
+    }
+
+    pub fn declare_write_scope(&mut self, task: TaskId, scope: ScopeName) {
+        self.declare_write(task, scope.as_str());
     }
 
     pub fn declare_read(&mut self, task: TaskId, scope: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
-        if !self.reads[task].iter().any(|existing| existing == scope) {
-            self.reads[task].push(scope.to_string());
+        if !self.reads[task.index()]
+            .iter()
+            .any(|existing| existing == scope)
+        {
+            self.reads[task.index()].push(scope.to_string());
         }
     }
 
+    pub fn declare_read_scope(&mut self, task: TaskId, scope: ScopeName) {
+        self.declare_read(task, scope.as_str());
+    }
+
     pub fn declare_write_range(&mut self, task: TaskId, scope: &str, start: u32, end: u32) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
         let range = RangedScope::new(scope, start, end);
-        if !self.range_writes[task].contains(&range) {
-            self.range_writes[task].push(range);
+        if !self.range_writes[task.index()].contains(&range) {
+            self.range_writes[task.index()].push(range);
         }
     }
 
     pub fn declare_read_range(&mut self, task: TaskId, scope: &str, start: u32, end: u32) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
         let range = RangedScope::new(scope, start, end);
-        if !self.range_reads[task].contains(&range) {
-            self.range_reads[task].push(range);
+        if !self.range_reads[task.index()].contains(&range) {
+            self.range_reads[task.index()].push(range);
         }
     }
 
@@ -1306,7 +1335,7 @@ impl DagBuilder {
     }
 
     pub fn emit_event(&mut self, task: TaskId, event: &str, key: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
@@ -1314,16 +1343,20 @@ impl DagBuilder {
             event: event.to_string(),
             key: key.to_string(),
         };
-        if !self.event_emits[task].contains(&emit) {
-            self.event_emits[task].push(emit);
+        if !self.event_emits[task.index()].contains(&emit) {
+            self.event_emits[task.index()].push(emit);
         }
         self.event_modes
             .entry(event.to_string())
             .or_insert(EventMode::AllProducers);
     }
 
+    pub fn emit_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
+        self.emit_event(task, topic.event(), topic.key());
+    }
+
     pub fn join_event(&mut self, task: TaskId, event: &str, key: &str) {
-        if task >= self.tasks.len() {
+        if task.index() >= self.tasks.len() {
             self.invalid_task = Some(task);
             return;
         }
@@ -1331,12 +1364,16 @@ impl DagBuilder {
             event: event.to_string(),
             key: key.to_string(),
         };
-        if !self.event_joins[task].contains(&join) {
-            self.event_joins[task].push(join);
+        if !self.event_joins[task.index()].contains(&join) {
+            self.event_joins[task.index()].push(join);
         }
         self.event_modes
             .entry(event.to_string())
             .or_insert(EventMode::AllProducers);
+    }
+
+    pub fn join_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
+        self.join_event(task, topic.event(), topic.key());
     }
 
     pub fn use_pipes(&mut self, enabled: bool) {
@@ -1402,7 +1439,8 @@ impl DagBuilder {
 
         // Resource producers: each resource may have at most one producer.
         let mut producers: HashMap<&str, TaskId> = HashMap::new();
-        for (task, outputs) in declared_outputs.iter().enumerate() {
+        for (task_idx, outputs) in declared_outputs.iter().enumerate() {
+            let task = TaskId::new(task_idx);
             for output in outputs {
                 if let Some(first) = producers.insert(output.as_str(), task) {
                     return Err(GraphError::DuplicateProducer {
@@ -1415,11 +1453,12 @@ impl DagBuilder {
         }
 
         // Resource inputs -> producer dependency edges.
-        for (task, inputs) in resource_inputs.iter().enumerate() {
+        for (task_idx, inputs) in resource_inputs.iter().enumerate() {
             if inputs.is_empty() {
                 continue;
             }
-            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+            let task = TaskId::new(task_idx);
+            let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
             for resource in inputs {
                 match producers.get(resource.as_str()) {
                     Some(&producer) => {
@@ -1429,15 +1468,15 @@ impl DagBuilder {
                                 resource: resource.clone(),
                             });
                         }
-                        if dep_stamp[producer] != mark {
-                            dep_stamp[producer] = mark;
-                            deps[task].push(producer);
+                        if dep_stamp[producer.index()] != mark {
+                            dep_stamp[producer.index()] = mark;
+                            deps[task_idx].push(producer);
                         }
-                        if !dep_outputs[task]
+                        if !dep_outputs[task_idx]
                             .iter()
                             .any(|(p, r)| *p == producer && r == resource)
                         {
-                            dep_outputs[task].push((producer, resource.clone()));
+                            dep_outputs[task_idx].push((producer, resource.clone()));
                         }
                     }
                     None if external_inputs.contains(resource) => {}
@@ -1453,16 +1492,18 @@ impl DagBuilder {
 
         // Task tag joins.
         let mut task_tag_members: HashMap<&str, Vec<TaskId>> = HashMap::new();
-        for (task, tags) in task_tags.iter().enumerate() {
+        for (task_idx, tags) in task_tags.iter().enumerate() {
+            let task = TaskId::new(task_idx);
             for tag in tags {
                 task_tag_members.entry(tag.as_str()).or_default().push(task);
             }
         }
-        for (task, tags) in after_task_tags.iter().enumerate() {
+        for (task_idx, tags) in after_task_tags.iter().enumerate() {
             if tags.is_empty() {
                 continue;
             }
-            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+            let task = TaskId::new(task_idx);
+            let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
             for tag in tags {
                 let members =
                     task_tag_members
@@ -1472,9 +1513,9 @@ impl DagBuilder {
                             tag: tag.clone(),
                         })?;
                 for &member in members {
-                    if member != task && dep_stamp[member] != mark {
-                        dep_stamp[member] = mark;
-                        deps[task].push(member);
+                    if member != task && dep_stamp[member.index()] != mark {
+                        dep_stamp[member.index()] = mark;
+                        deps[task_idx].push(member);
                     }
                 }
             }
@@ -1498,11 +1539,12 @@ impl DagBuilder {
                 .or_default()
                 .push((*task, output.as_str()));
         }
-        for (task, tags) in join_output_tags.iter().enumerate() {
+        for (task_idx, tags) in join_output_tags.iter().enumerate() {
             if tags.is_empty() {
                 continue;
             }
-            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+            let task = TaskId::new(task_idx);
+            let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
             for tag in tags {
                 let members = output_tag_members.get(tag.as_str()).ok_or_else(|| {
                     GraphError::UnknownOutputTag {
@@ -1510,9 +1552,9 @@ impl DagBuilder {
                         tag: tag.clone(),
                     }
                 })?;
-                let use_out_set = dep_outputs[task].len() + members.len() > 8;
+                let use_out_set = dep_outputs[task_idx].len() + members.len() > 8;
                 let mut out_seen: HashSet<(TaskId, &str)> = if use_out_set {
-                    dep_outputs[task]
+                    dep_outputs[task_idx]
                         .iter()
                         .map(|(p, o)| (*p, o.as_str()))
                         .collect()
@@ -1524,14 +1566,14 @@ impl DagBuilder {
                     if producer == task {
                         continue;
                     }
-                    if dep_stamp[producer] != mark {
-                        dep_stamp[producer] = mark;
-                        deps[task].push(producer);
+                    if dep_stamp[producer.index()] != mark {
+                        dep_stamp[producer.index()] = mark;
+                        deps[task_idx].push(producer);
                     }
                     let missing = if use_out_set {
                         out_seen.insert((producer, output))
                     } else {
-                        !dep_outputs[task]
+                        !dep_outputs[task_idx]
                             .iter()
                             .any(|(p, o)| *p == producer && o == output)
                             && !extra_outputs.contains(&(producer, output))
@@ -1542,14 +1584,15 @@ impl DagBuilder {
                 }
                 drop(out_seen);
                 for (producer, output) in extra_outputs {
-                    dep_outputs[task].push((producer, output.to_string()));
+                    dep_outputs[task_idx].push((producer, output.to_string()));
                 }
             }
         }
 
         // Static event edges.
         let mut event_producers: HashMap<(&str, &str), Vec<TaskId>> = HashMap::new();
-        for (task, emits) in event_emits.iter().enumerate() {
+        for (task_idx, emits) in event_emits.iter().enumerate() {
+            let task = TaskId::new(task_idx);
             for emit in emits {
                 let list = event_producers
                     .entry((emit.event.as_str(), emit.key.as_str()))
@@ -1559,11 +1602,12 @@ impl DagBuilder {
                 }
             }
         }
-        for (task, joins) in event_joins.iter().enumerate() {
+        for (task_idx, joins) in event_joins.iter().enumerate() {
             if joins.is_empty() {
                 continue;
             }
-            let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+            let task = TaskId::new(task_idx);
+            let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
             for join in joins {
                 let members = event_producers
                     .get(&(join.event.as_str(), join.key.as_str()))
@@ -1573,9 +1617,9 @@ impl DagBuilder {
                         key: join.key.clone(),
                     })?;
                 for &producer in members {
-                    if producer != task && dep_stamp[producer] != mark {
-                        dep_stamp[producer] = mark;
-                        deps[task].push(producer);
+                    if producer != task && dep_stamp[producer.index()] != mark {
+                        dep_stamp[producer.index()] = mark;
+                        deps[task_idx].push(producer);
                     }
                 }
             }
@@ -1584,7 +1628,8 @@ impl DagBuilder {
         // Pipe: order same-resource tasks by (priority desc, task_key asc).
         if pipe_resources {
             let mut resource_users: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
-            for (task, task_resources) in resources.iter().enumerate() {
+            for (task_idx, task_resources) in resources.iter().enumerate() {
+                let task = TaskId::new(task_idx);
                 for resource in task_resources {
                     resource_users
                         .entry(resource.as_str())
@@ -1594,14 +1639,14 @@ impl DagBuilder {
             }
             for mut users in resource_users.into_values() {
                 users.sort_by(|&a, &b| {
-                    priorities[b]
-                        .cmp(&priorities[a])
-                        .then_with(|| task_keys[a].cmp(&task_keys[b]))
+                    priorities[b.index()]
+                        .cmp(&priorities[a.index()])
+                        .then_with(|| task_keys[a.index()].cmp(&task_keys[b.index()]))
                 });
                 for pair in users.windows(2) {
                     let (before, after) = (pair[0], pair[1]);
-                    if !deps[after].contains(&before) {
-                        deps[after].push(before);
+                    if !deps[after.index()].contains(&before) {
+                        deps[after.index()].push(before);
                     }
                 }
             }
@@ -1610,11 +1655,12 @@ impl DagBuilder {
         // Phased graphs: all or none; no backward edges; single commit sink.
         let has_phases = task_phases.iter().any(Option::is_some);
         if has_phases {
-            if let Some(task) = task_phases.iter().position(Option::is_none) {
+            if let Some(task) = task_phases.iter().position(Option::is_none).map(TaskId::new) {
                 return Err(GraphError::MissingPhase { task });
             }
             let mut commit_sink = None;
-            for (task, phase) in task_phases.iter().enumerate() {
+            for (task_idx, phase) in task_phases.iter().enumerate() {
+                let task = TaskId::new(task_idx);
                 if *phase == Some(TaskPhase::Commit) {
                     if let Some(first) = commit_sink {
                         return Err(GraphError::MultipleCommitSinks {
@@ -1625,11 +1671,12 @@ impl DagBuilder {
                     commit_sink = Some(task);
                 }
             }
-            for (task, task_deps) in deps.iter().enumerate() {
-                let task_phase = task_phases[task].expect("phases validated complete");
+            for (task_idx, task_deps) in deps.iter().enumerate() {
+                let task = TaskId::new(task_idx);
+                let task_phase = task_phases[task_idx].expect("phases validated complete");
                 for &dependency in task_deps {
                     let dependency_phase =
-                        task_phases[dependency].expect("phases validated complete");
+                        task_phases[dependency.index()].expect("phases validated complete");
                     if dependency_phase.rank() > task_phase.rank() {
                         return Err(GraphError::PhaseOrder {
                             task,
@@ -1642,27 +1689,30 @@ impl DagBuilder {
             }
             if phase_barriers {
                 let mut by_phase: [Vec<TaskId>; 5] = Default::default();
-                for (task, phase) in task_phases.iter().enumerate() {
+                for (task_idx, phase) in task_phases.iter().enumerate() {
+                    let task = TaskId::new(task_idx);
                     by_phase[phase.expect("phases validated complete").rank() as usize].push(task);
                 }
-                for (task, phase) in task_phases.iter().enumerate() {
+                for (task_idx, phase) in task_phases.iter().enumerate() {
+                    let task = TaskId::new(task_idx);
                     let rank = phase.expect("phases validated complete").rank() as usize;
                     if rank == 0 {
                         continue;
                     }
-                    let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+                    let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
                     for earlier in by_phase.iter().take(rank) {
                         for &dependency in earlier {
-                            if dependency != task && dep_stamp[dependency] != mark {
-                                dep_stamp[dependency] = mark;
-                                deps[task].push(dependency);
+                            if dependency != task && dep_stamp[dependency.index()] != mark {
+                                dep_stamp[dependency.index()] = mark;
+                                deps[task_idx].push(dependency);
                             }
                         }
                     }
                 }
             } else if conflict_phase_barriers {
                 let mut by_phase: [Vec<TaskId>; 5] = Default::default();
-                for (task, phase) in task_phases.iter().enumerate() {
+                for (task_idx, phase) in task_phases.iter().enumerate() {
+                    let task = TaskId::new(task_idx);
                     by_phase[phase.expect("phases validated complete").rank() as usize].push(task);
                 }
                 let mut plain_writers: HashMap<&str, Vec<(u8, TaskId)>> = HashMap::new();
@@ -1674,22 +1724,22 @@ impl DagBuilder {
                 for (rank, members) in by_phase.iter().enumerate() {
                     let rank = rank as u8;
                     for &task in members {
-                        for w in &writes[task] {
+                        for w in &writes[task.index()] {
                             plain_writers.entry(w.key()).or_default().push((rank, task));
                         }
-                        for r in &reads[task] {
+                        for r in &reads[task.index()] {
                             plain_readers
                                 .entry(r.as_str())
                                 .or_default()
                                 .push((rank, task));
                         }
-                        for rw in &range_writes[task] {
+                        for rw in &range_writes[task.index()] {
                             ranged_writers
                                 .entry(rw.key())
                                 .or_default()
                                 .push((rank, task, rw));
                         }
-                        for rr in &range_reads[task] {
+                        for rr in &range_reads[task.index()] {
                             ranged_readers
                                 .entry(rr.key())
                                 .or_default()
@@ -1698,13 +1748,14 @@ impl DagBuilder {
                     }
                 }
                 let mut candidates: Vec<(u8, TaskId)> = Vec::new();
-                for (task, phase) in task_phases.iter().enumerate() {
+                for (task_idx, phase) in task_phases.iter().enumerate() {
+                    let task = TaskId::new(task_idx);
                     let task_rank = phase.expect("phases validated complete").rank();
                     if task_rank == 0 {
                         continue;
                     }
                     candidates.clear();
-                    for w in &writes[task] {
+                    for w in &writes[task_idx] {
                         let key = w.key();
                         if let Some(list) = plain_writers.get(key) {
                             for &(r, d) in list {
@@ -1739,7 +1790,7 @@ impl DagBuilder {
                             }
                         }
                     }
-                    for read in &reads[task] {
+                    for read in &reads[task_idx] {
                         let key = read.as_str();
                         if let Some(list) = plain_writers.get(key) {
                             for &(r, d) in list {
@@ -1758,7 +1809,7 @@ impl DagBuilder {
                             }
                         }
                     }
-                    for range in &range_writes[task] {
+                    for range in &range_writes[task_idx] {
                         let key = range.key();
                         if let Some(list) = plain_writers.get(key) {
                             for &(r, d) in list {
@@ -1797,7 +1848,7 @@ impl DagBuilder {
                             }
                         }
                     }
-                    for range in &range_reads[task] {
+                    for range in &range_reads[task_idx] {
                         let key = range.key();
                         if let Some(list) = plain_writers.get(key) {
                             for &(r, d) in list {
@@ -1820,11 +1871,11 @@ impl DagBuilder {
                     }
                     if !candidates.is_empty() {
                         candidates.sort_unstable();
-                        let mark = stamp_existing(&deps[task], &mut dep_stamp, &mut dep_gen);
+                        let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
                         for &(_, dependency) in &candidates {
-                            if dependency != task && dep_stamp[dependency] != mark {
-                                dep_stamp[dependency] = mark;
-                                deps[task].push(dependency);
+                            if dependency != task && dep_stamp[dependency.index()] != mark {
+                                dep_stamp[dependency.index()] = mark;
+                                deps[task_idx].push(dependency);
                             }
                         }
                     }
@@ -1835,9 +1886,10 @@ impl DagBuilder {
         // Validate structure & acyclicity once before conflict checks so reachability
         // queries can use topological positions to check at most one direction.
         let topo_order = validate_with_topo(n, &deps, &mut dep_stamp, &mut dep_gen)?;
-        for (task, reqs) in dep_outputs.iter().enumerate() {
+        for (task_idx, reqs) in dep_outputs.iter().enumerate() {
+            let task = TaskId::new(task_idx);
             for (producer, _) in reqs {
-                if *producer >= n {
+                if producer.index() >= n {
                     return Err(GraphError::MissingDependency {
                         task,
                         dependency: *producer,
@@ -1853,15 +1905,16 @@ impl DagBuilder {
         if has_plain_writes || has_ranged {
             let mut topo_pos = vec![0usize; n];
             for (pos, &task) in topo_order.iter().enumerate() {
-                topo_pos[task] = pos;
+                topo_pos[task.index()] = pos;
             }
             let mut reach = Reachability::new(n);
 
             // Build writer_by_scope once for both plain and ranged conflict checks.
             let mut writer_by_scope: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
             if has_plain_writes {
-                for (task, task_writes) in writes.iter().enumerate() {
-                    let phase = task_phases[task].ok_or(GraphError::MissingPhase { task })?;
+                for (task_idx, task_writes) in writes.iter().enumerate() {
+                    let task = TaskId::new(task_idx);
+                    let phase = task_phases[task_idx].ok_or(GraphError::MissingPhase { task })?;
                     if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
                         if let Some(scope) = task_writes.first() {
                             return Err(GraphError::ReadOnlyPhaseWrite {
@@ -1890,14 +1943,17 @@ impl DagBuilder {
                         }
                     }
                 }
-                for (reader, task_reads) in reads.iter().enumerate() {
+                for (reader_idx, task_reads) in reads.iter().enumerate() {
+                    let reader = TaskId::new(reader_idx);
                     for scope in task_reads {
                         let Some(writers) = writer_by_scope.get(scope.as_str()) else {
                             continue;
                         };
                         for &writer in writers {
                             if reader == writer
-                                || writes[reader].iter().any(|w| w.key() == scope.as_str())
+                                || writes[reader_idx]
+                                    .iter()
+                                    .any(|w| w.key() == scope.as_str())
                             {
                                 continue;
                             }
@@ -1914,11 +1970,12 @@ impl DagBuilder {
             }
 
             if has_ranged {
-                for (task, ranges) in range_writes.iter().enumerate() {
+                for (task_idx, ranges) in range_writes.iter().enumerate() {
                     if ranges.is_empty() {
                         continue;
                     }
-                    let phase = task_phases[task].ok_or(GraphError::MissingPhase { task })?;
+                    let task = TaskId::new(task_idx);
+                    let phase = task_phases[task_idx].ok_or(GraphError::MissingPhase { task })?;
                     if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
                         let scope = ranges.first().map(RangedScope::label).unwrap_or_default();
                         return Err(GraphError::ReadOnlyPhaseWrite { task, phase, scope });
@@ -1927,7 +1984,8 @@ impl DagBuilder {
 
                 let mut ranged_writers_by_key: HashMap<&str, Vec<(TaskId, &RangedScope)>> =
                     HashMap::new();
-                for (task, ranges) in range_writes.iter().enumerate() {
+                for (task_idx, ranges) in range_writes.iter().enumerate() {
+                    let task = TaskId::new(task_idx);
                     for range in ranges {
                         ranged_writers_by_key
                             .entry(range.key())
@@ -1937,10 +1995,11 @@ impl DagBuilder {
                 }
 
                 // Ranged write vs plain write and ranged write vs ranged write.
-                for (task, ranges) in range_writes.iter().enumerate() {
+                for (task_idx, ranges) in range_writes.iter().enumerate() {
                     if ranges.is_empty() {
                         continue;
                     }
+                    let task = TaskId::new(task_idx);
                     for range in ranges {
                         let key = range.key();
                         if let Some(plain_writers) = writer_by_scope.get(key) {
@@ -1982,10 +2041,11 @@ impl DagBuilder {
                 }
 
                 // Ranged read vs plain/ranged write.
-                for (reader, ranges) in range_reads.iter().enumerate() {
+                for (reader_idx, ranges) in range_reads.iter().enumerate() {
                     if ranges.is_empty() {
                         continue;
                     }
+                    let reader = TaskId::new(reader_idx);
                     for range in ranges {
                         let key = range.key();
                         if let Some(plain_writers) = writer_by_scope.get(key) {
@@ -2020,10 +2080,11 @@ impl DagBuilder {
 
                 // Plain read vs ranged write.
                 if !ranged_writers_by_key.is_empty() {
-                    for (reader, task_reads) in reads.iter().enumerate() {
+                    for (reader_idx, task_reads) in reads.iter().enumerate() {
                         if task_reads.is_empty() {
                             continue;
                         }
+                        let reader = TaskId::new(reader_idx);
                         for scope in task_reads {
                             let Some(other_ranged) = ranged_writers_by_key.get(scope.as_str())
                             else {
@@ -2098,7 +2159,7 @@ fn next_generation(stamp: &mut [u32], generation: &mut u32) -> u32 {
 fn stamp_existing(existing: &[TaskId], stamp: &mut [u32], generation: &mut u32) -> u32 {
     let mark = next_generation(stamp, generation);
     for &id in existing {
-        stamp[id] = mark;
+        stamp[id.index()] = mark;
     }
     mark
 }
@@ -2120,9 +2181,9 @@ impl Reachability {
 
     #[inline]
     fn ordered(&mut self, a: TaskId, b: TaskId, deps: &[Vec<TaskId>], topo_pos: &[usize]) -> bool {
-        if topo_pos[b] < topo_pos[a] {
+        if topo_pos[b.index()] < topo_pos[a.index()] {
             self.has_path(a, b, deps, topo_pos)
-        } else if topo_pos[a] < topo_pos[b] {
+        } else if topo_pos[a.index()] < topo_pos[b.index()] {
             self.has_path(b, a, deps, topo_pos)
         } else {
             a == b
@@ -2136,18 +2197,18 @@ impl Reachability {
         deps: &[Vec<TaskId>],
         topo_pos: &[usize],
     ) -> bool {
-        let target_pos = topo_pos[to];
+        let target_pos = topo_pos[to.index()];
         let mark = next_generation(&mut self.seen, &mut self.generation);
         self.stack.clear();
         self.stack.push(from);
-        self.seen[from] = mark;
+        self.seen[from.index()] = mark;
         while let Some(task) = self.stack.pop() {
-            for &dep in &deps[task] {
+            for &dep in &deps[task.index()] {
                 if dep == to {
                     return true;
                 }
-                if topo_pos[dep] > target_pos && self.seen[dep] != mark {
-                    self.seen[dep] = mark;
+                if topo_pos[dep.index()] > target_pos && self.seen[dep.index()] != mark {
+                    self.seen[dep.index()] = mark;
                     self.stack.push(dep);
                 }
             }
@@ -2162,47 +2223,55 @@ fn validate_with_topo(
     dep_stamp: &mut [u32],
     dep_gen: &mut u32,
 ) -> Result<Vec<TaskId>, GraphError> {
-    for (task, task_deps) in deps.iter().enumerate() {
+    for (task_idx, task_deps) in deps.iter().enumerate() {
+        let task = TaskId::new(task_idx);
         let mark = next_generation(dep_stamp, dep_gen);
         for &dep in task_deps {
-            if dep >= n {
+            if dep.index() >= n {
                 return Err(GraphError::MissingDependency {
                     task,
                     dependency: dep,
                 });
             }
-            if dep_stamp[dep] == mark {
+            if dep_stamp[dep.index()] == mark {
                 return Err(GraphError::DuplicateDependency {
                     task,
                     dependency: dep,
                 });
             }
-            dep_stamp[dep] = mark;
+            dep_stamp[dep.index()] = mark;
         }
     }
 
     let mut indegree = vec![0u32; n];
     let mut dependents = vec![Vec::new(); n];
-    for (task, task_deps) in deps.iter().enumerate() {
-        indegree[task] = task_deps.len() as u32;
+    for (task_idx, task_deps) in deps.iter().enumerate() {
+        let task = TaskId::new(task_idx);
+        indegree[task_idx] = task_deps.len() as u32;
         for &dep in task_deps {
-            dependents[dep].push(task);
+            dependents[dep.index()].push(task);
         }
     }
-    let mut ready: Vec<TaskId> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut ready: Vec<TaskId> = (0..n)
+        .filter(|&i| indegree[i] == 0)
+        .map(TaskId::new)
+        .collect();
     let mut cursor = 0usize;
     while cursor < ready.len() {
         let id = ready[cursor];
         cursor += 1;
-        for &next in &dependents[id] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
+        for &next in &dependents[id.index()] {
+            indegree[next.index()] -= 1;
+            if indegree[next.index()] == 0 {
                 ready.push(next);
             }
         }
     }
     if ready.len() != n {
-        let nodes = (0..n).filter(|&i| indegree[i] > 0).collect();
+        let nodes = (0..n)
+            .filter(|&i| indegree[i] > 0)
+            .map(TaskId::new)
+            .collect();
         return Err(GraphError::Cycle { nodes });
     }
     Ok(ready)
@@ -2218,10 +2287,10 @@ mod tests {
     #[test]
     fn invalid_task_registration_is_a_build_error_not_a_panic() {
         let mut builder = DagBuilder::new();
-        builder.set_priority(42, 1);
+        builder.set_priority(TaskId::new(42), 1);
         assert!(matches!(
             builder.build(),
-            Err(GraphError::MissingTask { task: 42 })
+            Err(GraphError::MissingTask { task: TaskId(42) })
         ));
     }
 

@@ -10,7 +10,7 @@ pub mod shard;
 pub mod stage;
 pub mod task;
 
-pub use events::{EventBus, EventBusError, EventStore, SymbolHandle};
+pub use events::{EventBus, EventBusError, EventStore, EventTopic, SymbolHandle, TypedSymbol};
 pub use graph::{
     Dag, DagBuilder, DagParts, DagPruneReason, EventEmit, EventJoin, EventMode, GraphError,
     RangedScope, TaskAccess, TaskPhase, WriteScope,
@@ -27,10 +27,11 @@ pub use shard::{
 };
 pub use stage::{ItemCost, ParallelPlan, StageAccess, StageLoad, StagePolicy};
 pub use task::{
-    DEFAULT_OUTPUT, DagTask, DeviceClass, ExecKind, ExternalPayload, ExternalPrepareFn,
-    ExternalSubmitRequest, ExternalTask, Output, OutputHandle, OutputId, OutputKey, OutputLayout,
-    OutputLiveness, OutputSlot, OutputStore, PruneReason, ResourceId, SkipPolicy, TaskContext,
-    TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputParts, TaskOutputs,
-    TaskRegistration, TaskResult, local_dispatch_active, named_output, output,
-    set_local_dispatch_active, validate_and_record_outputs, validate_task_outputs,
+    DEFAULT_OUTPUT, DagTask, DeviceClass, EnvKey, ExecKind, ExternalOp, ExternalPayload,
+    ExternalPrepareFn, ExternalSubmitRequest, ExternalTask, Output, OutputHandle, OutputId,
+    OutputKey, OutputLayout, OutputLiveness, OutputSlot, OutputStore, PruneReason, ResourceId,
+    ResourceLock, ScopeName, SkipPolicy, TaskContext, TaskContinuation, TaskError, TaskId,
+    TaskOutput, TaskOutputParts, TaskOutputs, TaskRegistration, TaskResult, TypedOutput,
+    local_dispatch_active, named_output, output, set_local_dispatch_active,
+    validate_and_record_outputs, validate_task_outputs,
 };

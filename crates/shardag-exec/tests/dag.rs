@@ -67,7 +67,16 @@ fn diamond_dependencies_and_outputs() {
     assert_eq!(*report.get::<u32>(f).unwrap(), 14);
     assert_eq!(report.output_count(), 1);
     assert_eq!(report.released_outputs, 4);
-    assert_eq!(report.completed().collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    assert_eq!(
+        report.completed().collect::<Vec<_>>(),
+        [
+            TaskId::new(0),
+            TaskId::new(1),
+            TaskId::new(2),
+            TaskId::new(3),
+            TaskId::new(4)
+        ]
+    );
 }
 
 #[test]
@@ -203,12 +212,12 @@ fn missing_and_duplicate_dependencies_are_rejected() {
     let mut b = DagBuilder::new();
     let _a = b.add("A", |_| Ok(output(1u32)));
     let c = b.add("C", |_| Ok(output(2u32)));
-    b.add_dependency(c, 999);
+    b.add_dependency(c, TaskId::new(999));
     assert!(matches!(
         b.build(),
         Err(GraphError::MissingDependency {
-            task: 1,
-            dependency: 999
+            task: TaskId(1),
+            dependency: TaskId(999)
         })
     ));
 
@@ -218,8 +227,8 @@ fn missing_and_duplicate_dependencies_are_rejected() {
     assert!(matches!(
         b.build(),
         Err(GraphError::DuplicateDependency {
-            task: 1,
-            dependency: 0
+            task: TaskId(1),
+            dependency: TaskId(0)
         })
     ));
 }
@@ -261,7 +270,7 @@ fn task_can_read_only_completed_outputs() {
     let a = b.add("A", |_| Ok(output(5u32)));
     let bb = b.add_with_deps("B", &[a], move |ctx| {
         assert!(ctx.contains(a));
-        assert!(ctx.get::<u32>(999).is_err());
+        assert!(ctx.get::<u32>(TaskId::new(999)).is_err());
         Ok(output(*ctx.get::<u32>(a)?))
     });
     let dag = b.build().unwrap();
@@ -329,8 +338,8 @@ fn registry_compiles_once_and_runs_repeatedly() {
         Err(RegistryError::DuplicateName { .. })
     ));
     let compiled = reg.compile().unwrap();
-    assert_eq!(compiled.levels(), &[vec![0], vec![1]]);
-    assert_eq!(compiled.topological_order(), &[0, 1]);
+    assert_eq!(compiled.levels(), &[vec![TaskId::new(0)], vec![TaskId::new(1)]]);
+    assert_eq!(compiled.topological_order(), &[TaskId::new(0), TaskId::new(1)]);
     let runner = DagRunner::new(2).unwrap();
     for _ in 0..3 {
         let report = runner.run_compiled(&compiled).unwrap();
@@ -360,7 +369,7 @@ fn same_resource_is_a_lock_and_prevents_overlap() {
     let compiled = CompiledDag::compile(&b.build().unwrap());
     assert_eq!(compiled.resource_names(), &["oven".to_string()]);
     for id in 0..8 {
-        assert_eq!(compiled.task_resources(id), &[0]);
+        assert_eq!(compiled.task_resources(TaskId::new(id)), &[ResourceId::new(0)]);
     }
     let report = DagRunner::new(4).unwrap().run_compiled(&compiled).unwrap();
     assert_eq!(report.max_concurrency, 1);
@@ -581,7 +590,7 @@ fn missing_and_duplicate_resource_producers_are_rejected() {
     b.add_resource_task("B", &["missing"], &[], &[], |_| Ok(output(1u32)));
     assert!(matches!(
         b.build(),
-        Err(GraphError::MissingProducer { task: 0, resource }) if resource == "missing"
+        Err(GraphError::MissingProducer { task: TaskId(0), resource }) if resource == "missing"
     ));
 
     let mut b = DagBuilder::new();

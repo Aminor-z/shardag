@@ -161,7 +161,7 @@ fn poisoned_locks_after_output_drop_panic_keep_runner_usable() {
             }))
         });
     }
-    let producer = 0usize;
+    let producer = TaskId::new(0);
     b.add_with_deps("consumer", &[producer], |_| Ok(output(2u32)));
     let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
 

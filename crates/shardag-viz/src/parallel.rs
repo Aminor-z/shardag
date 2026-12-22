@@ -488,7 +488,7 @@ impl DagTimeline {
     /// Build a timeline with task names populated from `dag`.
     pub fn from_report_for_dag(report: &RunReport, dag: &CompiledDag) -> Option<Self> {
         Self::from_report_with_names(report, |id| {
-            if id < dag.len() {
+            if id.index() < dag.len() {
                 let name = dag.name(id);
                 if !name.is_empty() {
                     name
@@ -1338,7 +1338,11 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
     if critical_path.is_empty() {
         return Duration::ZERO;
     }
-    let max_id = timings.iter().map(|timing| timing.id).max().unwrap_or(0);
+    let max_id = timings
+        .iter()
+        .map(|timing| timing.id.index())
+        .max()
+        .unwrap_or(0);
     let total_busy = timings
         .iter()
         .fold(Duration::ZERO, |total, timing| {
@@ -1356,11 +1360,11 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
     } else {
         let mut durations = vec![Duration::ZERO; max_id + 1];
         for timing in timings {
-            durations[timing.id] = timing.duration;
+            durations[timing.id.index()] = timing.duration;
         }
         critical_path
             .iter()
-            .filter_map(|id| durations.get(*id).copied())
+            .filter_map(|id| durations.get(id.index()).copied())
             .fold(Duration::ZERO, Duration::saturating_add)
     };
     raw.min(total_busy)

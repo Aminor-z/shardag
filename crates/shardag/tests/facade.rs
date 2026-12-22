@@ -35,10 +35,11 @@ fn dynamic_graphs_and_event_bus_integration() {
     let mut bus = EventBus::new(8, 4, 2).expect("event bus");
     bus.begin_step(1);
     let sym = bus.intern("frame.ready").expect("intern");
-    bus.publish::<u64>(sym, 0, 42).expect("publish");
+    bus.publish::<u64>(sym, TaskId::new(0), 42)
+        .expect("publish");
     let entries = bus.read::<u64>(sym).expect("read");
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, 0);
+    assert_eq!(entries[0].0, TaskId::new(0));
     assert_eq!(*entries[0].1, 42);
     bus.end_step();
 
@@ -240,4 +241,155 @@ fn viz_renders_three_lane_svg() {
     assert!(svg.contains("<title>"), "expected SVG tooltips");
 
     router.shutdown();
+}
+
+#[test]
+fn typed_external_op_with_router_and_threaded_backend() {
+    struct DoubleGpuOp;
+    impl ExternalOp for DoubleGpuOp {
+        type Req = u64;
+        type Resp = u64;
+        const CLASS: DeviceClass = DeviceClass::Gpu;
+        const NAME: &'static str = "double_gpu";
+    }
+
+    struct BiasDiskOp;
+    impl ExternalOp for BiasDiskOp {
+        type Req = u64;
+        type Resp = u64;
+        const CLASS: DeviceClass = DeviceClass::DiskIo;
+        const NAME: &'static str = "bias_disk";
+    }
+
+    let gpu = Arc::new(
+        ThreadedExternalBackend::for_op::<DoubleGpuOp, _>(1, 8, |&x| Ok(x * 2))
+            .expect("gpu op backend"),
+    );
+    let disk = Arc::new(
+        ThreadedExternalBackend::for_op::<BiasDiskOp, _>(1, 8, |&x| Ok(x + 100))
+            .expect("disk op backend"),
+    );
+    let router = Arc::new(
+        ExternalRouter::new()
+            .with_op::<DoubleGpuOp>(gpu)
+            .with_op::<BiasDiskOp>(disk),
+    );
+
+    let runner = DagRunner::profiled(2).expect("runner");
+    runner.attach_external_router(Arc::clone(&router));
+
+    let mut graph = DagGraph::<()>::new("typed_ext");
+    let root = graph
+        .register("root", |_ctx| Ok(TaskOutputs::single(21u64)))
+        .expect("root");
+    let doubled = graph
+        .register_external_op::<DoubleGpuOp, _>("gpu_double", &[root], &[], None, move |ctx| {
+            Ok(*ctx.get::<u64>(root)?)
+        })
+        .expect("register gpu op");
+    let biased = graph
+        .register_external_op::<BiasDiskOp, _>(
+            "disk_bias",
+            &[doubled.task()],
+            &[],
+            Some(Duration::from_secs(1)),
+            move |ctx| Ok(*ctx.get::<u64>(doubled.task())?),
+        )
+        .expect("register disk op");
+
+    let compiled = graph.compile().expect("compile");
+    let report = runner
+        .run_compiled_with(&compiled, RunOptions::profiled())
+        .expect("run");
+
+    assert_eq!(report.get_output(biased).as_deref(), Some(&142u64));
+    assert_eq!(report.external_spans.len(), 2);
+
+    router.shutdown();
+}
+
+#[test]
+fn dag_graph_with_typed_env_prevents_collision() {
+    struct AppEnv {
+        scale: u32,
+        offset: u32,
+    }
+
+    let mut graph = DagGraph::<u32, AppEnv>::with_env("typed_env");
+    let input = graph.register_input_with_env("input").expect("input");
+    let scaled = graph
+        .register_with_env("scale", &[input.task()], move |ctx, env| {
+            let x = *ctx.get::<u32>(input.task())?;
+            Ok(x * env.scale)
+        })
+        .expect("scale");
+    let out = graph
+        .register_with_env("offset", &[scaled.task()], move |ctx, env| {
+            let x = *ctx.get::<u32>(scaled.task())?;
+            Ok(x + env.offset)
+        })
+        .expect("offset");
+
+    let run = graph.compile_run(2, out).expect("compile_run");
+    let env = Arc::new(AppEnv {
+        scale: 3,
+        offset: 7,
+    });
+    assert_eq!(run.run_with_env(5, Arc::clone(&env)).expect("run 5"), 22);
+    assert_eq!(
+        run.run_report_with_env(10, env)
+            .expect("run report 10")
+            .get_output(out)
+            .as_deref(),
+        Some(&37u32)
+    );
+}
+
+#[test]
+fn typed_events_symbols_locks_and_scopes() {
+    const TOPIC: EventTopic<u64> = EventTopic::new("frame", "score");
+    const LOCK: ResourceLock = ResourceLock::new("gpu.queue");
+    const SCOPE: ScopeName = ScopeName::new("world.state");
+    const ENV_KEY: EnvKey<u64> = EnvKey::new();
+
+    let mut bus = EventBus::new(8, 4, 2).expect("event bus");
+    bus.begin_step(1);
+    let sym: TypedSymbol<u64> = bus.intern_typed("entity.42").expect("intern_typed");
+    bus.publish_typed(sym, TaskId::new(1), 99)
+        .expect("publish_typed");
+    let entries = bus.read_typed(sym).expect("read_typed");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, TaskId::new(1));
+    assert_eq!(*entries[0].1, 99);
+    bus.end_step();
+
+    let mut reg = DagRegistry::new("typed_misc");
+    let producer = reg
+        .register_with_locks("producer", &[], &[LOCK], |ctx| {
+            let bonus = *ctx.env_key(ENV_KEY)?;
+            ctx.emit_topic(TOPIC, 10 + bonus)?;
+            Ok(TaskOutputs::single(bonus))
+        })
+        .expect("producer");
+    reg.emit_topic(producer, TOPIC);
+    reg.set_phase(producer, shardag::graph::TaskPhase::Run);
+    reg.declare_write_scope(producer, SCOPE);
+
+    let consumer = reg
+        .register("consumer", |ctx| {
+            let events = ctx.events_topic(TOPIC)?;
+            let sum: u64 = events.iter().map(|(_, v)| **v).sum();
+            Ok(TaskOutputs::single(sum))
+        })
+        .expect("consumer");
+    reg.join_topic(consumer, TOPIC);
+    reg.set_phase(consumer, shardag::graph::TaskPhase::PostCommit);
+    reg.declare_read_scope(consumer, SCOPE);
+
+    let compiled = reg.compile().expect("compile");
+    let runner = DagRunner::fast(2).expect("runner");
+    let report = runner
+        .run_compiled_with_env(&compiled, Arc::new(32u64))
+        .expect("run");
+    assert_eq!(report.get::<u64>(consumer).as_deref(), Some(&42u64));
 }

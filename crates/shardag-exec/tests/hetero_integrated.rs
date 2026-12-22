@@ -6,13 +6,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use shardag_exec::{
-    DagRunner, ExternalResult, ExternalRouter, ManualExternalBackend, RunError, RunOptions,
-    ThreadedExternalBackend,
+    CompiledGraph, DagRunner, ExternalResult, ExternalRouter, GraphEnv, ManualExternalBackend,
+    RunError, RunOptions, ThreadedExternalBackend,
 };
 use shardag_graph::{
-    DagBuilder, DeviceClass, ExternalSubmitRequest, TaskError, TaskOutputs, output,
+    DagBuilder, DagRegistry, DeviceClass, ExternalOp, ExternalSubmitRequest, TaskError,
+    TaskOutputs, TypedOutput, output,
 };
-use shardag_plan::CompiledDag;
+use shardag_plan::{CompileRegistryExt, CompiledDag};
 
 #[derive(Default)]
 struct Log {
@@ -588,4 +589,158 @@ fn external_buffer_lease_drops_on_last_consumer() {
     assert_eq!(*report.get::<u32>(join).unwrap(), 17);
     assert!(!report.contains(gpu));
     assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+struct ScaleOp;
+impl ExternalOp for ScaleOp {
+    type Req = u32;
+    type Resp = u64;
+    const CLASS: DeviceClass = DeviceClass::Custom(42);
+    const NAME: &'static str = "scale";
+}
+
+struct AddOp;
+impl ExternalOp for AddOp {
+    type Req = (i32, i32);
+    type Resp = i32;
+    const CLASS: DeviceClass = DeviceClass::Custom(43);
+}
+
+/// 11. `ExternalOp` end-to-end with `DagRegistry::register_external_op`,
+///     `ThreadedExternalBackend::for_op`, and `ExternalRouter::with_op`.
+#[test]
+fn external_op_end_to_end_with_threaded_backend_and_router() {
+    let mut reg = DagRegistry::new("");
+    let src = reg.register("src", |_| Ok(output(21u32))).unwrap();
+    let scaled = reg
+        .register_external_op::<ScaleOp, _>(
+            "scale_op",
+            &[src],
+            &[],
+            Some(Duration::from_secs(2)),
+            move |ctx| Ok(*ctx.get::<u32>(src)?),
+        )
+        .unwrap();
+    let doubled = reg
+        .register_with_deps("double", &[scaled.task()], move |ctx| {
+            Ok(output(*ctx.get::<u64>(scaled.task())? + 8))
+        })
+        .unwrap();
+
+    let compiled = reg.compile().unwrap();
+    let backend = Arc::new(
+        ThreadedExternalBackend::for_op::<ScaleOp, _>(2, 4, |req| Ok((*req as u64) * 3)).unwrap(),
+    );
+    let router = ExternalRouter::new().with_op::<ScaleOp>(backend);
+    let runner = DagRunner::new(2).unwrap();
+    runner.attach_external_router(Arc::new(router));
+
+    let report = runner.run_compiled(&compiled).unwrap();
+    assert_eq!(*report.get::<u64>(doubled).unwrap(), 71);
+}
+
+/// 12. `ThreadedExternalBackend::for_op` reports payload mismatch cleanly.
+#[test]
+fn threaded_external_backend_for_op_rejects_mismatched_payload() {
+    let mut b = DagBuilder::new();
+    let ext = b.add_external(
+        "wrong_payload",
+        ScaleOp::CLASS,
+        &[],
+        Arc::new(|_| {
+            Ok(ExternalSubmitRequest::new(
+                ScaleOp::CLASS,
+                Arc::new("not-a-u32".to_string()),
+            ))
+        }),
+    );
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let backend = Arc::new(
+        ThreadedExternalBackend::for_op::<ScaleOp, _>(1, 4, |req| Ok(*req as u64)).unwrap(),
+    );
+    let router = ExternalRouter::new().with_op::<ScaleOp>(backend);
+    let runner = DagRunner::new(1).unwrap();
+    runner.attach_external_router(Arc::new(router));
+
+    let err = runner.run_compiled(&compiled).unwrap_err();
+    match err {
+        RunError::TaskFailed { failure, .. } => {
+            assert_eq!(failure.task(), ext);
+            assert_eq!(failure.code(), Some("external_payload_mismatch"));
+            assert!(failure.message().contains("scale"));
+        }
+        other => panic!("expected TaskFailed mismatch, got {other:?}"),
+    }
+}
+
+/// 13. `ManualExternalBackend::request_as::<Op>` & `complete_op::<Op>`.
+#[test]
+fn manual_external_backend_typed_op_helpers() {
+    let mut reg = DagRegistry::new("");
+    let op_out = reg
+        .register_external_op::<AddOp, _>("add_op", &[], &[], None, |_| Ok((19i32, 23i32)))
+        .unwrap();
+    let compiled = reg.compile().unwrap();
+    let backend = Arc::new(ManualExternalBackend::new());
+    let router = ExternalRouter::new().with_op::<AddOp>(backend.clone());
+    let runner = Arc::new(DagRunner::new(1).unwrap());
+    runner.attach_external_router(Arc::new(router));
+
+    let run = {
+        let runner = Arc::clone(&runner);
+        thread::spawn(move || runner.run_compiled(&compiled))
+    };
+
+    let reqs = backend.wait_for_submissions(1, Duration::from_secs(2));
+    assert_eq!(reqs.len(), 1);
+    assert!(ManualExternalBackend::request_as::<ScaleOp>(&reqs[0]).is_none());
+    let &(a, b) = ManualExternalBackend::request_as::<AddOp>(&reqs[0]).unwrap();
+    assert_eq!((a, b), (19, 23));
+    assert!(backend.complete_op::<AddOp>(reqs[0].request_id, Ok(a + b)));
+
+    let report = run.join().unwrap().unwrap();
+    assert_eq!(*report.get_output(op_out).unwrap(), 42);
+}
+
+/// 14. `RunReport::get_typed` matching & mismatch.
+#[test]
+fn run_report_get_typed_matches_and_rejects_mismatch() {
+    let mut reg = DagRegistry::new("");
+    let a = reg
+        .register_id_task("A", &[], &["val"], &[], |h| {
+            let val: TypedOutput<u32> = TypedOutput::new(h.output(0));
+            move |_ctx| Ok(TaskOutputs::new().with_typed(val, 123u32))
+        })
+        .unwrap();
+    let handle = a.output(0);
+    let typed_ok: TypedOutput<u32> = TypedOutput::new(handle);
+    let typed_wrong: TypedOutput<String> = TypedOutput::new(handle);
+
+    let compiled = reg.compile().unwrap();
+    let report = DagRunner::new(1).unwrap().run_compiled(&compiled).unwrap();
+    assert_eq!(report.get_typed(typed_ok).as_deref(), Some(&123u32));
+    assert!(report.get_typed(typed_wrong).is_none());
+}
+
+/// 15. `CompiledGraph<I, E>` injects `GraphEnv` cleanly without collisions.
+#[test]
+fn compiled_graph_run_with_env_and_run_output_with_env() {
+    let mut b = DagBuilder::new();
+    let out = b.add("combine", |ctx| {
+        let ge = ctx
+            .env::<GraphEnv<u32, u32>>()
+            .ok_or_else(|| TaskError::new("missing GraphEnv"))?;
+        Ok(output(*ge.input * 10 + *ge.env))
+    });
+    let typed_out = shardag_graph::Output::<u32>::new(out);
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let graph: CompiledGraph<u32, u32> = CompiledGraph::with_workers(compiled, 1).unwrap();
+
+    let report = graph.run_with_env(4u32, Arc::new(7u32)).unwrap();
+    assert_eq!(*report.get_output(typed_out).unwrap(), 47);
+
+    let value = graph
+        .run_output_with_env(5u32, Arc::new(3u32), typed_out)
+        .unwrap();
+    assert_eq!(value, 53);
 }

@@ -6,6 +6,24 @@
 //! - [`exec`] (`shardag-exec`): unified CPU, compute-shard, and heterogeneous external execution.
 //! - `viz` (`shardag-viz`, enabled by default via the `viz` feature): profiling, timelines,
 //!   and 3-lane Gantt SVG rendering.
+//!
+//! # Strong Identifier Separation
+//!
+//! `TaskId`, `ResourceId`, and `OutputId` are distinct newtypes and cannot be
+//! mixed with each other or with raw `usize`:
+//!
+//! ```compile_fail
+//! use shardag::{ResourceId, TaskId};
+//! let t = TaskId::new(0);
+//! let r: ResourceId = t;
+//! let _ = r;
+//! ```
+//!
+//! ```compile_fail
+//! use shardag::TaskId;
+//! let t: TaskId = 0usize;
+//! let _ = t;
+//! ```
 
 pub use shardag_exec as exec;
 pub use shardag_graph as graph;
@@ -23,11 +41,12 @@ pub use graph_builder::{DagGraph, GraphRun};
 
 // Layer 1: shardag-graph
 pub use shardag_graph::{
-    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DeviceClass, EventBus,
-    EventBusError, ExecKind, ExternalPayload, ExternalSubmitRequest, Output, OutputHandle,
-    OutputId, OutputKey, PruneReason, RegistryError, ShardColumns, ShardLayout, Sharded,
-    SkipPolicy, StageAccess, StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId,
-    TaskOutputs, TaskResult, named_output, output,
+    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DeviceClass, EnvKey, EventBus,
+    EventBusError, EventTopic, ExecKind, ExternalOp, ExternalPayload, ExternalSubmitRequest,
+    Output, OutputHandle, OutputId, OutputKey, PruneReason, RegistryError, ResourceId,
+    ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess,
+    StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskResult,
+    TypedOutput, TypedSymbol, named_output, output,
 };
 
 // Layer 2: shardag-plan
@@ -40,7 +59,7 @@ pub use shardag_plan::{
 pub use shardag_exec::{
     CompiledGraph, CompletionSink, ComputeExecutor, ComputeSpan, DagRunner, DagRunnerError,
     DagRunnerMode, ExternalBackend, ExternalQueue, ExternalResult, ExternalRouter, ExternalSpan,
-    ExternalSubmission, FailurePolicy, ForkJoin, ManualExternalBackend, OrderShim,
+    ExternalSubmission, FailurePolicy, ForkJoin, GraphEnv, ManualExternalBackend, OrderShim,
     PipelinedBackend, PipelinedCompletion, PipelinedRequest, RunError, RunOptions, RunReport,
     TaskTiming, TaskTraceGuard, ThreadedExternalBackend, ThreadedPipelinedBackend, WorkerPhase,
     WorkerSpan,

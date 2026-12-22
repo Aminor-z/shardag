@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::events::EventTopic;
 use crate::graph::{Dag, TaskPhase};
 use crate::registry::{DagRegistry, RegistryError};
 use crate::task::{
@@ -197,8 +198,16 @@ impl ModuleRegistry<'_> {
         self.registry.emit_event(task, event, key);
     }
 
+    pub fn emit_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
+        self.registry.emit_topic(task, topic);
+    }
+
     pub fn join_event(&mut self, task: TaskId, event: &str, key: &str) {
         self.registry.join_event(task, event, key);
+    }
+
+    pub fn join_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
+        self.registry.join_topic(task, topic);
     }
 }
 

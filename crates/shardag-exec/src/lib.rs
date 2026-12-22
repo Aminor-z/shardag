@@ -7,7 +7,7 @@ pub mod hetero;
 pub mod report;
 pub mod runner;
 
-pub use compiled_graph::CompiledGraph;
+pub use compiled_graph::{CompiledGraph, GraphEnv};
 pub use compute::{ComputeExecutor, ComputeSpan, TaskTraceGuard, compute_pool};
 pub use forkjoin::ForkJoin;
 pub use hetero::{

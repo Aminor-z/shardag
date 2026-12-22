@@ -4,14 +4,240 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::events::EventStore;
+use crate::events::{EventStore, EventTopic};
 
-pub type TaskId = usize;
-pub type ResourceId = usize;
-pub type OutputId = u32;
+/// Strongly-typed task identifier backed by a `u32` index.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskId(pub u32);
+
+impl TaskId {
+    pub const MAX: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn new(index: usize) -> Self {
+        assert!(index <= u32::MAX as usize, "TaskId overflow");
+        Self(index as u32)
+    }
+
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u32> for TaskId {
+    #[inline]
+    fn from(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
+/// Strongly-typed resource identifier backed by a `u32` index.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceId(pub u32);
+
+impl ResourceId {
+    pub const MAX: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn new(index: usize) -> Self {
+        assert!(index <= u32::MAX as usize, "ResourceId overflow");
+        Self(index as u32)
+    }
+
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ResourceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u32> for ResourceId {
+    #[inline]
+    fn from(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
+/// Strongly-typed output identifier backed by a `u32` index.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OutputId(pub u32);
+
+impl OutputId {
+    pub const MAX: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn new(index: usize) -> Self {
+        assert!(index <= u32::MAX as usize, "OutputId overflow");
+        Self(index as u32)
+    }
+
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for OutputId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u32> for OutputId {
+    #[inline]
+    fn from(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
+/// Const-constructible resource lock name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceLock(pub &'static str);
+
+impl ResourceLock {
+    #[inline]
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ResourceLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Const-constructible read/write scope name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopeName(pub &'static str);
+
+impl ScopeName {
+    #[inline]
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ScopeName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Zero-sized compile-time key for reading typed environment state from [`TaskContext`].
+pub struct EnvKey<E>(PhantomData<fn() -> E>);
+
+impl<E> EnvKey<E> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<E> Default for EnvKey<E> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E> Clone for EnvKey<E> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E> Copy for EnvKey<E> {}
+
+impl<E> std::fmt::Debug for EnvKey<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EnvKey")
+            .field(&std::any::type_name::<E>())
+            .finish()
+    }
+}
+
+impl<E> PartialEq for EnvKey<E> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<E> Eq for EnvKey<E> {}
+
+impl<E> std::hash::Hash for EnvKey<E> {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+/// Typed description of a heterogeneous external operation (GPU, disk, network, custom).
+pub trait ExternalOp: Send + Sync + 'static {
+    type Req: Send + Sync + 'static;
+    type Resp: Send + Sync + 'static;
+    const CLASS: DeviceClass;
+    /// Optional human-readable operation name (defaults to `""` since `type_name`
+    /// is not yet stable as a `const fn` on Rust 1.85).
+    const NAME: &'static str = "";
+}
 
 /// Single task output: thread-safe, downcastable type-erased value.
 pub type TaskOutput = Arc<dyn Any + Send + Sync>;
@@ -143,7 +369,7 @@ impl<T> Output<T> {
 
 /// Registration-time output handle. Hot paths carry only numeric ids; names are
 /// kept strictly for debugging and logs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutputHandle {
     id: OutputId,
     producer: TaskId,
@@ -163,6 +389,69 @@ impl OutputHandle {
     #[inline]
     pub const fn producer(self) -> TaskId {
         self.producer
+    }
+}
+
+/// Strongly-typed wrapper over [`OutputHandle`] carrying the expected payload type `T`.
+pub struct TypedOutput<T> {
+    handle: OutputHandle,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> TypedOutput<T> {
+    #[inline]
+    pub const fn new(handle: OutputHandle) -> Self {
+        Self {
+            handle,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> OutputId {
+        self.handle.id()
+    }
+
+    #[inline]
+    pub const fn producer(self) -> TaskId {
+        self.handle.producer()
+    }
+
+    #[inline]
+    pub const fn handle(self) -> OutputHandle {
+        self.handle
+    }
+}
+
+impl<T> Clone for TypedOutput<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for TypedOutput<T> {}
+
+impl<T> std::fmt::Debug for TypedOutput<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedOutput")
+            .field("handle", &self.handle)
+            .field("type", &std::any::type_name::<T>())
+            .finish()
+    }
+}
+
+impl<T> PartialEq for TypedOutput<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+}
+
+impl<T> Eq for TypedOutput<T> {}
+
+impl<T> std::hash::Hash for TypedOutput<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.handle.hash(state);
     }
 }
 
@@ -224,6 +513,12 @@ impl TaskOutputs {
     pub fn with_id<T: Any + Send + Sync>(mut self, id: OutputId, value: T) -> Self {
         self.by_id.push((id, Arc::new(value)));
         self
+    }
+
+    /// Record a strongly-typed output under its [`TypedOutput`] handle.
+    #[inline]
+    pub fn with_typed<T: Any + Send + Sync>(self, output: TypedOutput<T>, value: T) -> Self {
+        self.with_id(output.id(), value)
     }
 
     /// Insert a pre-wrapped [`TaskOutput`] under its registration-time [`OutputId`].
@@ -513,29 +808,29 @@ impl OutputLayout {
 
     /// Plan plumbing: bind a task's default [`OutputId`] to its default slot.
     pub fn bind_default_id(&mut self, task: TaskId, id: OutputId) {
-        self.id_slots[id as usize] = Some(OutputSlot::Default(task));
-        self.id_producers[id as usize] = Some(task);
+        self.id_slots[id.index()] = Some(OutputSlot::Default(task));
+        self.id_producers[id.index()] = Some(task);
     }
 
     /// Plan plumbing: bind the unique producer for an [`OutputId`].
     pub fn bind_producer(&mut self, task: TaskId, id: OutputId) {
-        if let Some(slot) = self.id_slots.get_mut(id as usize) {
+        if let Some(slot) = self.id_slots.get_mut(id.index()) {
             if slot.is_none() {
                 *slot = Some(OutputSlot::Named(self.named_count));
                 self.named_count += 1;
             }
-            self.id_producers[id as usize] = Some(task);
+            self.id_producers[id.index()] = Some(task);
         }
     }
 
     /// Exec plumbing: return the unique producer registered for `id`.
     pub fn producer_of_id(&self, id: OutputId) -> Option<TaskId> {
-        self.id_producers.get(id as usize).copied().flatten()
+        self.id_producers.get(id.index()).copied().flatten()
     }
 
     /// Exec plumbing: check whether `id` is within the compiled id table.
     pub fn knows_id(&self, id: OutputId) -> bool {
-        (id as usize) < self.id_slots.len()
+        id.index() < self.id_slots.len()
     }
 
     /// Plan plumbing: ensure a named output slot exists for `(task, name)`.
@@ -543,7 +838,7 @@ impl OutputLayout {
         if name == DEFAULT_OUTPUT {
             unreachable!("default output does not belong in the named layer");
         }
-        let map = self.named[task].get_or_insert_with(HashMap::new);
+        let map = self.named[task.index()].get_or_insert_with(HashMap::new);
         if let Some(&slot) = map.get(name) {
             return slot;
         }
@@ -555,7 +850,7 @@ impl OutputLayout {
 
     /// Plan plumbing: ensure an [`OutputSlot`] exists for `id`.
     pub fn ensure_id(&mut self, id: OutputId) -> OutputSlot {
-        let index = id as usize;
+        let index = id.index();
         if let Some(slot) = self.id_slots.get(index).copied().flatten() {
             return slot;
         }
@@ -567,18 +862,18 @@ impl OutputLayout {
 
     /// Plan/exec plumbing: look up the slot assigned to `id`.
     pub fn slot_for_id(&self, id: OutputId) -> Option<OutputSlot> {
-        self.id_slots.get(id as usize).copied().flatten()
+        self.id_slots.get(id.index()).copied().flatten()
     }
 
     /// Plan/exec plumbing: look up the slot assigned to `(task, name)`.
     pub fn slot(&self, task: TaskId, name: &str) -> Option<OutputSlot> {
-        if task >= self.tasks {
+        if task.index() >= self.tasks {
             return None;
         }
         if name == DEFAULT_OUTPUT {
             return Some(OutputSlot::Default(task));
         }
-        self.named[task]
+        self.named[task.index()]
             .as_ref()
             .and_then(|map| map.get(name))
             .map(|&slot| OutputSlot::Named(slot))
@@ -614,7 +909,7 @@ impl OutputStore {
     #[inline]
     pub fn get(&self, slot: OutputSlot) -> Option<&TaskOutput> {
         match slot {
-            OutputSlot::Default(task) => self.defaults.get(task).and_then(|v| v.as_ref()),
+            OutputSlot::Default(task) => self.defaults.get(task.index()).and_then(|v| v.as_ref()),
             OutputSlot::Named(slot) => self.named.get(slot).and_then(|v| v.as_ref()),
         }
     }
@@ -622,7 +917,7 @@ impl OutputStore {
     #[inline]
     pub fn set(&mut self, slot: OutputSlot, value: TaskOutput) {
         match slot {
-            OutputSlot::Default(task) => self.defaults[task] = Some(value),
+            OutputSlot::Default(task) => self.defaults[task.index()] = Some(value),
             OutputSlot::Named(slot) => self.named[slot] = Some(value),
         }
     }
@@ -630,7 +925,9 @@ impl OutputStore {
     #[inline]
     pub fn take(&mut self, slot: OutputSlot) -> Option<TaskOutput> {
         match slot {
-            OutputSlot::Default(task) => self.defaults.get_mut(task).and_then(Option::take),
+            OutputSlot::Default(task) => {
+                self.defaults.get_mut(task.index()).and_then(Option::take)
+            }
             OutputSlot::Named(slot) => self.named.get_mut(slot).and_then(Option::take),
         }
     }
@@ -661,7 +958,11 @@ impl OutputLiveness {
     #[inline]
     pub fn consumed(&self, slot: OutputSlot) -> bool {
         match slot {
-            OutputSlot::Default(task) => self.default_consumed.get(task).copied().unwrap_or(false),
+            OutputSlot::Default(task) => self
+                .default_consumed
+                .get(task.index())
+                .copied()
+                .unwrap_or(false),
             OutputSlot::Named(slot) => self.named_consumed.get(slot).copied().unwrap_or(false),
         }
     }
@@ -693,7 +994,7 @@ pub fn validate_task_outputs(
     }
     let id_pairs = values.id_pairs();
     let use_set = id_pairs.len() > 8;
-    let mut small = [0 as OutputId; 8];
+    let mut small = [OutputId::from_u32(0); 8];
     let mut small_len = 0usize;
     let mut large = BTreeSet::new();
     for (output_id, _) in id_pairs {
@@ -754,8 +1055,8 @@ pub fn validate_and_record_outputs(
     };
     let (default, named, by_id) = values.into_parts();
     if let Some(value) = default {
-        if default_consumer_counts[task] > 0 || leaf || default_retained[task] {
-            store.defaults[task] = Some(value);
+        if default_consumer_counts[task.index()] > 0 || leaf || default_retained[task.index()] {
+            store.defaults[task.index()] = Some(value);
         } else {
             released += 1;
         }
@@ -764,7 +1065,9 @@ pub fn validate_and_record_outputs(
         match layout.slot_for_id(output_id) {
             Some(slot) => {
                 let (needed, retained) = match slot {
-                    OutputSlot::Default(t) => (default_consumer_counts[t], default_retained[t]),
+                    OutputSlot::Default(t) => {
+                        (default_consumer_counts[t.index()], default_retained[t.index()])
+                    }
                     OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
                 };
                 if needed > 0 || leaf || retained {
@@ -783,7 +1086,9 @@ pub fn validate_and_record_outputs(
                 continue;
             };
             let (needed, retained) = match slot {
-                OutputSlot::Default(t) => (default_consumer_counts[t], default_retained[t]),
+                OutputSlot::Default(t) => {
+                    (default_consumer_counts[t.index()], default_retained[t.index()])
+                }
                 OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
             };
             if needed > 0 || leaf || retained {
@@ -837,7 +1142,7 @@ impl TaskContext {
                 preempt,
                 event_emits,
             }),
-            task: usize::MAX,
+            task: TaskId::MAX,
         }
     }
 
@@ -880,6 +1185,21 @@ impl TaskContext {
             .env
             .as_ref()
             .and_then(|env| Arc::clone(env).downcast::<T>().ok())
+    }
+
+    /// Read caller-injected environment state using a typed [`EnvKey`].
+    pub fn env_key<E: Any + Send + Sync>(&self, _key: EnvKey<E>) -> Result<&E, TaskError> {
+        self.shared
+            .env
+            .as_ref()
+            .ok_or_else(|| TaskError::new("environment not set"))?
+            .downcast_ref::<E>()
+            .ok_or_else(|| {
+                TaskError::new(format!(
+                    "environment type mismatch: expected {}",
+                    std::any::type_name::<E>()
+                ))
+            })
     }
 
     /// Read a dependency's default output.
@@ -930,6 +1250,18 @@ impl TaskContext {
             .slot_for_id(id)
             .ok_or_else(|| TaskError::new(format!("unknown output id {id}")))?;
         self.get_slot(slot, || format!("output id {id}"))
+    }
+
+    /// Read a strongly-typed output by its [`TypedOutput`] handle.
+    ///
+    /// Returns `Arc<T>` rather than `&T` because the backing `OutputStore` sits
+    /// behind an `RwLock` whose guard cannot outlive this call.
+    #[inline]
+    pub fn get_typed<T: Any + Send + Sync>(
+        &self,
+        output: TypedOutput<T>,
+    ) -> Result<Arc<T>, TaskError> {
+        self.get_id::<T>(output.id())
     }
 
     fn get_slot<T: Any + Send + Sync>(
@@ -1001,6 +1333,12 @@ impl TaskContext {
             .is_some_and(|slot| self.shared.liveness.consumed(slot))
     }
 
+    /// True if the strongly-typed [`TypedOutput`] has a consumer or retain.
+    #[inline]
+    pub fn is_consumed_typed<T>(&self, output: TypedOutput<T>) -> bool {
+        self.is_consumed_id(output.id())
+    }
+
     /// Emit a static event for this step; `(event, key)` must be declared at registration.
     pub fn emit<T: Any + Send + Sync>(
         &self,
@@ -1011,7 +1349,7 @@ impl TaskContext {
         let declared = self
             .shared
             .event_emits
-            .get(self.task)
+            .get(self.task.index())
             .is_some_and(|list| list.iter().any(|(e, k)| e == event && k == key));
         if !declared {
             return Err(TaskError::new(format!(
@@ -1026,6 +1364,16 @@ impl TaskContext {
             .map_err(|_| TaskError::new("event store lock poisoned"))?;
         store.insert(event, key, self.task, Arc::new(value));
         Ok(())
+    }
+
+    /// Emit a strongly-typed static event for this step.
+    #[inline]
+    pub fn emit_topic<T: Any + Send + Sync>(
+        &self,
+        topic: EventTopic<T>,
+        value: T,
+    ) -> Result<(), TaskError> {
+        self.emit(topic.event(), topic.key(), value)
     }
 
     /// Read all static event payloads for `(event, key)` ordered by producer `TaskId`.
@@ -1050,6 +1398,18 @@ impl TaskContext {
             out.push((*producer, typed));
         }
         Ok(out)
+    }
+
+    /// Read all strongly-typed static event payloads for `topic` ordered by producer `TaskId`.
+    ///
+    /// Returns `Vec<(TaskId, Arc<T>)>` rather than `Vec<&T>` because the backing
+    /// `EventStore` sits behind a `Mutex` whose guard cannot outlive this call.
+    #[inline]
+    pub fn events_topic<T: Any + Send + Sync>(
+        &self,
+        topic: EventTopic<T>,
+    ) -> Result<Vec<(TaskId, Arc<T>)>, TaskError> {
+        self.events::<T>(topic.event(), topic.key())
     }
 }
 

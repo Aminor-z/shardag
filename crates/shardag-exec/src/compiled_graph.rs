@@ -10,18 +10,26 @@ use shardag_plan::CompiledDag;
 use crate::report::{RunError, RunReport};
 use crate::runner::{DagRunner, DagRunnerError};
 
-/// A compiled static graph with a fixed input type and its own worker pool.
+/// Combined per-run input and shared environment injected by
+/// [`CompiledGraph::run_with_env`], preventing type collisions inside `RunOptions::env`.
+pub struct GraphEnv<I, E> {
+    pub input: Arc<I>,
+    pub env: Arc<E>,
+}
+
+/// A compiled static graph with a fixed input type (and optional shared
+/// environment type `E`) and its own worker pool.
 ///
 /// The topology and runner are created once; each [`Self::run`] call supplies
 /// the same typed input. [`Self::run_with`] remains available for callers that
 /// intentionally share one runner across several graphs.
-pub struct CompiledGraph<I> {
+pub struct CompiledGraph<I, E = ()> {
     dag: CompiledDag,
     runner: DagRunner,
-    _marker: PhantomData<fn() -> I>,
+    _marker: PhantomData<fn() -> (I, E)>,
 }
 
-impl<I> CompiledGraph<I>
+impl<I, E> CompiledGraph<I, E>
 where
     I: Any + Send + Sync + 'static,
 {
@@ -32,6 +40,11 @@ where
             runner,
             _marker: PhantomData,
         }
+    }
+
+    /// Alias for [`Self::new`] when pairing a DAG with a runner for a typed environment `E`.
+    pub fn with_env_runner(dag: CompiledDag, runner: DagRunner) -> Self {
+        Self::new(dag, runner)
     }
 
     /// Compile-time helper that spawns a dedicated [`DagRunner`] with `workers` threads.
@@ -64,6 +77,40 @@ where
         T: Any + Clone + Send + Sync + 'static,
     {
         let report = self.run(input)?;
+        report
+            .get_output(output)
+            .map(|value| value.as_ref().clone())
+            .ok_or(RunError::MissingOutput {
+                task: output.task(),
+            })
+    }
+}
+
+impl<I, E> CompiledGraph<I, E>
+where
+    I: Any + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
+{
+    /// Execute one run injecting [`GraphEnv`] (both `input` and `env`) into `RunOptions::env`.
+    pub fn run_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, RunError> {
+        let combined = Arc::new(GraphEnv {
+            input: Arc::new(input),
+            env,
+        });
+        self.runner.run_compiled_with_env(&self.dag, combined)
+    }
+
+    /// Execute one run with [`GraphEnv`] and return a typed output directly.
+    pub fn run_output_with_env<T>(
+        &self,
+        input: I,
+        env: Arc<E>,
+        output: Output<T>,
+    ) -> Result<T, RunError>
+    where
+        T: Any + Clone + Send + Sync + 'static,
+    {
+        let report = self.run_with_env(input, env)?;
         report
             .get_output(output)
             .map(|value| value.as_ref().clone())

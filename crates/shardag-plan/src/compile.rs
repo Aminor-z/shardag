@@ -125,19 +125,19 @@ impl CompiledDag {
     }
 
     pub fn task_exec_kind(&self, id: TaskId) -> ExecKind {
-        self.plan.tasks[id].exec_kind()
+        self.plan.tasks[id.index()].exec_kind()
     }
 
     pub fn is_external(&self, id: TaskId) -> bool {
-        self.plan.tasks[id].is_external()
+        self.plan.tasks[id.index()].is_external()
     }
 
     pub fn name(&self, id: TaskId) -> &str {
-        self.plan.tasks[id].name()
+        self.plan.tasks[id.index()].name()
     }
 
     pub fn task_key(&self, id: TaskId) -> &str {
-        &self.plan.task_keys[id]
+        &self.plan.task_keys[id.index()]
     }
 
     pub fn task_id(&self, key: &str) -> Option<TaskId> {
@@ -149,15 +149,15 @@ impl CompiledDag {
     }
 
     pub fn scheduler_priority(&self, id: TaskId) -> u8 {
-        self.plan.priorities[id]
+        self.plan.priorities[id.index()]
     }
 
     pub fn bottom_level(&self, id: TaskId) -> u32 {
-        self.plan.bottom_levels[id]
+        self.plan.bottom_levels[id.index()]
     }
 
     pub fn task_phase(&self, id: TaskId) -> Option<TaskPhase> {
-        self.plan.task_phases[id]
+        self.plan.task_phases[id.index()]
     }
 
     pub fn phase_barriers(&self) -> bool {
@@ -169,19 +169,19 @@ impl CompiledDag {
     }
 
     pub fn writes(&self, id: TaskId) -> &[WriteScope] {
-        &self.plan.writes[id]
+        &self.plan.writes[id.index()]
     }
 
     pub fn reads(&self, id: TaskId) -> &[String] {
-        &self.plan.reads[id]
+        &self.plan.reads[id.index()]
     }
 
     pub fn dependencies(&self, id: TaskId) -> &[TaskId] {
-        &self.plan.deps[id]
+        &self.plan.deps[id.index()]
     }
 
     pub fn dependency_outputs(&self, id: TaskId) -> &[(TaskId, String)] {
-        &self.plan.dep_outputs[id]
+        &self.plan.dep_outputs[id.index()]
     }
 
     pub fn topological_order(&self) -> &[TaskId] {
@@ -197,11 +197,11 @@ impl CompiledDag {
     }
 
     pub fn task_resources(&self, id: TaskId) -> &[ResourceId] {
-        &self.plan.resource_use[id]
+        &self.plan.resource_use[id.index()]
     }
 
     pub fn declared_outputs(&self, id: TaskId) -> &[String] {
-        &self.plan.declared_outputs[id]
+        &self.plan.declared_outputs[id.index()]
     }
 
     pub fn consumer_count_id(&self, id: OutputId) -> u32 {
@@ -213,7 +213,7 @@ impl CompiledDag {
     }
 
     pub fn output_name(&self, id: OutputId) -> Option<&str> {
-        self.plan.id_names.get(id as usize).map(String::as_str)
+        self.plan.id_names.get(id.index()).map(String::as_str)
     }
 
     pub fn consumer_count(&self, producer: TaskId, output: &str) -> u32 {
@@ -507,7 +507,7 @@ impl CompiledPlan {
     #[inline]
     pub fn count_for(&self, slot: OutputSlot) -> u32 {
         match slot {
-            OutputSlot::Default(task) => self.default_consumer_counts[task],
+            OutputSlot::Default(task) => self.default_consumer_counts[task.index()],
             OutputSlot::Named(slot) => self.named_consumer_counts[slot],
         }
     }
@@ -538,7 +538,7 @@ impl CompiledPlan {
             max_fan_in = max_fan_in.max(deg);
             task_edges += deg;
             for &dep in task_deps {
-                dependents[dep].push(task);
+                dependents[dep.index()].push(TaskId::new(task));
             }
         }
         let has_dependents: Vec<bool> = dependents.iter().map(|d| !d.is_empty()).collect();
@@ -546,17 +546,17 @@ impl CompiledPlan {
         let id_names = parts.id_names;
         let mut layout = OutputLayout::new(n, id_names.len());
         for (task, &id) in parts.id_defaults.iter().enumerate() {
-            layout.bind_default_id(task, id);
+            layout.bind_default_id(TaskId::new(task), id);
         }
         for (task, ids) in parts.id_outputs.iter().enumerate() {
             for &id in ids {
-                layout.bind_producer(task, id);
+                layout.bind_producer(TaskId::new(task), id);
             }
         }
         let declared_outputs = parts.declared_outputs;
         for (task, outputs) in declared_outputs.iter().enumerate() {
             for name in outputs.iter().filter(|name| *name != DEFAULT_OUTPUT) {
-                layout.ensure_named(task, name);
+                layout.ensure_named(TaskId::new(task), name);
             }
         }
         for reqs in &dep_outputs {
@@ -590,7 +590,7 @@ impl CompiledPlan {
                     .expect("layout allocated all declared dependency outputs")
                 {
                     OutputSlot::Default(producer) => {
-                        default_consumer_counts[producer] += 1;
+                        default_consumer_counts[producer.index()] += 1;
                         dep_default[task].push(producer);
                     }
                     OutputSlot::Named(slot) => {
@@ -606,7 +606,7 @@ impl CompiledPlan {
         for (task, name) in &parts.retained_outputs {
             if let Some(slot) = layout.slot(*task, name) {
                 match slot {
-                    OutputSlot::Default(task) => default_retained[task] = true,
+                    OutputSlot::Default(task) => default_retained[task.index()] = true,
                     OutputSlot::Named(slot) => named_retained[slot] = true,
                 }
             }
@@ -614,7 +614,7 @@ impl CompiledPlan {
         for &id in &parts.retained_ids {
             let slot = layout.slot_for_id(id).unwrap_or_else(|| layout.ensure_id(id));
             match slot {
-                OutputSlot::Default(task) => default_retained[task] = true,
+                OutputSlot::Default(task) => default_retained[task.index()] = true,
                 OutputSlot::Named(slot) => named_retained[slot] = true,
             }
         }
@@ -624,7 +624,7 @@ impl CompiledPlan {
             for &id in ids {
                 let slot = layout.slot_for_id(id).unwrap_or_else(|| layout.ensure_id(id));
                 match slot {
-                    OutputSlot::Default(task) => default_consumer_counts[task] += 1,
+                    OutputSlot::Default(task) => default_consumer_counts[task.index()] += 1,
                     OutputSlot::Named(slot) => named_consumer_counts[slot] += 1,
                 }
                 id_dep_slots[task].push(slot);
@@ -644,7 +644,10 @@ impl CompiledPlan {
         let liveness = Arc::new(OutputLiveness::new(default_consumed, named_consumed));
 
         let mut indegree = initial_indegree.clone();
-        let mut current: Vec<TaskId> = (0..n).filter(|&i| indegree[i] == 0).collect();
+        let mut current: Vec<TaskId> = (0..n)
+            .filter(|&i| indegree[i] == 0)
+            .map(TaskId::new)
+            .collect();
         let mut levels: Vec<Vec<TaskId>> = Vec::new();
         let mut topo_order = Vec::with_capacity(n);
         let mut max_ready_width = 0u32;
@@ -654,9 +657,9 @@ impl CompiledPlan {
             let mut next = Vec::new();
             for &id in &current {
                 topo_order.push(id);
-                for &dep in &dependents[id] {
-                    indegree[dep] -= 1;
-                    if indegree[dep] == 0 {
+                for &dep in &dependents[id.index()] {
+                    indegree[dep.index()] -= 1;
+                    if indegree[dep.index()] == 0 {
                         next.push(dep);
                     }
                 }
@@ -666,8 +669,9 @@ impl CompiledPlan {
 
         let mut bottom_levels = vec![1u32; n];
         for &id in topo_order.iter().rev() {
-            for &next in &dependents[id] {
-                bottom_levels[id] = bottom_levels[id].max(bottom_levels[next] + 1);
+            for &next in &dependents[id.index()] {
+                bottom_levels[id.index()] =
+                    bottom_levels[id.index()].max(bottom_levels[next.index()] + 1);
             }
         }
         let critical_path = bottom_levels.iter().copied().max().unwrap_or(0);
@@ -692,7 +696,7 @@ impl CompiledPlan {
         let name_to_resource: HashMap<&str, ResourceId> = resource_names
             .iter()
             .enumerate()
-            .map(|(id, name)| (name.as_str(), id))
+            .map(|(id, name)| (name.as_str(), ResourceId::new(id)))
             .collect();
         let resource_use: Vec<Vec<ResourceId>> = parts
             .resources
@@ -740,7 +744,7 @@ impl CompiledPlan {
         let task_ids = task_keys
             .iter()
             .enumerate()
-            .map(|(index, key)| (key.clone(), index))
+            .map(|(index, key)| (key.clone(), TaskId::new(index)))
             .collect();
 
         let diagnostics = PlanDiagnostics {

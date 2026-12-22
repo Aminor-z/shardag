@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use shardag_graph::{
-    Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PruneReason, TaskContext,
+    Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PruneReason, ResourceId, TaskContext,
     TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
     validate_task_outputs,
 };
@@ -359,7 +359,7 @@ impl Job {
 
         let mut ready_bits = [0u64; 4];
         for &id in plan.initial_ready() {
-            let level = priorities[id] as usize;
+            let level = priorities[id.index()] as usize;
             ready[level].push_back(id);
             ready_bits[level / 64] |= 1u64 << (level % 64);
         }
@@ -1034,17 +1034,17 @@ impl DagRunner {
         let n = plan.tasks().len();
         let mut duration = vec![0.005f64; n];
         for timing in &report.timings {
-            if timing.id < n {
-                duration[timing.id] = timing.duration.as_secs_f64().max(0.000_001);
+            if timing.id.index() < n {
+                duration[timing.id.index()] = timing.duration.as_secs_f64().max(0.000_001);
             }
         }
         let mut weighted = vec![0.0f64; n];
         for &id in plan.topo_order().iter().rev() {
             let mut downstream = 0.0f64;
-            for &next in &plan.dependents()[id] {
-                downstream = downstream.max(weighted[next]);
+            for &next in &plan.dependents()[id.index()] {
+                downstream = downstream.max(weighted[next.index()]);
             }
-            weighted[id] = duration[id] + downstream;
+            weighted[id.index()] = duration[id.index()] + downstream;
         }
         let max = weighted.iter().copied().fold(0.0f64, f64::max).max(1e-9);
         let values: Vec<u8> = (0..n)
@@ -1315,14 +1315,14 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
         if rt.aborted {
             break;
         }
-        if rt.state[id] != TaskState::Pending {
+        if rt.state[id.index()] != TaskState::Pending {
             continue;
         }
-        if job.plan.deps()[id]
+        if job.plan.deps()[id.index()]
             .iter()
-            .any(|dep| rt.state[*dep] != TaskState::Done)
+            .any(|dep| rt.state[dep.index()] != TaskState::Done)
         {
-            rt.state[id] = TaskState::Skipped;
+            rt.state[id.index()] = TaskState::Skipped;
             rt.skipped.push(SkippedTask {
                 id,
                 reason: SkipReason::Pruned { task: id },
@@ -1337,7 +1337,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
         }
 
         let ctx = job.context.for_task(id);
-        let task = &job.plan.tasks()[id];
+        let task = &job.plan.tasks()[id.index()];
         if task.is_external() {
             let Some(prepare) = task.external_prepare().cloned() else {
                 collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
@@ -1530,7 +1530,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
             match write_res.expect("handled Err above") {
                 Ok(released) => {
                     rt.released_outputs += released;
-                    rt.state[id] = TaskState::Done;
+                    rt.state[id.index()] = TaskState::Done;
                     rt.completed.push(id);
                 }
                 Err(err) => {
@@ -1543,7 +1543,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
         }
 
         let timing = TaskTimingScope::start::<PROFILED>(job);
-        let continuation = rt.continuations[id].take();
+        let continuation = rt.continuations[id.index()].take();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             task.run_outcome_with_continuation(&ctx, continuation)
         }));
@@ -1556,7 +1556,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 match validate_and_write_outputs(&job.plan, &job.outputs, id, outputs) {
                     Ok(released) => {
                         rt.released_outputs += released;
-                        rt.state[id] = TaskState::Done;
+                        rt.state[id.index()] = TaskState::Done;
                         rt.completed.push(id);
                     }
                     Err(err) => {
@@ -1575,7 +1575,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
             }
             Ok(TaskResult::Prune(reason)) => {
                 collect_consumed_releases(&job.plan, &mut rt, id, &mut release_defaults, &mut release_named);
-                rt.state[id] = TaskState::Pruned;
+                rt.state[id.index()] = TaskState::Pruned;
                 rt.pruned.push(PrunedTask {
                     id,
                     reason: PruneReason(reason.0),
@@ -1625,20 +1625,25 @@ fn annotate_timings(plan: &CompiledPlan, timings: &mut [TaskTiming]) {
     let mut start = vec![None; n];
     let mut ends = vec![Duration::ZERO; n];
     for timing in timings.iter() {
-        if let Some(slot) = start.get_mut(timing.id) {
+        if let Some(slot) = start.get_mut(timing.id.index()) {
             *slot = Some(timing.started_at);
         }
-        if let Some(slot) = ends.get_mut(timing.id) {
+        if let Some(slot) = ends.get_mut(timing.id.index()) {
             *slot = timing.started_at + timing.duration;
         }
     }
     for timing in timings.iter_mut() {
         let dep_end = plan
             .deps()
-            .get(timing.id)
+            .get(timing.id.index())
             .into_iter()
             .flatten()
-            .filter_map(|&dep| start.get(dep).and_then(|value| *value).map(|_| ends[dep]))
+            .filter_map(|&dep| {
+                start
+                    .get(dep.index())
+                    .and_then(|value| *value)
+                    .map(|_| ends[dep.index()])
+            })
             .max()
             .unwrap_or(Duration::ZERO);
         timing.wait = timing.started_at.saturating_sub(dep_end);
@@ -1652,7 +1657,7 @@ fn compute_critical_path(plan: &CompiledPlan, timings: &[TaskTiming]) -> Vec<Tas
     let n = plan.tasks().len();
     let mut durations = vec![Duration::ZERO; n];
     for timing in timings {
-        if let Some(slot) = durations.get_mut(timing.id) {
+        if let Some(slot) = durations.get_mut(timing.id.index()) {
             *slot = timing.duration;
         }
     }
@@ -1661,30 +1666,30 @@ fn compute_critical_path(plan: &CompiledPlan, timings: &[TaskTiming]) -> Vec<Tas
     for &id in plan.topo_order() {
         let mut dep_end = Duration::ZERO;
         let mut chosen = None;
-        for &dep in &plan.deps()[id] {
-            let candidate = finish[dep];
+        for &dep in &plan.deps()[id.index()] {
+            let candidate = finish[dep.index()];
             if chosen.is_none() || candidate > dep_end {
                 dep_end = candidate;
                 chosen = Some(dep);
             }
         }
-        finish[id] = dep_end + durations[id];
-        previous[id] = chosen;
+        finish[id.index()] = dep_end + durations[id.index()];
+        previous[id.index()] = chosen;
     }
 
     let mut end = None;
     let mut end_time = Duration::ZERO;
     for &id in plan.topo_order() {
-        if end.is_none() || finish[id] > end_time {
+        if end.is_none() || finish[id.index()] > end_time {
             end = Some(id);
-            end_time = finish[id];
+            end_time = finish[id.index()];
         }
     }
     let mut path = Vec::new();
     let mut current = end;
     while let Some(id) = current {
         path.push(id);
-        current = previous[id];
+        current = previous[id.index()];
     }
     path.reverse();
     path
@@ -1698,14 +1703,15 @@ fn collect_report<const PROFILED: bool>(
     let elapsed = job.start.elapsed();
     if runtime.aborted {
         let failure = runtime.failures.first().cloned().unwrap_or(Failure {
-            id: usize::MAX,
+            id: TaskId::MAX,
             name: "<aborted>".to_string(),
             message: "run was aborted".to_string(),
             code: None,
         });
         let skipped: Vec<TaskId> = (0..job.plan.tasks().len())
-            .filter(|id| runtime.state[*id] != TaskState::Done)
-            .filter(|id| *id != failure.id)
+            .filter(|&idx| runtime.state[idx] != TaskState::Done)
+            .map(TaskId::new)
+            .filter(|&id| id != failure.id)
             .collect();
         return (Err(RunError::TaskFailed { failure, skipped }), None);
     }
@@ -2289,7 +2295,7 @@ fn complete_external_request<const PROFILED: bool>(
                     &mut release_defaults,
                     &mut release_named,
                 );
-                let name = job.plan.tasks()[id].name().to_string();
+                let name = job.plan.tasks()[id.index()].name().to_string();
                 handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
                 let to_cancel = if rt.aborted {
                     drain_cancels(&mut rt)
@@ -2343,12 +2349,12 @@ fn complete_external_request<const PROFILED: bool>(
         match write_res.expect("Ok branch always sets write_res") {
             Ok(released) => {
                 rt.released_outputs += released;
-                rt.state[id] = TaskState::Done;
+                rt.state[id.index()] = TaskState::Done;
                 rt.completed.push(id);
                 ready_pushes += push_successors(&job.plan, &mut rt, id);
             }
             Err(err) => {
-                let name = job.plan.tasks()[id].name().to_string();
+                let name = job.plan.tasks()[id.index()].name().to_string();
                 handle_failure(&job.plan, &mut rt, id, &name, err, job.options.failure_policy);
             }
         }
@@ -2421,7 +2427,7 @@ fn expire_external_deadlines<const PROFILED: bool>(
 
         unblocked += release_resources(&job.plan, rt, id);
         collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
-        let name = job.plan.tasks()[id].name().to_string();
+        let name = job.plan.tasks()[id.index()].name().to_string();
         handle_failure(
             &job.plan,
             rt,
@@ -2447,7 +2453,7 @@ fn submit_external_task<const PROFILED: bool>(
     release_defaults: &mut Vec<TaskId>,
     release_named: &mut Vec<usize>,
 ) {
-    let task = &job.plan.tasks()[id];
+    let task = &job.plan.tasks()[id.index()];
     let ctx = job.context.for_task(id);
     let prepare = task.external_prepare().cloned();
 
@@ -2556,7 +2562,7 @@ fn submit_external_task<const PROFILED: bool>(
                 deadline,
             },
         );
-        rt.state[id] = TaskState::AwaitingExternal;
+        rt.state[id.index()] = TaskState::AwaitingExternal;
         // Release the CPU worker slot atomically while transitioning to
         // AwaitingExternal so the worker immediately picks up other CPU tasks.
         claimed.release(&mut rt);
@@ -2687,21 +2693,21 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                             let _ = after_lock;
                             let mut guard = RunningTask::new(&job.state);
                             guard.claim(&mut rt);
-                            if !has_external || !job.plan.tasks()[id].is_external() {
+                            if !has_external || !job.plan.tasks()[id.index()].is_external() {
                                 rt.max_concurrency = rt.max_concurrency.max(rt.running);
                             }
-                            rt.state[id] = TaskState::Running;
-                            let continuation = rt.continuations[id].take();
+                            rt.state[id.index()] = TaskState::Running;
+                            let continuation = rt.continuations[id.index()].take();
                             break (id, guard, continuation);
                         }
                         Some(TakeResult::CheckSkip(id)) => {
                             let mut guard = RunningTask::new(&job.state);
                             guard.claim(&mut rt);
-                            rt.state[id] = TaskState::Running;
+                            rt.state[id.index()] = TaskState::Running;
                             drop(rt);
 
                             let skip_started = trace_now::<PROFILED>(job);
-                            let policy = job.plan.skip()[id]
+                            let policy = job.plan.skip()[id.index()]
                                 .as_ref()
                                 .expect("CheckSkip only returned when policy exists");
                             let ctx = job.context.for_task(id);
@@ -2713,7 +2719,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     flusher.record::<PROFILED>(WorkerPhase::SkipCheck, skip_started);
                                     rt = lock(&job.state.0);
                                     if rt.aborted {
-                                        rt.state[id] = TaskState::Pending;
+                                        rt.state[id.index()] = TaskState::Pending;
                                         guard.release(&mut rt);
                                         let finishing = rt.running == 0;
                                         let wakes = compute_job_wakes(&mut rt, 0, self_claims_for(shared), finishing);
@@ -2724,13 +2730,13 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                         }
                                         continue 'work;
                                     }
-                                    let blocking = job.plan.resource_use()[id]
+                                    let blocking = job.plan.resource_use()[id.index()]
                                         .iter()
                                         .copied()
-                                        .find(|&resource| rt.resource_owner[resource].is_some());
+                                        .find(|&resource| rt.resource_owner[resource.index()].is_some());
                                     if let Some(resource) = blocking {
-                                        rt.state[id] = TaskState::Pending;
-                                        rt.blocked[resource].push_back(id);
+                                        rt.state[id.index()] = TaskState::Pending;
+                                        rt.blocked[resource.index()].push_back(id);
                                         let unblocked = wake_free_resources_except(
                                             &job.plan,
                                             &mut rt,
@@ -2744,13 +2750,13 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                         after_lock = trace_now::<PROFILED>(job);
                                         continue;
                                     }
-                                    for &resource in &job.plan.resource_use()[id] {
-                                        rt.resource_owner[resource] = Some(id);
+                                    for &resource in &job.plan.resource_use()[id.index()] {
+                                        rt.resource_owner[resource.index()] = Some(id);
                                     }
-                                    if !has_external || !job.plan.tasks()[id].is_external() {
+                                    if !has_external || !job.plan.tasks()[id.index()].is_external() {
                                         rt.max_concurrency = rt.max_concurrency.max(rt.running);
                                     }
-                                    let continuation = rt.continuations[id].take();
+                                    let continuation = rt.continuations[id.index()].take();
                                     break (id, guard, continuation);
                                 }
                                 Ok(true) => {
@@ -2780,13 +2786,13 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                         match write_res {
                                             Ok(Ok(released)) => {
                                                 rt.released_outputs += released;
-                                                rt.state[id] = TaskState::Done;
+                                                rt.state[id.index()] = TaskState::Done;
                                                 rt.completed.push(id);
                                                 rt.skipped_nodes.push(id);
                                                 ready_pushes += push_successors(&job.plan, &mut rt, id);
                                             }
                                             Ok(Err(err)) => {
-                                                let name = job.plan.tasks()[id].name().to_string();
+                                                let name = job.plan.tasks()[id.index()].name().to_string();
                                                 handle_failure(
                                                     &job.plan,
                                                     &mut rt,
@@ -2797,7 +2803,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                                 );
                                             }
                                             Err(_) => {
-                                                let name = job.plan.tasks()[id].name().to_string();
+                                                let name = job.plan.tasks()[id.index()].name().to_string();
                                                 handle_failure(
                                                     &job.plan,
                                                     &mut rt,
@@ -2847,7 +2853,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                             &mut release_defaults,
                                             &mut release_named,
                                         );
-                                        let name = job.plan.tasks()[id].name().to_string();
+                                        let name = job.plan.tasks()[id.index()].name().to_string();
                                         handle_failure(
                                             &job.plan,
                                             &mut rt,
@@ -2967,7 +2973,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             }
         };
 
-        if has_external && job.plan.tasks()[id].is_external() {
+        if has_external && job.plan.tasks()[id.index()].is_external() {
             submit_external_task::<PROFILED>(
                 worker,
                 job,
@@ -3008,9 +3014,9 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         };
         flusher.push::<PROFILED>(WorkerPhase::Dispatch, dispatch_started, pre_task_ts);
         let _trace = (PROFILED && job.options.collect_timings)
-            .then(|| TaskTraceGuard::enter(id, job.start));
+            .then(|| TaskTraceGuard::enter(id.index(), job.start));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.plan.tasks()[id].run_outcome_with_continuation(&ctx, continuation)
+            job.plan.tasks()[id.index()].run_outcome_with_continuation(&ctx, continuation)
         }));
         let after_task = if PROFILED
             && (job.options.collect_timings || job.options.collect_worker_trace)
@@ -3060,12 +3066,12 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 match res {
                     Ok(released) => {
                         rt.released_outputs += released;
-                        rt.state[id] = TaskState::Done;
+                        rt.state[id.index()] = TaskState::Done;
                         rt.completed.push(id);
                         unblocked + push_successors(&job.plan, &mut rt, id)
                     }
                     Err(err) => {
-                        let name = job.plan.tasks()[id].name().to_string();
+                        let name = job.plan.tasks()[id.index()].name().to_string();
                         handle_failure(
                             &job.plan,
                             &mut rt,
@@ -3079,8 +3085,8 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 }
             }
             DoneOutcome::Yield(continuation) => {
-                rt.continuations[id] = Some(continuation);
-                rt.state[id] = TaskState::Pending;
+                rt.continuations[id.index()] = Some(continuation);
+                rt.state[id.index()] = TaskState::Pending;
                 let unblocked = release_resources(&job.plan, &mut rt, id);
                 push_ready(&mut rt, id);
                 unblocked + 1
@@ -3094,7 +3100,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     &mut release_defaults,
                     &mut release_named,
                 );
-                rt.state[id] = TaskState::Pruned;
+                rt.state[id.index()] = TaskState::Pruned;
                 rt.pruned.push(PrunedTask {
                     id,
                     reason: PruneReason(reason.0),
@@ -3111,7 +3117,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     &mut release_defaults,
                     &mut release_named,
                 );
-                let name = job.plan.tasks()[id].name().to_string();
+                let name = job.plan.tasks()[id.index()].name().to_string();
                 handle_failure(
                     &job.plan,
                     &mut rt,
@@ -3131,7 +3137,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     &mut release_defaults,
                     &mut release_named,
                 );
-                let name = job.plan.tasks()[id].name().to_string();
+                let name = job.plan.tasks()[id.index()].name().to_string();
                 handle_failure(
                     &job.plan,
                     &mut rt,
@@ -3183,7 +3189,7 @@ fn handle_failure(
     err: TaskError,
     policy: FailurePolicy,
 ) {
-    rt.state[id] = TaskState::Failed;
+    rt.state[id.index()] = TaskState::Failed;
     rt.failures.push(Failure {
         id,
         name: name.to_string(),
@@ -3201,15 +3207,15 @@ fn handle_failure(
 }
 
 fn propagate_skip(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId, reason: SkipReason) {
-    let mut stack: Vec<TaskId> = plan.dependents()[id].iter().rev().copied().collect();
+    let mut stack: Vec<TaskId> = plan.dependents()[id.index()].iter().rev().copied().collect();
     while let Some(next) = stack.pop() {
-        if rt.state[next] != TaskState::Pending {
+        if rt.state[next.index()] != TaskState::Pending {
             continue;
         }
-        rt.state[next] = TaskState::Skipped;
+        rt.state[next.index()] = TaskState::Skipped;
         rt.skipped.push(SkippedTask { id: next, reason });
-        for &downstream in plan.dependents()[next].iter().rev() {
-            if rt.state[downstream] == TaskState::Pending {
+        for &downstream in plan.dependents()[next.index()].iter().rev() {
+            if rt.state[downstream.index()] == TaskState::Pending {
                 stack.push(downstream);
             }
         }
@@ -3218,15 +3224,15 @@ fn propagate_skip(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId, reason: Ski
 
 fn push_successors(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
     let mut pushes = 0;
-    let dependents = &plan.dependents()[id];
+    let dependents = &plan.dependents()[id.index()];
     for &next in dependents {
-        if rt.state[next] != TaskState::Pending {
+        if rt.state[next.index()] != TaskState::Pending {
             continue;
         }
-        if rt.indegree[next] > 0 {
-            rt.indegree[next] -= 1;
+        if rt.indegree[next.index()] > 0 {
+            rt.indegree[next.index()] -= 1;
         }
-        if rt.indegree[next] == 0 {
+        if rt.indegree[next.index()] == 0 {
             push_ready(rt, next);
             pushes += 1;
         }
@@ -3241,7 +3247,7 @@ fn try_skip_serial(
     release_defaults: &mut Vec<TaskId>,
     release_named: &mut Vec<usize>,
 ) -> bool {
-    let Some(policy) = job.plan.skip()[id].as_ref() else {
+    let Some(policy) = job.plan.skip()[id.index()].as_ref() else {
         return false;
     };
     let ctx = job.context.for_task(id);
@@ -3258,17 +3264,17 @@ fn try_skip_serial(
                 {
                     Ok(released) => {
                         rt.released_outputs += released;
-                        rt.state[id] = TaskState::Done;
+                        rt.state[id.index()] = TaskState::Done;
                         rt.completed.push(id);
                         rt.skipped_nodes.push(id);
                     }
                     Err(err) => {
-                        let name = job.plan.tasks()[id].name().to_string();
+                        let name = job.plan.tasks()[id.index()].name().to_string();
                         handle_failure(&job.plan, rt, id, &name, err, job.options.failure_policy);
                     }
                 },
                 Err(_) => {
-                    let name = job.plan.tasks()[id].name().to_string();
+                    let name = job.plan.tasks()[id.index()].name().to_string();
                     handle_failure(
                         &job.plan,
                         rt,
@@ -3283,7 +3289,7 @@ fn try_skip_serial(
         }
         Err(_) => {
             collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
-            let name = job.plan.tasks()[id].name().to_string();
+            let name = job.plan.tasks()[id.index()].name().to_string();
             handle_failure(
                 &job.plan,
                 rt,
@@ -3306,14 +3312,14 @@ fn validate_and_write_outputs(
     validate_task_outputs(
         plan.layout(),
         id,
-        &plan.declared_outputs()[id],
-        &plan.id_output_ids()[id],
+        &plan.declared_outputs()[id.index()],
+        &plan.id_output_ids()[id.index()],
         &values,
     )?;
     if values.is_empty() {
         return Ok(0);
     }
-    let leaf = !plan.has_dependents()[id];
+    let leaf = !plan.has_dependents()[id.index()];
     let default_counts = plan.default_consumer_counts();
     let default_retained = plan.default_retained();
     let named_counts = plan.named_consumer_counts();
@@ -3327,7 +3333,7 @@ fn validate_and_write_outputs(
     let mut to_drop: Vec<TaskOutput> = Vec::new();
 
     if let Some(value) = default {
-        if default_counts[id] > 0 || leaf || default_retained[id] {
+        if default_counts[id.index()] > 0 || leaf || default_retained[id.index()] {
             store_default = Some(value);
         } else {
             released += 1;
@@ -3338,7 +3344,7 @@ fn validate_and_write_outputs(
         match layout.slot_for_id(output_id) {
             Some(slot) => {
                 let (needed, retained) = match slot {
-                    OutputSlot::Default(t) => (default_counts[t], default_retained[t]),
+                    OutputSlot::Default(t) => (default_counts[t.index()], default_retained[t.index()]),
                     OutputSlot::Named(s) => (named_counts[s], named_retained[s]),
                 };
                 if needed > 0 || leaf || retained {
@@ -3362,7 +3368,7 @@ fn validate_and_write_outputs(
                 continue;
             };
             let (needed, retained) = match slot {
-                OutputSlot::Default(t) => (default_counts[t], default_retained[t]),
+                OutputSlot::Default(t) => (default_counts[t.index()], default_retained[t.index()]),
                 OutputSlot::Named(s) => (named_counts[s], named_retained[s]),
             };
             if needed > 0 || leaf || retained {
@@ -3379,14 +3385,14 @@ fn validate_and_write_outputs(
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(value) = store_default
-            && let Some(prev) = store.defaults[id].replace(value)
+            && let Some(prev) = store.defaults[id.index()].replace(value)
         {
             to_drop.push(prev);
         }
         for (slot, value) in store_slots {
             match slot {
                 OutputSlot::Default(t) => {
-                    if let Some(prev) = store.defaults[t].replace(value) {
+                    if let Some(prev) = store.defaults[t.index()].replace(value) {
                         to_drop.push(prev);
                     }
                 }
@@ -3411,16 +3417,16 @@ fn collect_consumed_releases(
 ) {
     release_defaults.clear();
     release_named.clear();
-    for &producer in &plan.dep_default()[id] {
-        let count = &mut rt.default_consumer_counts[producer];
+    for &producer in &plan.dep_default()[id.index()] {
+        let count = &mut rt.default_consumer_counts[producer.index()];
         if *count > 0 {
             *count -= 1;
-            if *count == 0 && !plan.default_retained()[producer] {
+            if *count == 0 && !plan.default_retained()[producer.index()] {
                 release_defaults.push(producer);
             }
         }
     }
-    for &slot in &plan.dep_named()[id] {
+    for &slot in &plan.dep_named()[id.index()] {
         let count = &mut rt.named_consumer_counts[slot];
         if *count > 0 {
             *count -= 1;
@@ -3429,13 +3435,13 @@ fn collect_consumed_releases(
             }
         }
     }
-    for &slot in &plan.id_dep_slots()[id] {
+    for &slot in &plan.id_dep_slots()[id.index()] {
         match slot {
             OutputSlot::Default(task) => {
-                let count = &mut rt.default_consumer_counts[task];
+                let count = &mut rt.default_consumer_counts[task.index()];
                 if *count > 0 {
                     *count -= 1;
-                    if *count == 0 && !plan.default_retained()[task] {
+                    if *count == 0 && !plan.default_retained()[task.index()] {
                         release_defaults.push(task);
                     }
                 }
@@ -3469,7 +3475,7 @@ fn drop_released_outputs(
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for &producer in release_defaults {
-            if let Some(val) = store.defaults[producer].take() {
+            if let Some(val) = store.defaults[producer.index()].take() {
                 garbage.push(val);
             }
         }
@@ -3482,20 +3488,20 @@ fn drop_released_outputs(
     drop(garbage);
 }
 
-fn wake_one_blocked(plan: &CompiledPlan, rt: &mut Runtime, resource: usize) -> usize {
-    if rt.resource_owner[resource].is_some() {
+fn wake_one_blocked(plan: &CompiledPlan, rt: &mut Runtime, resource: ResourceId) -> usize {
+    if rt.resource_owner[resource.index()].is_some() {
         return 0;
     }
-    while let Some(waiting_id) = rt.blocked[resource].pop_front() {
-        if rt.state[waiting_id] != TaskState::Pending {
+    while let Some(waiting_id) = rt.blocked[resource.index()].pop_front() {
+        if rt.state[waiting_id.index()] != TaskState::Pending {
             continue;
         }
-        let other_blocking = plan.resource_use()[waiting_id]
+        let other_blocking = plan.resource_use()[waiting_id.index()]
             .iter()
             .copied()
-            .find(|&r| r != resource && rt.resource_owner[r].is_some());
+            .find(|&r| r != resource && rt.resource_owner[r.index()].is_some());
         if let Some(other) = other_blocking {
-            rt.blocked[other].push_back(waiting_id);
+            rt.blocked[other.index()].push_back(waiting_id);
             continue;
         }
         push_ready(rt, waiting_id);
@@ -3512,14 +3518,14 @@ fn wake_free_resources_except(
     plan: &CompiledPlan,
     rt: &mut Runtime,
     id: TaskId,
-    except: Option<usize>,
+    except: Option<ResourceId>,
 ) -> usize {
     let mut unblocked = 0;
-    for &resource in &plan.resource_use()[id] {
+    for &resource in &plan.resource_use()[id.index()] {
         if Some(resource) == except {
             continue;
         }
-        if rt.resource_owner[resource].is_none() {
+        if rt.resource_owner[resource.index()].is_none() {
             unblocked += wake_one_blocked(plan, rt, resource);
         }
     }
@@ -3528,8 +3534,8 @@ fn wake_free_resources_except(
 
 fn release_resources(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
     let mut unblocked = 0;
-    for &resource in &plan.resource_use()[id] {
-        rt.resource_owner[resource] = None;
+    for &resource in &plan.resource_use()[id.index()] {
+        rt.resource_owner[resource.index()] = None;
         unblocked += wake_one_blocked(plan, rt, resource);
     }
     unblocked
@@ -3537,7 +3543,7 @@ fn release_resources(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize
 
 #[inline]
 fn push_ready(rt: &mut Runtime, id: TaskId) {
-    let level = rt.priorities[id] as usize;
+    let level = rt.priorities[id.index()] as usize;
     rt.ready[level].push_back(id);
     rt.ready_bits[level / 64] |= 1u64 << (level % 64);
 }
@@ -3562,26 +3568,26 @@ fn take_ready(
         if bucket.is_empty() {
             rt.ready_bits[level / 64] &= !(1u64 << (level % 64));
         }
-        if rt.state[id] != TaskState::Pending {
+        if rt.state[id.index()] != TaskState::Pending {
             let unblocked = wake_free_resources(plan, rt, id);
             if unblocked > 0 {
                 rt.pending_wakes += unblocked;
             }
             continue;
         }
-        if has_skip && plan.skip()[id].is_some() {
+        if has_skip && plan.skip()[id.index()].is_some() {
             return Some(TakeResult::CheckSkip(id));
         }
-        let blocking = plan.resource_use()[id]
+        let blocking = plan.resource_use()[id.index()]
             .iter()
             .copied()
-            .find(|&resource| rt.resource_owner[resource].is_some());
+            .find(|&resource| rt.resource_owner[resource.index()].is_some());
         if let Some(resource) = blocking {
-            rt.blocked[resource].push_back(id);
+            rt.blocked[resource.index()].push_back(id);
             continue;
         }
-        for &resource in &plan.resource_use()[id] {
-            rt.resource_owner[resource] = Some(id);
+        for &resource in &plan.resource_use()[id.index()] {
+            rt.resource_owner[resource.index()] = Some(id);
         }
         return Some(TakeResult::Ready(id));
     }

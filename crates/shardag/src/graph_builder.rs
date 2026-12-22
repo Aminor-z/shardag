@@ -1,18 +1,19 @@
 //! Typed graph builder facade.
 //!
-//! [`DagGraph<I>`] fixes the graph input type once and owns the underlying
-//! [`DagRegistry`], so upper layers don't repeat the input type across
-//! registration and compilation.
+//! [`DagGraph<I, E>`] fixes the graph input type (and optional shared
+//! environment type `E`) once and owns the underlying [`DagRegistry`], so upper
+//! layers don't repeat those types across registration and compilation.
 
 use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
 
-use shardag_exec::{CompiledGraph, DagRunner, RunReport};
+use shardag_exec::{CompiledGraph, DagRunner, GraphEnv, RunReport};
 use shardag_graph::{
-    DagRegistry, DagTaskGroup, DataHandle, DataInput, DeviceClass, ExternalSubmitRequest, Output,
-    OutputHandle, ShardColumns, Sharded, TaskContext, TaskError, TaskId, TaskOutputs,
-    TaskRegistration,
+    DagRegistry, DagTaskGroup, DataHandle, DataInput, DeviceClass, ExternalOp,
+    ExternalSubmitRequest, Output, OutputHandle, ShardColumns, Sharded, TaskContext, TaskError,
+    TaskId, TaskOutputs, TaskRegistration,
 };
 use shardag_plan::{CompiledDag, compile_registry};
 
@@ -41,21 +42,21 @@ use crate::error::DagError;
 /// # Ok(())
 /// # }
 /// ```
-pub struct DagGraph<I> {
+pub struct DagGraph<I, E = ()> {
     registry: DagRegistry,
-    _marker: PhantomData<fn() -> I>,
+    _marker: PhantomData<fn() -> (I, E)>,
 }
 
 /// A compiled graph whose single typed output is part of the run contract.
 ///
 /// This is the upper-layer `graph(input) -> output` form: callers don't carry
 /// an [`Output<T>`] handle next to the compiled graph.
-pub struct GraphRun<I, O> {
-    graph: CompiledGraph<I>,
+pub struct GraphRun<I, O, E = ()> {
+    graph: CompiledGraph<I, E>,
     output: Output<O>,
 }
 
-impl<I, O> GraphRun<I, O>
+impl<I, O, E> GraphRun<I, O, E>
 where
     I: Any + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
@@ -85,7 +86,90 @@ where
     }
 }
 
-impl<I> DagGraph<I>
+impl<I, O, E> GraphRun<I, O, E>
+where
+    I: Any + Send + Sync + 'static,
+    O: Any + Clone + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
+{
+    /// Execute one run with a typed shared environment wrapped alongside `input`
+    /// in [`GraphEnv<I, E>`], returning the registered output directly.
+    pub fn run_with_env(&self, input: I, env: Arc<E>) -> Result<O, DagError> {
+        self.graph
+            .run_output_with_env(input, env, self.output)
+            .map_err(DagError::Run)
+    }
+
+    /// Execute one run with a typed shared environment wrapped alongside `input`
+    /// in [`GraphEnv<I, E>`], returning the full [`RunReport`].
+    pub fn run_report_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, DagError> {
+        self.graph
+            .run_with_env(input, env)
+            .map_err(DagError::Run)
+    }
+}
+
+impl<I, E> DagGraph<I, E>
+where
+    I: Any + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
+{
+    /// Create a graph builder with explicit input type `I` and shared environment type `E`.
+    pub fn with_env(namespace: impl Into<String>) -> Self {
+        Self::new(namespace)
+    }
+
+    /// Register a root CPU task that reads the typed input `I` from [`GraphEnv<I, E>`].
+    pub fn register_input_with_env(&mut self, name: &str) -> Result<Output<I>, DagError>
+    where
+        I: Clone,
+    {
+        let id = self
+            .registry
+            .register(name, |ctx| {
+                let graph_env = ctx.env::<GraphEnv<I, E>>().ok_or_else(|| {
+                    TaskError::new(format!(
+                        "missing GraphEnv<{}, {}> in run environment (call run_with_env)",
+                        std::any::type_name::<I>(),
+                        std::any::type_name::<E>()
+                    ))
+                })?;
+                Ok(TaskOutputs::single(graph_env.input.as_ref().clone()))
+            })
+            .map_err(DagError::Registry)?;
+        Ok(Output::new(id))
+    }
+
+    /// Register a CPU task receiving the typed shared environment `&E` from [`GraphEnv<I, E>`].
+    pub fn register_with_env<T, F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        f: F,
+    ) -> Result<Output<T>, DagError>
+    where
+        T: Any + Send + Sync + 'static,
+        F: Fn(&TaskContext, &E) -> Result<T, TaskError> + Send + Sync + 'static,
+    {
+        let id = self
+            .registry
+            .register_with_deps(name, deps, move |ctx| {
+                let graph_env = ctx.env::<GraphEnv<I, E>>().ok_or_else(|| {
+                    TaskError::new(format!(
+                        "missing GraphEnv<{}, {}> in run environment (call run_with_env)",
+                        std::any::type_name::<I>(),
+                        std::any::type_name::<E>()
+                    ))
+                })?;
+                let value = f(ctx, graph_env.env.as_ref())?;
+                Ok(TaskOutputs::single(value))
+            })
+            .map_err(DagError::Registry)?;
+        Ok(Output::new(id))
+    }
+}
+
+impl<I, E> DagGraph<I, E>
 where
     I: Any + Send + Sync + 'static,
 {
@@ -196,33 +280,51 @@ where
             .map_err(DagError::Registry)
     }
 
+    /// Register a strongly-typed heterogeneous external operation defined by [`ExternalOp`].
+    pub fn register_external_op<Op, F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        locks: &[&str],
+        deadline: Option<Duration>,
+        prepare: F,
+    ) -> Result<Output<Op::Resp>, DagError>
+    where
+        Op: ExternalOp,
+        F: Fn(&TaskContext) -> Result<Op::Req, TaskError> + Send + Sync + 'static,
+    {
+        self.registry
+            .register_external_op::<Op, F>(name, deps, locks, deadline, prepare)
+            .map_err(DagError::Registry)
+    }
+
     /// Compile the registry into an immutable [`CompiledDag`] without spawning a runner.
     pub fn compile(self) -> Result<CompiledDag, DagError> {
         compile_registry(self.registry).map_err(DagError::Registry)
     }
 
     /// Compile with a graph-owned worker pool.
-    pub fn compile_with_workers(self, workers: usize) -> Result<CompiledGraph<I>, DagError> {
+    pub fn compile_with_workers(self, workers: usize) -> Result<CompiledGraph<I, E>, DagError> {
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
         let runner = DagRunner::new(workers.max(1)).map_err(DagError::Runner)?;
         Ok(CompiledGraph::new(dag, runner))
     }
 
     /// Compile with a graph-owned profiled worker pool.
-    pub fn compile_profiled(self, workers: usize) -> Result<CompiledGraph<I>, DagError> {
+    pub fn compile_profiled(self, workers: usize) -> Result<CompiledGraph<I, E>, DagError> {
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
         let runner = DagRunner::profiled(workers.max(1)).map_err(DagError::Runner)?;
         Ok(CompiledGraph::new(dag, runner))
     }
 
     /// Compile and attach an externally constructed [`DagRunner`].
-    pub fn compile_with_runner(self, runner: DagRunner) -> Result<CompiledGraph<I>, DagError> {
+    pub fn compile_with_runner(self, runner: DagRunner) -> Result<CompiledGraph<I, E>, DagError> {
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
         Ok(CompiledGraph::new(dag, runner))
     }
 
     /// Compile with the default two-worker runner.
-    pub fn compile_default(self) -> Result<CompiledGraph<I>, DagError> {
+    pub fn compile_default(self) -> Result<CompiledGraph<I, E>, DagError> {
         self.compile_with_workers(2)
     }
 
@@ -231,7 +333,7 @@ where
         self,
         workers: usize,
         output: Output<O>,
-    ) -> Result<GraphRun<I, O>, DagError>
+    ) -> Result<GraphRun<I, O, E>, DagError>
     where
         O: Any + Clone + Send + Sync + 'static,
     {
@@ -244,7 +346,7 @@ where
         self,
         workers: usize,
         output: Output<O>,
-    ) -> Result<GraphRun<I, O>, DagError>
+    ) -> Result<GraphRun<I, O, E>, DagError>
     where
         O: Any + Clone + Send + Sync + 'static,
     {
@@ -255,7 +357,7 @@ where
     pub fn compile_default_with_output<O>(
         self,
         output: Output<O>,
-    ) -> Result<GraphRun<I, O>, DagError>
+    ) -> Result<GraphRun<I, O, E>, DagError>
     where
         O: Any + Clone + Send + Sync + 'static,
     {

@@ -3,15 +3,17 @@
 pub use crate::{
     CompileRegistryExt, CompiledDag, CompiledGraph, CompletionSink, ComputeExecutor, ComputeSpan,
     DEFAULT_OUTPUT, Dag, DagBuilder, DagError, DagGraph, DagModules, DagRegistry, DagRunner,
-    DagRunnerError, DagRunnerMode, DeviceClass, DynamicError, DynamicGraphs, EventBus,
-    EventBusError, ExecKind, ExternalBackend, ExternalPayload, ExternalQueue, ExternalResult,
-    ExternalRouter, ExternalSpan, ExternalSubmission, ExternalSubmitRequest, FailurePolicy,
-    ForkJoin, GraphHandle, GraphId, GraphKey, GraphRun, ManualExternalBackend, OrderShim, Output,
-    OutputHandle, OutputId, OutputKey, PipelinedBackend, PipelinedCompletion, PipelinedRequest,
-    PlanDiagnostics, PruneReason, RegistryError, RunError, RunOptions, RunReport, ShardColumns,
-    ShardLayout, Sharded, SkipPolicy, SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs,
-    TaskResult, TaskTiming, TaskTraceGuard, ThreadedExternalBackend, ThreadedPipelinedBackend,
-    WorkerPhase, WorkerSpan, compile_registry, named_output, output,
+    DagRunnerError, DagRunnerMode, DeviceClass, DynamicError, DynamicGraphs, EnvKey, EventBus,
+    EventBusError, EventTopic, ExecKind, ExternalBackend, ExternalOp, ExternalPayload,
+    ExternalQueue, ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission,
+    ExternalSubmitRequest, FailurePolicy, ForkJoin, GraphEnv, GraphHandle, GraphId, GraphKey,
+    GraphRun, ManualExternalBackend, OrderShim, Output, OutputHandle, OutputId, OutputKey,
+    PipelinedBackend, PipelinedCompletion, PipelinedRequest, PlanDiagnostics, PruneReason,
+    RegistryError, ResourceId, ResourceLock, RunError, RunOptions, RunReport, ScopeName,
+    ShardColumns, ShardLayout, Sharded, SkipPolicy, SymbolHandle, TaskContext, TaskError, TaskId,
+    TaskOutputs, TaskResult, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
+    ThreadedPipelinedBackend, TypedOutput, TypedSymbol, WorkerPhase, WorkerSpan, compile_registry,
+    named_output, output,
 };
 
 #[cfg(feature = "viz")]

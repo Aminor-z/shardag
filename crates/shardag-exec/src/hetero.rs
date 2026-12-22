@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shardag_graph::{DeviceClass, ExternalPayload, TaskError, TaskId, TaskOutputs};
+use shardag_graph::{DeviceClass, ExternalOp, ExternalPayload, TaskError, TaskId, TaskOutputs};
 
 // ---------------------------------------------------------------------------
 // Layer A: In-run external backend API (integrated with DagRunner)
@@ -172,6 +172,17 @@ impl ExternalRouter {
 
     pub fn with_backend(mut self, class: DeviceClass, backend: Arc<dyn ExternalBackend>) -> Self {
         self.register(class, backend);
+        self
+    }
+
+    /// Register a backend for the [`DeviceClass`] declared by [`ExternalOp`].
+    pub fn register_op<Op: ExternalOp>(&mut self, backend: Arc<dyn ExternalBackend>) {
+        self.register(Op::CLASS, backend);
+    }
+
+    /// Builder form of [`Self::register_op`].
+    pub fn with_op<Op: ExternalOp>(mut self, backend: Arc<dyn ExternalBackend>) -> Self {
+        self.register(Op::CLASS, backend);
         self
     }
 
@@ -330,6 +341,33 @@ impl ThreadedExternalBackend {
         Ok(Self {
             state,
             handles: Mutex::new(handles),
+        })
+    }
+
+    /// Create a typed worker-pool backend for a specific [`ExternalOp`].
+    ///
+    /// Automatically downcasts each submission payload to `Op::Req` (returning
+    /// a clear [`TaskError`] on type mismatch) and wraps `Op::Resp` into
+    /// [`TaskOutputs`] via [`shardag_graph::output`].
+    pub fn for_op<Op, F>(workers: usize, queue_capacity: usize, handler: F) -> Result<Self, String>
+    where
+        Op: ExternalOp,
+        F: Fn(&Op::Req) -> Result<Op::Resp, TaskError> + Send + Sync + 'static,
+    {
+        Self::new(workers, queue_capacity, move |submission| {
+            let Some(req) = submission.payload.downcast_ref::<Op::Req>() else {
+                let op_name = if Op::NAME.is_empty() {
+                    std::any::type_name::<Op>()
+                } else {
+                    Op::NAME
+                };
+                return Err(TaskError::new(format!(
+                    "external op {op_name} expected request payload {}, got mismatched type",
+                    std::any::type_name::<Op::Req>()
+                ))
+                .with_code("external_payload_mismatch"));
+            };
+            handler(req).map(shardag_graph::output)
         })
     }
 
@@ -551,6 +589,21 @@ impl ManualExternalBackend {
             completed_at: Instant::now(),
         });
         true
+    }
+
+    /// Complete a pending request for a typed [`ExternalOp`], wrapping `Ok(resp)`
+    /// via [`shardag_graph::output`].
+    pub fn complete_op<Op: ExternalOp>(
+        &self,
+        request_id: u64,
+        outcome: Result<Op::Resp, TaskError>,
+    ) -> bool {
+        self.complete(request_id, outcome.map(shardag_graph::output))
+    }
+
+    /// Downcast a submission's payload to `Op::Req`.
+    pub fn request_as<Op: ExternalOp>(submission: &ExternalSubmission) -> Option<&Op::Req> {
+        submission.payload.downcast_ref::<Op::Req>()
     }
 
     /// Inject an arbitrary [`ExternalResult`] (including stale, duplicate, or

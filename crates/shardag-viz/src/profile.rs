@@ -240,7 +240,7 @@ impl DagProfile {
     pub fn new(dag: &CompiledDag, sample_capacity: usize) -> Self {
         let capacity = sample_capacity.max(1);
         let names = (0..dag.len())
-            .map(|id| dag.task_key(id).to_string())
+            .map(|id| dag.task_key(TaskId::new(id)).to_string())
             .collect::<Vec<_>>();
         let nodes = (0..dag.len())
             .map(|_| NodeAccumulator::new())
@@ -266,32 +266,32 @@ impl DagProfile {
     pub fn record(&mut self, report: &RunReport) {
         self.runs += 1;
         for timing in &report.timings {
-            if let Some(node) = self.nodes.get_mut(timing.id) {
+            if let Some(node) = self.nodes.get_mut(timing.id.index()) {
                 node.record(timing.duration, timing.wait, self.sample_capacity);
             }
         }
         for &id in report.skipped_nodes() {
-            if let Some(node) = self.nodes.get_mut(id) {
+            if let Some(node) = self.nodes.get_mut(id.index()) {
                 node.skipped += 1;
             }
         }
         for task in report.skipped() {
-            if let Some(node) = self.nodes.get_mut(task.id) {
+            if let Some(node) = self.nodes.get_mut(task.id.index()) {
                 node.not_run += 1;
             }
         }
         for task in report.pruned() {
-            if let Some(node) = self.nodes.get_mut(task.id) {
+            if let Some(node) = self.nodes.get_mut(task.id.index()) {
                 node.pruned += 1;
             }
         }
         for failure in report.failures() {
-            if let Some(node) = self.nodes.get_mut(failure.task()) {
+            if let Some(node) = self.nodes.get_mut(failure.task().index()) {
                 node.failed += 1;
             }
         }
         for &id in &report.critical_path {
-            if let Some(node) = self.nodes.get_mut(id) {
+            if let Some(node) = self.nodes.get_mut(id.index()) {
                 node.critical_hits += 1;
             }
         }
@@ -321,6 +321,9 @@ impl DagProfile {
 
     /// Look up a node's [`TaskId`] by task key, returning `None` if absent.
     pub fn task_id(&self, name: &str) -> Option<TaskId> {
-        self.names.iter().position(|candidate| candidate == name)
+        self.names
+            .iter()
+            .position(|candidate| candidate == name)
+            .map(TaskId::new)
     }
 }

@@ -18,6 +18,24 @@ use std::time::Duration;
 
 use shardag::prelude::*;
 
+struct GpuOp;
+
+impl ExternalOp for GpuOp {
+    type Req = u64;
+    type Resp = u64;
+    const CLASS: DeviceClass = DeviceClass::Gpu;
+    const NAME: &'static str = "gpu_kernel";
+}
+
+struct DiskFlushOp;
+
+impl ExternalOp for DiskFlushOp {
+    type Req = u64;
+    type Resp = u64;
+    const CLASS: DeviceClass = DeviceClass::DiskIo;
+    const NAME: &'static str = "disk_flush";
+}
+
 fn spin_work(iters: usize) -> u64 {
     let mut acc: u64 = 0x9e37_79b9_7f4a_7c15;
     for i in 0..iters {
@@ -38,31 +56,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compute = Arc::new(ComputeExecutor::try_new_external(4)?);
     compute.set_trace_enabled(true);
 
-    // Heterogeneous external backends: GPU + DiskIo.
-    let gpu_backend = Arc::new(ThreadedExternalBackend::new(2, 16, |req| {
-        let value = *req
-            .payload
-            .downcast_ref::<u64>()
-            .ok_or_else(|| TaskError::new("expected u64 GPU payload"))?;
-        thread::sleep(Duration::from_millis(12));
-        let out = spin_work(40_000) ^ value;
-        Ok(TaskOutputs::single(out))
-    })?);
+    // Heterogeneous external backends: GPU + DiskIo (strongly typed via ExternalOp).
+    let gpu_backend = Arc::new(ThreadedExternalBackend::for_op::<GpuOp, _>(
+        2,
+        16,
+        |&value| {
+            thread::sleep(Duration::from_millis(12));
+            Ok(spin_work(40_000) ^ value)
+        },
+    )?);
 
-    let disk_backend = Arc::new(ThreadedExternalBackend::new(1, 16, |req| {
-        let value = *req
-            .payload
-            .downcast_ref::<u64>()
-            .ok_or_else(|| TaskError::new("expected u64 DiskIo payload"))?;
-        thread::sleep(Duration::from_millis(18));
-        let out = value.rotate_left(7) ^ 0x517c_c1b7_2722_0a95;
-        Ok(TaskOutputs::single(out))
-    })?);
+    let disk_backend = Arc::new(ThreadedExternalBackend::for_op::<DiskFlushOp, _>(
+        1,
+        16,
+        |&value| {
+            thread::sleep(Duration::from_millis(18));
+            Ok(value.rotate_left(7) ^ 0x517c_c1b7_2722_0a95)
+        },
+    )?);
 
     let router = Arc::new(
         ExternalRouter::new()
-            .with_backend(DeviceClass::Gpu, gpu_backend)
-            .with_backend(DeviceClass::DiskIo, disk_backend),
+            .with_op::<GpuOp>(gpu_backend)
+            .with_op::<DiskFlushOp>(disk_backend),
     );
 
     let runner = DagRunner::profiled(4)?;
@@ -94,22 +110,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(TaskOutputs::single(sum))
     })?;
 
-    let gpu = graph.register_external("gpu_kernel", DeviceClass::Gpu, &[root], move |ctx| {
-        let seed = *ctx.get::<u64>(root)?;
-        Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, seed))
+    let gpu = graph.register_external_op::<GpuOp, _>("gpu_kernel", &[root], &[], None, move |ctx| {
+        Ok(*ctx.get::<u64>(root)?)
     })?;
 
-    let disk = graph.register_external("disk_flush", DeviceClass::DiskIo, &[root], move |ctx| {
-        let seed = *ctx.get::<u64>(root)?;
-        Ok(ExternalSubmitRequest::typed(DeviceClass::DiskIo, seed))
-    })?;
+    let disk = graph.register_external_op::<DiskFlushOp, _>(
+        "disk_flush",
+        &[root],
+        &[],
+        None,
+        move |ctx| Ok(*ctx.get::<u64>(root)?),
+    )?;
 
-    let merge = graph.register_with_deps("cpu_merge", &[sharded, gpu, disk], move |ctx| {
-        let a = *ctx.get::<u64>(sharded)?;
-        let b = *ctx.get::<u64>(gpu)?;
-        let c = *ctx.get::<u64>(disk)?;
-        Ok(TaskOutputs::single(a ^ b ^ c))
-    })?;
+    let merge = graph.register_with_deps(
+        "cpu_merge",
+        &[sharded, gpu.task(), disk.task()],
+        move |ctx| {
+            let a = *ctx.get::<u64>(sharded)?;
+            let b = *ctx.get::<u64>(gpu.task())?;
+            let c = *ctx.get::<u64>(disk.task())?;
+            Ok(TaskOutputs::single(a ^ b ^ c))
+        },
+    )?;
 
     let compiled = graph.compile()?;
     let report = runner.run_compiled_with(&compiled, RunOptions::profiled())?;
@@ -144,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  compute parent={} ({}): spans={} busy={:.2}ms wall={:.2}ms imbalance={:.2}",
             entry.parent,
-            compiled.task_key(entry.parent),
+            compiled.task_key(TaskId::new(entry.parent)),
             entry.spans,
             entry.busy.as_secs_f64() * 1000.0,
             entry.wall.as_secs_f64() * 1000.0,

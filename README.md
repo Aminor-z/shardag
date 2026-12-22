@@ -31,6 +31,7 @@ Pure-`std`, zero-dependency, deterministic sharded DAG execution engine for Rust
 - **Static & bounded dynamic events**: compile-time event joins plus step-bounded `EventBus` with symbol interning and TTL reaping.
 - **Dynamic sub-DAG lifecycle**: `DynamicGraphs` enforces step-boundary mutation, generation-checked `GraphHandle`s, template caching, and per-step activation caps.
 - **Zero-overhead `Fast` / `Profiled` modes**: `DagRunner::fast(n)` avoids per-task clock reads; `DagRunner::profiled(n)` captures task timings, worker phase spans, critical path, and external wait spans.
+- **Strong compile-time typing**: distinct `TaskId`/`ResourceId`/`OutputId` newtypes (never interchangeable with each other or raw `usize`), `TypedOutput<T>`, `EventTopic<T>`, `TypedSymbol<T>`, `ResourceLock`, `ScopeName`, `EnvKey<E>`, typed `ExternalOp` contracts (zero manual downcasting), and `DagGraph<I, E>`/`GraphRun<I, O, E>` separating per-run input from shared environment via `GraphEnv<I, E>`.
 - **3-lane Gantt SVG visualization** (`viz` feature, enabled by default): renders CPU scheduler lanes, `ComputeExecutor` shard lanes, and heterogeneous external device lanes on one shared time axis.
 
 ## Quick Start

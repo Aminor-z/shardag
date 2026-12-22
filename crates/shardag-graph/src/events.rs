@@ -11,9 +11,72 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::task::{TaskId, TaskOutput};
+
+/// Strongly-typed static event topic carrying `(event, key)` and payload type `T`.
+pub struct EventTopic<T> {
+    event: &'static str,
+    key: &'static str,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> EventTopic<T> {
+    #[inline]
+    pub const fn new(event: &'static str, key: &'static str) -> Self {
+        Self {
+            event,
+            key,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub const fn event(self) -> &'static str {
+        self.event
+    }
+
+    #[inline]
+    pub const fn key(self) -> &'static str {
+        self.key
+    }
+}
+
+impl<T> Clone for EventTopic<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for EventTopic<T> {}
+
+impl<T> std::fmt::Debug for EventTopic<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventTopic")
+            .field("event", &self.event)
+            .field("key", &self.key)
+            .field("type", &std::any::type_name::<T>())
+            .finish()
+    }
+}
+
+impl<T> PartialEq for EventTopic<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.event == other.event && self.key == other.key
+    }
+}
+
+impl<T> Eq for EventTopic<T> {}
+
+impl<T> std::hash::Hash for EventTopic<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.event.hash(state);
+        self.key.hash(state);
+    }
+}
 
 /// Static event storage: `(event, key) -> TaskId -> payload`.
 ///
@@ -67,6 +130,69 @@ impl SymbolHandle {
 
     pub const fn generation(self) -> u32 {
         self.generation
+    }
+}
+
+/// Strongly-typed wrapper over a generation-checked dynamic [`SymbolHandle`].
+pub struct TypedSymbol<T> {
+    handle: SymbolHandle,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> TypedSymbol<T> {
+    #[inline]
+    pub const fn new(handle: SymbolHandle) -> Self {
+        Self {
+            handle,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub const fn handle(self) -> SymbolHandle {
+        self.handle
+    }
+
+    #[inline]
+    pub const fn id(self) -> u32 {
+        self.handle.id()
+    }
+
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.handle.generation()
+    }
+}
+
+impl<T> Clone for TypedSymbol<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for TypedSymbol<T> {}
+
+impl<T> std::fmt::Debug for TypedSymbol<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedSymbol")
+            .field("handle", &self.handle)
+            .field("type", &std::any::type_name::<T>())
+            .finish()
+    }
+}
+
+impl<T> PartialEq for TypedSymbol<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+}
+
+impl<T> Eq for TypedSymbol<T> {}
+
+impl<T> std::hash::Hash for TypedSymbol<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.handle.hash(state);
     }
 }
 
@@ -309,6 +435,29 @@ impl EventBus {
             out.push((*producer, typed));
         }
         Ok(out)
+    }
+
+    /// Intern a dynamic key and wrap it in a [`TypedSymbol<T>`].
+    pub fn intern_typed<T>(&mut self, key: &str) -> Result<TypedSymbol<T>, EventBusError> {
+        self.intern(key).map(TypedSymbol::new)
+    }
+
+    /// Publish a strongly-typed payload for `(symbol, producer)`.
+    pub fn publish_typed<T: Any + Send + Sync>(
+        &mut self,
+        symbol: TypedSymbol<T>,
+        producer: TaskId,
+        value: T,
+    ) -> Result<(), EventBusError> {
+        self.publish(symbol.handle(), producer, value)
+    }
+
+    /// Read all strongly-typed payloads published for `symbol` in deterministic `TaskId` order.
+    pub fn read_typed<T: Any + Send + Sync>(
+        &self,
+        symbol: TypedSymbol<T>,
+    ) -> Result<Vec<(TaskId, Arc<T>)>, EventBusError> {
+        self.read::<T>(symbol.handle())
     }
 
     /// Number of distinct symbol keys with payloads published in the current step.

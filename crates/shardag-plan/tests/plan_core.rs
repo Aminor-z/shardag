@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use shardag_graph::{
     DEFAULT_OUTPUT, DagBuilder, DagRegistry, DeviceClass, ExecKind, ExternalSubmitRequest,
-    TaskOutputs, TaskPhase, output,
+    ResourceId, TaskOutputs, TaskPhase, output,
 };
 use shardag_plan::{
     CompileRegistryExt, CompiledDag, DynamicError, DynamicGraphs, GraphKey, compile_registry,
@@ -39,15 +39,18 @@ fn compile_computes_levels_priorities_liveness_and_diagnostics() {
     assert_eq!(compiled.external_task_count(), 0);
     assert_eq!(compiled.levels(), &[vec![a, d], vec![mid], vec![leaf]]);
     assert_eq!(plan.initial_ready(), &[a, d]);
-    assert_eq!(plan.successors()[a], vec![mid, leaf]);
+    assert_eq!(plan.successors()[a.index()], vec![mid, leaf]);
     assert_eq!(compiled.bottom_level(a), 3);
     assert_eq!(compiled.bottom_level(mid), 2);
     assert_eq!(compiled.bottom_level(leaf), 1);
     assert_eq!(compiled.scheduler_priority(a), 3);
     assert_eq!(compiled.scheduler_priority(leaf), 99);
     assert_eq!(compiled.resource_names(), &["res_a", "res_b"]);
-    assert_eq!(compiled.task_resources(a), &[0, 1]);
-    assert_eq!(compiled.task_resources(mid), &[0]);
+    assert_eq!(
+        compiled.task_resources(a),
+        &[ResourceId::new(0), ResourceId::new(1)]
+    );
+    assert_eq!(compiled.task_resources(mid), &[ResourceId::new(0)]);
     assert_eq!(compiled.consumer_count(a, DEFAULT_OUTPUT), 1);
     assert_eq!(compiled.consumer_count(d, "keep"), 1);
     assert_eq!(compiled.consumer_count(d, "drop"), 0);
@@ -55,7 +58,10 @@ fn compile_computes_levels_priorities_liveness_and_diagnostics() {
     assert!(compiled.output_key(d, "keep").is_some());
     assert!(compiled.phase_barriers());
     assert_eq!(plan.task_ids().get("Mid"), Some(&mid));
-    assert_eq!(plan.event_emits()[a], vec![("ev".to_string(), "k".to_string())]);
+    assert_eq!(
+        plan.event_emits()[a.index()],
+        vec![("ev".to_string(), "k".to_string())]
+    );
 
     let diag = compiled.diagnostics();
     assert_eq!(diag.critical_path, 3);

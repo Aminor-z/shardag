@@ -44,7 +44,7 @@ pub struct SvgOptions {
     pub title: Option<String>,
     pub critical_path: Vec<String>,
     pub critical_path_ids: Vec<TaskId>,
-    pub dependencies: Vec<(usize, usize)>,
+    pub dependencies: Vec<(TaskId, TaskId)>,
     pub compute_spans: Vec<ComputeSpan>,
     pub stats: Option<DagParallelStats>,
     pub all_dependencies: bool,
@@ -86,7 +86,7 @@ impl SvgOptions {
         self
     }
 
-    pub fn with_dependencies(mut self, dependencies: Vec<(usize, usize)>) -> Self {
+    pub fn with_dependencies(mut self, dependencies: Vec<(TaskId, TaskId)>) -> Self {
         self.dependencies = dependencies;
         self
     }
@@ -116,6 +116,7 @@ impl SvgOptions {
     pub fn from_dag(dag: &CompiledDag, stats: &DagParallelStats) -> Self {
         let mut dependencies = Vec::new();
         for task in 0..dag.len() {
+            let task = TaskId::new(task);
             for &dep in dag.dependencies(task) {
                 dependencies.push((dep, task));
             }
@@ -132,6 +133,7 @@ impl SvgOptions {
     pub fn from_run(dag: &CompiledDag, report: &RunReport) -> Self {
         let mut dependencies = Vec::new();
         for task in 0..dag.len() {
+            let task = TaskId::new(task);
             for &dep in dag.dependencies(task) {
                 dependencies.push((dep, task));
             }
@@ -140,7 +142,7 @@ impl SvgOptions {
         let critical_path = critical_path_ids
             .iter()
             .map(|&id| {
-                if id < dag.len() {
+                if id.index() < dag.len() {
                     let name = dag.name(id);
                     if !name.is_empty() {
                         name.to_string()
@@ -700,7 +702,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             }
             let worker = span.worker.or_else(|| {
                 span.parent
-                    .and_then(|id| resolve_parent_task(id, span.start))
+                    .and_then(|id| resolve_parent_task(TaskId::new(id), span.start))
                     .map(|task| task.worker)
             });
             if let Some(worker) = worker
@@ -712,10 +714,10 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         by_worker.into_iter().map(merge_intervals).collect()
     };
 
-    let dependency_edges: Vec<(usize, usize)> = if options.all_dependencies {
+    let dependency_edges: Vec<(TaskId, TaskId)> = if options.all_dependencies {
         options.dependencies.clone()
     } else {
-        let mut latest: HashMap<usize, (usize, Duration)> = HashMap::new();
+        let mut latest: HashMap<TaskId, (TaskId, Duration)> = HashMap::new();
         for &(dependency, dependent) in &options.dependencies {
             let (Some((_, source)), Some((target, _))) =
                 (task_attempts.get(&dependency), task_attempts.get(&dependent))
@@ -793,7 +795,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             .max_by(|a, b| a.imbalance.total_cmp(&b.imbalance))
         {
             let parent_label = task_attempts
-                .get(&top_imb.parent)
+                .get(&TaskId::new(top_imb.parent))
                 .and_then(|(t, _)| t.name.as_deref())
                 .map(|n| short_label(n, 16))
                 .unwrap_or_else(|| format!("task#{}", top_imb.parent));
@@ -1214,7 +1216,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 let bar_w = (x2 - x1).max(1.0);
                 let parent = span
                     .parent
-                    .and_then(|id| resolve_parent_task(id, span.start))
+                    .and_then(|id| resolve_parent_task(TaskId::new(id), span.start))
                     .and_then(|task| task.name.as_deref())
                     .unwrap_or("<unknown>");
                 let class = if span.worker.is_none() {

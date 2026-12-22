@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::events::EventTopic;
 use crate::graph::{Dag, DagBuilder, EventMode, GraphError, TaskPhase};
 use crate::shard::{
     DEFAULT_SHARD_TASKS, ShardClaimer, ShardColumns, ShardLayout, ShardPart, ShardParts,
@@ -13,9 +14,9 @@ use crate::shard::{
 };
 use crate::stage::StagePolicy;
 use crate::task::{
-    DEFAULT_OUTPUT, DeviceClass, ExternalPrepareFn, ExternalSubmitRequest, OutputHandle,
-    SkipPolicy, TaskContext, TaskContinuation, TaskError, TaskId, TaskOutputs, TaskRegistration,
-    TaskResult, output,
+    DEFAULT_OUTPUT, DeviceClass, ExternalOp, ExternalPrepareFn, ExternalSubmitRequest, Output,
+    OutputHandle, ResourceLock, ScopeName, SkipPolicy, TaskContext, TaskContinuation, TaskError,
+    TaskId, TaskOutputs, TaskRegistration, TaskResult, TypedOutput, output,
 };
 
 /// Registry enforcing unique task names; call [`Self::build`] to obtain a
@@ -490,6 +491,34 @@ impl DagRegistry {
             },
         );
         Ok(DataHandle::new(task))
+    }
+
+    /// Register a strongly-typed heterogeneous external operation defined by [`ExternalOp`].
+    ///
+    /// Automatically binds `Op::CLASS` and `deadline`, wraps `Op::Req` via
+    /// [`ExternalSubmitRequest::typed`], and returns a typed `Output<Op::Resp>`.
+    pub fn register_external_op<Op, F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        locks: &[&str],
+        deadline: Option<std::time::Duration>,
+        prepare: F,
+    ) -> Result<Output<Op::Resp>, RegistryError>
+    where
+        Op: ExternalOp,
+        F: Fn(&TaskContext) -> Result<Op::Req, TaskError> + Send + Sync + 'static,
+    {
+        let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
+        let task = self.register_external_full(name, Op::CLASS, &outputs, locks, move |ctx| {
+            let req = prepare(ctx)?;
+            let mut submit = ExternalSubmitRequest::typed(Op::CLASS, req);
+            if let Some(d) = deadline {
+                submit = submit.with_deadline(d);
+            }
+            Ok(submit)
+        })?;
+        Ok(Output::new(task))
     }
 
     pub fn register_data<T, I>(
@@ -1440,6 +1469,20 @@ impl DagRegistry {
         self.register_full(name, &outputs, resources, f)
     }
 
+    pub fn register_with_locks<F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        locks: &[ResourceLock],
+        f: F,
+    ) -> Result<TaskId, RegistryError>
+    where
+        F: Fn(&TaskContext) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
+    {
+        let names: Vec<&str> = locks.iter().map(|lock| lock.as_str()).collect();
+        self.register_with(name, deps, &names, f)
+    }
+
     pub fn register_full<F>(
         &mut self,
         name: &str,
@@ -1569,6 +1612,10 @@ impl DagRegistry {
         self.builder.retain_id_output(handle);
     }
 
+    pub fn retain_typed_output<T>(&mut self, output: TypedOutput<T>) {
+        self.builder.retain_id_output(output.handle());
+    }
+
     pub fn tag_task(&mut self, task: TaskId, tags: &[&str]) {
         self.builder.tag_task(task, tags);
     }
@@ -1609,8 +1656,16 @@ impl DagRegistry {
         self.builder.declare_write(task, scope);
     }
 
+    pub fn declare_write_scope(&mut self, task: TaskId, scope: ScopeName) {
+        self.builder.declare_write_scope(task, scope);
+    }
+
     pub fn declare_read(&mut self, task: TaskId, scope: &str) {
         self.builder.declare_read(task, scope);
+    }
+
+    pub fn declare_read_scope(&mut self, task: TaskId, scope: ScopeName) {
+        self.builder.declare_read_scope(task, scope);
     }
 
     pub fn declare_write_range(&mut self, task: TaskId, scope: &str, start: u32, end: u32) {
@@ -1625,8 +1680,16 @@ impl DagRegistry {
         self.builder.emit_event(task, event, key);
     }
 
+    pub fn emit_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
+        self.builder.emit_topic(task, topic);
+    }
+
     pub fn join_event(&mut self, task: TaskId, event: &str, key: &str) {
         self.builder.join_event(task, event, key);
+    }
+
+    pub fn join_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
+        self.builder.join_topic(task, topic);
     }
 
     pub fn event_mode(&self, _event: &str) -> EventMode {

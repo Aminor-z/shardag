@@ -17,18 +17,24 @@ fn timing(id: TaskId, worker: usize, start_ms: u64, duration_ms: u64) -> TaskTim
 #[test]
 fn timeline_is_half_open_and_exact_at_boundaries() {
     let timings = vec![
-        timing(0, 0, 0, 10),
-        timing(1, 1, 5, 10),
-        timing(2, 2, 10, 10),
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 5, 10),
+        timing(TaskId::new(2), 2, 10, 10),
     ];
     let timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(20)).expect("timeline");
 
     assert_eq!(timeline.segments.len(), 4);
     assert_eq!(timeline.max_concurrency(), 2);
-    assert_eq!(timeline.active_at(Duration::from_millis(7)), &[0, 1]);
+    assert_eq!(
+        timeline.active_at(Duration::from_millis(7)),
+        &[TaskId::new(0), TaskId::new(1)]
+    );
     // A ends at 10 and C starts at 10: at 10 only B and C are active.
-    assert_eq!(timeline.active_at(Duration::from_millis(10)), &[1, 2]);
+    assert_eq!(
+        timeline.active_at(Duration::from_millis(10)),
+        &[TaskId::new(1), TaskId::new(2)]
+    );
     assert_eq!(timeline.active_at(Duration::from_millis(20)), &[]);
     assert_eq!(
         timeline.active_workers_at(Duration::from_millis(10)),
@@ -38,18 +44,22 @@ fn timeline_is_half_open_and_exact_at_boundaries() {
 
 #[test]
 fn timeline_distinguishes_continuation_attempts() {
-    let timings = vec![timing(0, 0, 5, 3), timing(1, 1, 0, 10), timing(0, 0, 0, 2)];
+    let timings = vec![
+        timing(TaskId::new(0), 0, 5, 3),
+        timing(TaskId::new(1), 1, 0, 10),
+        timing(TaskId::new(0), 0, 0, 2),
+    ];
     let timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(10)).expect("timeline");
     let first = timeline
         .tasks
         .iter()
-        .find(|task| task.id == 0 && task.attempt == 1)
+        .find(|task| task.id == TaskId::new(0) && task.attempt == 1)
         .expect("first attempt");
     let second = timeline
         .tasks
         .iter()
-        .find(|task| task.id == 0 && task.attempt == 2)
+        .find(|task| task.id == TaskId::new(0) && task.attempt == 2)
         .expect("second attempt");
     assert_eq!((first.attempts, second.attempts), (2, 2));
     assert_eq!(first.start, Duration::from_millis(0));
@@ -58,7 +68,10 @@ fn timeline_distinguishes_continuation_attempts() {
 
 #[test]
 fn timeline_summarizes_idle_and_concurrency_histogram() {
-    let timings = vec![timing(0, 0, 0, 10), timing(1, 1, 15, 5)];
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 15, 5),
+    ];
     let timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(20)).expect("timeline");
     assert_eq!(timeline.idle_time(), Duration::from_millis(5));
@@ -74,18 +87,33 @@ fn timeline_summarizes_idle_and_concurrency_histogram() {
 
 #[test]
 fn zero_duration_never_appears_as_active() {
-    let timings = vec![timing(0, 0, 0, 0), timing(1, 0, 5, 10)];
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 0),
+        timing(TaskId::new(1), 0, 5, 10),
+    ];
     let timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(20)).expect("timeline");
     assert_eq!(timeline.active_at(Duration::from_millis(0)), &[]);
-    assert_eq!(timeline.active_at(Duration::from_millis(7)), &[1]);
+    assert_eq!(
+        timeline.active_at(Duration::from_millis(7)),
+        &[TaskId::new(1)]
+    );
 }
 
 #[test]
 fn parallel_metrics_use_busy_capacity_and_critical_path() {
-    let timings = vec![timing(0, 0, 0, 10), timing(1, 1, 0, 10)];
-    let stats = DagParallelStats::from_timings(&timings, &[0], Duration::from_millis(15), 2, 2)
-        .expect("stats");
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 0, 10),
+    ];
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[TaskId::new(0)],
+        Duration::from_millis(15),
+        2,
+        2,
+    )
+    .expect("stats");
 
     assert_eq!(stats.tasks, 2);
     assert_eq!(stats.active_workers, 2);
@@ -100,9 +128,18 @@ fn parallel_metrics_use_busy_capacity_and_critical_path() {
 
 #[test]
 fn serial_metrics_have_no_overlap() {
-    let timings = vec![timing(0, 0, 0, 10), timing(1, 0, 10, 5)];
-    let stats = DagParallelStats::from_timings(&timings, &[0, 1], Duration::from_millis(15), 1, 1)
-        .expect("stats");
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 0, 10, 5),
+    ];
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[TaskId::new(0), TaskId::new(1)],
+        Duration::from_millis(15),
+        1,
+        1,
+    )
+    .expect("stats");
     assert_eq!(stats.workers, 1);
     assert_eq!(stats.overlap_ratio, 0.0);
     assert_eq!(stats.active_workers, 1);
@@ -117,9 +154,18 @@ fn fast_or_empty_timings_have_no_stats() {
 
 #[test]
 fn parallel_profile_aggregates_and_resets_on_worker_change() {
-    let timings = vec![timing(0, 0, 0, 10), timing(1, 1, 0, 10)];
-    let stats = DagParallelStats::from_timings(&timings, &[0], Duration::from_millis(15), 2, 2)
-        .expect("stats");
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 0, 10),
+    ];
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[TaskId::new(0)],
+        Duration::from_millis(15),
+        2,
+        2,
+    )
+    .expect("stats");
     let mut profile = DagParallelProfile::new(8);
     profile.record_stats(&stats);
     profile.record_stats(&stats);
@@ -137,9 +183,14 @@ fn parallel_profile_aggregates_and_resets_on_worker_change() {
     assert_eq!(snapshot.per_worker[0].tasks, 2);
 
     // A runner rebuild with a different worker count must not mix old totals.
-    let other =
-        DagParallelStats::from_timings(&[timing(0, 0, 0, 5)], &[0], Duration::from_millis(5), 1, 1)
-            .expect("stats");
+    let other = DagParallelStats::from_timings(
+        &[timing(TaskId::new(0), 0, 0, 5)],
+        &[TaskId::new(0)],
+        Duration::from_millis(5),
+        1,
+        1,
+    )
+    .expect("stats");
     profile.record_stats(&other);
     let snapshot = profile.snapshot();
     assert_eq!(snapshot.runs, 1);
@@ -150,9 +201,18 @@ fn parallel_profile_aggregates_and_resets_on_worker_change() {
 #[test]
 fn parallel_stats_split_scheduler_idle_from_low_parallelism() {
     // 5ms work on w0, 5ms gap, 5ms work on w1, 5ms trailing gap.
-    let timings = vec![timing(0, 0, 0, 5), timing(1, 1, 10, 5)];
-    let stats = DagParallelStats::from_timings(&timings, &[0, 1], Duration::from_millis(20), 1, 2)
-        .expect("stats");
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 5),
+        timing(TaskId::new(1), 1, 10, 5),
+    ];
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[TaskId::new(0), TaskId::new(1)],
+        Duration::from_millis(20),
+        1,
+        2,
+    )
+    .expect("stats");
 
     assert_eq!(stats.busy, Duration::from_millis(10));
     assert_eq!(stats.idle_time, Duration::from_millis(10));
@@ -184,9 +244,18 @@ fn parallel_stats_split_scheduler_idle_from_low_parallelism() {
 
 #[test]
 fn parallel_profile_aggregates_idle_capacity_and_histogram() {
-    let timings = vec![timing(0, 0, 0, 5), timing(1, 1, 10, 5)];
-    let stats = DagParallelStats::from_timings(&timings, &[0, 1], Duration::from_millis(20), 1, 2)
-        .expect("stats");
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 5),
+        timing(TaskId::new(1), 1, 10, 5),
+    ];
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[TaskId::new(0), TaskId::new(1)],
+        Duration::from_millis(20),
+        1,
+        2,
+    )
+    .expect("stats");
     let mut profile = DagParallelProfile::new(8);
     profile.record_stats(&stats);
     profile.record_stats(&stats);
@@ -240,9 +309,10 @@ fn worker_trace_stats_counts_lock_wait_handoff_and_wake() {
             end: Duration::from_millis(2),
         },
     ];
-    let timeline = DagTimeline::from_timings(&[timing(0, 0, 0, 1)], Duration::from_millis(3))
-        .expect("timeline")
-        .with_worker_spans(&spans);
+    let timeline =
+        DagTimeline::from_timings(&[timing(TaskId::new(0), 0, 0, 1)], Duration::from_millis(3))
+            .expect("timeline")
+            .with_worker_spans(&spans);
     let stats = timeline.worker_trace_stats();
     assert_eq!(stats.per_worker[0].lock_wait, Duration::from_millis(1));
     assert_eq!(stats.per_worker[0].wake, Duration::from_millis(1));
@@ -252,7 +322,7 @@ fn worker_trace_stats_counts_lock_wait_handoff_and_wake() {
 
 #[test]
 fn timeline_classifies_post_wake_gap_as_scheduled_out() {
-    let timings = vec![timing(0, 0, 0, 1)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 1)];
     let spans = vec![
         WorkerSpan {
             worker: 0,
@@ -285,7 +355,7 @@ fn timeline_classifies_post_wake_gap_as_scheduled_out() {
 
 #[test]
 fn worker_coverage_marks_unaccounted_gaps() {
-    let timings = vec![timing(0, 0, 0, 5)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 5)];
     let spans = vec![
         WorkerSpan {
             worker: 0,
@@ -341,7 +411,7 @@ fn worker_coverage_marks_unaccounted_gaps() {
 
 #[test]
 fn worker_coverage_folds_sub_epsilon_timestamp_gaps() {
-    let timings = vec![timing(0, 0, 0, 2)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 2)];
     let spans = vec![
         WorkerSpan {
             worker: 0,
@@ -368,17 +438,23 @@ fn worker_coverage_folds_sub_epsilon_timestamp_gaps() {
 #[test]
 fn parallel_stats_sweep_matches_timeline_idle_and_histogram() {
     let timings = vec![
-        timing(0, 0, 0, 10),
-        timing(1, 1, 5, 10),
-        timing(2, 0, 20, 5),
-        timing(3, 1, 20, 10),
-        timing(4, 2, 22, 3),
-        timing(5, 0, 40, 0),
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 5, 10),
+        timing(TaskId::new(2), 0, 20, 5),
+        timing(TaskId::new(3), 1, 20, 10),
+        timing(TaskId::new(4), 2, 22, 3),
+        timing(TaskId::new(5), 0, 40, 0),
     ];
     let elapsed = Duration::from_millis(45);
     let timeline = DagTimeline::from_timings(&timings, elapsed).expect("timeline");
-    let stats =
-        DagParallelStats::from_timings(&timings, &[0, 3], elapsed, 3, 3).expect("stats");
+    let stats = DagParallelStats::from_timings(
+        &timings,
+        &[TaskId::new(0), TaskId::new(3)],
+        elapsed,
+        3,
+        3,
+    )
+    .expect("stats");
     assert_eq!(stats.idle_time, timeline.idle_time());
     assert_eq!(stats.longest_idle, timeline.longest_idle());
     assert_eq!(
@@ -391,21 +467,21 @@ fn parallel_stats_sweep_matches_timeline_idle_and_histogram() {
 #[test]
 fn timeline_task_binary_search_and_sparse_ids_work() {
     let timings = vec![
-        timing(100_000, 0, 0, 5),
-        timing(200_000, 1, 5, 10),
-        timing(100_000, 0, 10, 4),
+        timing(TaskId::new(100_000), 0, 0, 5),
+        timing(TaskId::new(200_000), 1, 5, 10),
+        timing(TaskId::new(100_000), 0, 10, 4),
     ];
     let timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(15)).expect("timeline");
-    let t = timeline.task(100_000).expect("task");
+    let t = timeline.task(TaskId::new(100_000)).expect("task");
     assert_eq!(t.attempt, 1);
     assert_eq!(t.attempts, 2);
     assert_eq!(t.start, Duration::ZERO);
-    assert!(timeline.task(150_000).is_none());
+    assert!(timeline.task(TaskId::new(150_000)).is_none());
 
     let stats = DagParallelStats::from_timings(
         &timings,
-        &[100_000, 200_000],
+        &[TaskId::new(100_000), TaskId::new(200_000)],
         Duration::from_millis(15),
         2,
         2,
@@ -448,7 +524,10 @@ fn from_report_returns_some_for_external_only_run() {
 
 #[test]
 fn with_worker_spans_handles_sparse_worker_ids() {
-    let timings = vec![timing(0, 0, 0, 5), timing(1, 50, 5, 5)];
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 5),
+        timing(TaskId::new(1), 50, 5, 5),
+    ];
     let timeline = DagTimeline::from_timings(&timings, Duration::from_millis(10))
         .expect("timeline")
         .with_worker_spans(&[]);

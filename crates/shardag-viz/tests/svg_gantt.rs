@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use shardag_exec::{ComputeSpan, DagRunner, ExternalSpan, RunOptions, TaskTiming, WorkerPhase, WorkerSpan};
-use shardag_graph::{DagBuilder, DeviceClass, output};
+use shardag_graph::{DagBuilder, DeviceClass, TaskId, output};
 use shardag_plan::CompiledDag;
 use shardag_viz::{DagParallelStats, DagTimeline, SvgOptions, render_run_svg, render_timeline_svg};
 
-fn timing(id: usize, worker: usize, start_ms: u64, duration_ms: u64) -> TaskTiming {
+fn timing(id: TaskId, worker: usize, start_ms: u64, duration_ms: u64) -> TaskTiming {
     TaskTiming {
         id,
         worker,
@@ -17,7 +17,10 @@ fn timing(id: usize, worker: usize, start_ms: u64, duration_ms: u64) -> TaskTimi
 
 #[test]
 fn cpu_only_timeline_renders_valid_svg_with_critical_path_and_legend() {
-    let timings = vec![timing(0, 0, 0, 10), timing(1, 1, 10, 8)];
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 10, 8),
+    ];
     let mut timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(18)).expect("timeline");
     timeline.tasks[0].name = Some("physics_step".to_string());
@@ -26,7 +29,7 @@ fn cpu_only_timeline_renders_valid_svg_with_critical_path_and_legend() {
     let options = SvgOptions::new()
         .with_title("CPU Frame")
         .with_critical_path(vec!["physics_step".to_string(), "render_prep".to_string()])
-        .with_dependencies(vec![(0, 1)])
+        .with_dependencies(vec![(TaskId::new(0), TaskId::new(1))])
         .with_width(1400.0);
 
     let svg = timeline.to_svg(&options);
@@ -46,7 +49,10 @@ fn cpu_only_timeline_renders_valid_svg_with_critical_path_and_legend() {
 
 #[test]
 fn three_lane_timeline_renders_all_tracks_failure_style_and_escaped_xml() {
-    let timings = vec![timing(0, 0, 0, 10), timing(1, 1, 2, 12)];
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 2, 12),
+    ];
     let mut timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(20)).expect("timeline");
     timeline.tasks[0].name = Some("<tag>&\"name\"".to_string());
@@ -54,7 +60,7 @@ fn three_lane_timeline_renders_all_tracks_failure_style_and_escaped_xml() {
 
     let external_spans = vec![
         ExternalSpan {
-            task: 1,
+            task: TaskId::new(1),
             class: DeviceClass::Gpu,
             submitted_at: Duration::from_millis(4),
             started_at: Some(Duration::from_millis(7)),
@@ -63,7 +69,7 @@ fn three_lane_timeline_renders_all_tracks_failure_style_and_escaped_xml() {
             succeeded: true,
         },
         ExternalSpan {
-            task: 0,
+            task: TaskId::new(0),
             class: DeviceClass::DiskIo,
             submitted_at: Duration::from_millis(5),
             started_at: None,
@@ -96,7 +102,7 @@ fn three_lane_timeline_renders_all_tracks_failure_style_and_escaped_xml() {
     let options = SvgOptions::new()
         .with_title("3-Lane <Hetero> & \"Compute\"")
         .with_compute_spans(compute_spans)
-        .with_dependencies(vec![(0, 1)])
+        .with_dependencies(vec![(TaskId::new(0), TaskId::new(1))])
         .with_all_dependencies(true);
 
     let svg = render_timeline_svg(&timeline, &options);
@@ -138,10 +144,10 @@ fn empty_timeline_renders_cleanly_without_panic_or_nan() {
 
 #[test]
 fn external_trace_stats_aggregates_queue_service_wake_and_outcomes() {
-    let timings = vec![timing(0, 0, 0, 5)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 5)];
     let spans = vec![
         ExternalSpan {
-            task: 0,
+            task: TaskId::new(0),
             class: DeviceClass::Gpu,
             submitted_at: Duration::from_millis(2),
             started_at: Some(Duration::from_millis(5)), // queue = 3ms
@@ -150,7 +156,7 @@ fn external_trace_stats_aggregates_queue_service_wake_and_outcomes() {
             succeeded: true,
         },
         ExternalSpan {
-            task: 1,
+            task: TaskId::new(1),
             class: DeviceClass::Gpu,
             submitted_at: Duration::from_millis(10),
             started_at: Some(Duration::from_millis(14)), // queue = 4ms
@@ -159,7 +165,7 @@ fn external_trace_stats_aggregates_queue_service_wake_and_outcomes() {
             succeeded: false,
         },
         ExternalSpan {
-            task: 2,
+            task: TaskId::new(2),
             class: DeviceClass::DiskIo,
             submitted_at: Duration::from_millis(1),
             started_at: None,                        // queue = 0ms
@@ -222,9 +228,9 @@ fn svg_options_from_dag_extracts_dependencies() {
 #[test]
 fn shortcut_edge_on_critical_path_is_not_highlighted_red() {
     let timings = vec![
-        timing(0, 0, 0, 5),
-        timing(1, 0, 5, 5),
-        timing(2, 0, 10, 5),
+        timing(TaskId::new(0), 0, 0, 5),
+        timing(TaskId::new(1), 0, 5, 5),
+        timing(TaskId::new(2), 0, 10, 5),
     ];
     let mut timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(15)).expect("timeline");
@@ -233,9 +239,13 @@ fn shortcut_edge_on_critical_path_is_not_highlighted_red() {
     timeline.tasks[2].name = Some("c".to_string());
 
     let options = SvgOptions::new()
-        .with_critical_path_ids(vec![0, 1, 2])
+        .with_critical_path_ids(vec![TaskId::new(0), TaskId::new(1), TaskId::new(2)])
         .with_critical_path(vec!["a".into(), "b".into(), "c".into()])
-        .with_dependencies(vec![(0, 1), (1, 2), (0, 2)])
+        .with_dependencies(vec![
+            (TaskId::new(0), TaskId::new(1)),
+            (TaskId::new(1), TaskId::new(2)),
+            (TaskId::new(0), TaskId::new(2)),
+        ])
         .with_all_dependencies(true);
 
     let svg = render_timeline_svg(&timeline, &options);
@@ -248,21 +258,21 @@ fn shortcut_edge_on_critical_path_is_not_highlighted_red() {
 #[test]
 fn multi_attempt_tasks_render_valid_arrows_and_narrow_labels_without_overflow() {
     let timings = vec![
-        timing(0, 0, 0, 4),
-        timing(0, 1, 8, 4),
-        timing(1, 0, 14, 10),
+        timing(TaskId::new(0), 0, 0, 4),
+        timing(TaskId::new(0), 1, 8, 4),
+        timing(TaskId::new(1), 0, 14, 10),
     ];
     let mut timeline =
         DagTimeline::from_timings(&timings, Duration::from_millis(24)).expect("timeline");
     for task in &mut timeline.tasks {
-        task.name = Some(if task.id == 0 {
+        task.name = Some(if task.id == TaskId::new(0) {
             "very_long_yielded_task_name".to_string()
         } else {
             "downstream".to_string()
         });
     }
     let options = SvgOptions::new()
-        .with_dependencies(vec![(0, 1)])
+        .with_dependencies(vec![(TaskId::new(0), TaskId::new(1))])
         .with_all_dependencies(true)
         .with_width(640.0);
     let svg = render_timeline_svg(&timeline, &options);
@@ -275,10 +285,10 @@ fn multi_attempt_tasks_render_valid_arrows_and_narrow_labels_without_overflow() 
 
 #[test]
 fn overlapping_external_and_compute_spans_expand_subrows() {
-    let timings = vec![timing(0, 0, 0, 20)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 20)];
     let external_spans = vec![
         ExternalSpan {
-            task: 0,
+            task: TaskId::new(0),
             class: DeviceClass::Gpu,
             submitted_at: Duration::from_millis(1),
             started_at: Some(Duration::from_millis(2)),
@@ -287,7 +297,7 @@ fn overlapping_external_and_compute_spans_expand_subrows() {
             succeeded: true,
         },
         ExternalSpan {
-            task: 0,
+            task: TaskId::new(0),
             class: DeviceClass::Gpu,
             submitted_at: Duration::from_millis(3),
             started_at: Some(Duration::from_millis(4)),
@@ -333,7 +343,7 @@ fn overlapping_external_and_compute_spans_expand_subrows() {
 
 #[test]
 fn worker_phase_totals_wrap_and_hide_zero_phases() {
-    let timings = vec![timing(0, 0, 0, 5)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 5)];
     let spans = vec![
         WorkerSpan {
             worker: 0,
@@ -433,7 +443,7 @@ fn from_run_and_render_run_svg_emit_utilization_summary() {
 
 #[test]
 fn worker_compute_phase_avoids_duplicate_borrowed_rects() {
-    let timings = vec![timing(0, 0, 0, 10)];
+    let timings = vec![timing(TaskId::new(0), 0, 0, 10)];
     let worker_spans = vec![WorkerSpan {
         worker: 0,
         phase: WorkerPhase::Compute,

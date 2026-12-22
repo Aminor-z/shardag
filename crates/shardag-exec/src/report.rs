@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use shardag_graph::{
     DEFAULT_OUTPUT, DeviceClass, Output, OutputId, OutputKey, OutputLayout, OutputSlot,
-    OutputStore, PruneReason, TaskId,
+    OutputStore, PruneReason, TaskId, TypedOutput,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +271,11 @@ impl RunReport {
     /// Hot path: read directly by registration-time [`OutputId`], avoiding string lookup.
     pub fn get_id<T: Any + Send + Sync>(&self, id: OutputId) -> Option<Arc<T>> {
         self.get_slot(self.layout.slot_for_id(id)?)
+    }
+
+    /// Strongly-typed hot path: read directly by [`TypedOutput`], avoiding string lookup.
+    pub fn get_typed<T: Any + Send + Sync>(&self, output: TypedOutput<T>) -> Option<Arc<T>> {
+        self.get_id(output.id())
     }
 
     fn get_slot<T: Any + Send + Sync>(&self, slot: OutputSlot) -> Option<Arc<T>> {
