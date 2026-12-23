@@ -21,7 +21,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shardag_graph::{DeviceClass, ExternalOp, ExternalPayload, TaskError, TaskId, TaskOutputs};
+use shardag_graph::{
+    DeviceClass, DynExternalJob, ExternalOp, ExternalPayload, OwnedReq, TaskError, TaskId,
+    TaskOutputs,
+};
 
 // ---------------------------------------------------------------------------
 // Layer A: In-run external backend API (integrated with DagRunner)
@@ -388,6 +391,63 @@ impl ThreadedExternalBackend {
                 .with_code("external_payload_mismatch"));
             };
             handler(req).map(shardag_graph::output)
+        })
+    }
+
+    /// Create a typed worker-pool backend for a specific [`ExternalOp`] that
+    /// consumes each request payload by value from [`OwnedReq<Op::Req>`].
+    ///
+    /// Returns a [`TaskError`] with code `"external_payload_mismatch"` if the
+    /// payload is not an `OwnedReq<Op::Req>`, or `"external_payload_consumed"`
+    /// if the payload has already been taken.
+    pub fn for_op_owned<Op, F>(
+        workers: usize,
+        queue_capacity: usize,
+        handler: F,
+    ) -> Result<Self, String>
+    where
+        Op: ExternalOp,
+        F: Fn(Op::Req) -> Result<Op::Resp, TaskError> + Send + Sync + 'static,
+    {
+        Self::new(workers, queue_capacity, move |submission| {
+            let op_name = if Op::NAME.is_empty() {
+                std::any::type_name::<Op>()
+            } else {
+                Op::NAME
+            };
+            let Some(owned) = submission.payload.downcast_ref::<OwnedReq<Op::Req>>() else {
+                return Err(TaskError::new(format!(
+                    "external op {op_name} expected owned request payload {}, got mismatched type",
+                    std::any::type_name::<Op::Req>()
+                ))
+                .with_code("external_payload_mismatch"));
+            };
+            let Some(req) = owned.take() else {
+                return Err(TaskError::new(format!(
+                    "external op {op_name} owned request payload {} has already been consumed",
+                    std::any::type_name::<Op::Req>()
+                ))
+                .with_code("external_payload_consumed"));
+            };
+            handler(req).map(shardag_graph::output)
+        })
+    }
+
+    /// Create a worker-pool backend that executes one-shot [`DynExternalJob`]
+    /// closure payloads directly.
+    ///
+    /// Returns a [`TaskError`] with code `"external_payload_mismatch"` if the
+    /// payload is not a `DynExternalJob`, or `"external_payload_consumed"` if
+    /// the job has already been taken.
+    pub fn for_closures(workers: usize, queue_capacity: usize) -> Result<Self, String> {
+        Self::new(workers, queue_capacity, |submission| {
+            let Some(job) = submission.payload.downcast_ref::<DynExternalJob>() else {
+                return Err(TaskError::new(
+                    "external closure backend expected DynExternalJob payload, got mismatched type",
+                )
+                .with_code("external_payload_mismatch"));
+            };
+            job.run()
         })
     }
 

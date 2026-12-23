@@ -305,6 +305,45 @@ where
             .map_err(DagError::Registry)
     }
 
+    /// Register a strongly-typed heterogeneous external operation defined by [`ExternalOp`]
+    /// whose request payload is consumed by value via [`shardag_graph::OwnedReq`].
+    pub fn register_external_op_owned<Op, F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        locks: &[&str],
+        deadline: Option<Duration>,
+        prepare: F,
+    ) -> Result<Output<Op::Resp>, DagError>
+    where
+        Op: ExternalOp,
+        F: Fn(&TaskContext) -> Result<Op::Req, TaskError> + Send + Sync + 'static,
+    {
+        self.registry
+            .register_external_op_owned::<Op, F>(name, deps, locks, deadline, prepare)
+            .map_err(DagError::Registry)
+    }
+
+    /// Register a heterogeneous external node backed by a one-shot closure job.
+    pub fn register_external_fn<R, F, J>(
+        &mut self,
+        name: &str,
+        class: DeviceClass,
+        deps: &[TaskId],
+        locks: &[&str],
+        deadline: Option<Duration>,
+        prepare: F,
+    ) -> Result<Output<R>, DagError>
+    where
+        R: Any + Send + Sync + 'static,
+        F: Fn(&TaskContext) -> Result<J, TaskError> + Send + Sync + 'static,
+        J: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        self.registry
+            .register_external_fn::<R, F, J>(name, class, deps, locks, deadline, prepare)
+            .map_err(DagError::Registry)
+    }
+
     /// Pin a task's output so reference-count reclamation keeps it readable in [`RunReport`].
     pub fn retain_output<T>(&mut self, output: Output<T>) {
         self.registry

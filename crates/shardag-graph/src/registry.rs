@@ -520,6 +520,66 @@ impl DagRegistry {
         Ok(Output::new(task))
     }
 
+    /// Register a strongly-typed heterogeneous external operation defined by [`ExternalOp`]
+    /// whose request payload is consumed by value via [`crate::task::OwnedReq`].
+    ///
+    /// Automatically binds `Op::CLASS` and `deadline`, wraps `Op::Req` via
+    /// [`ExternalSubmitRequest::owned`], and returns a typed `Output<Op::Resp>`.
+    pub fn register_external_op_owned<Op, F>(
+        &mut self,
+        name: &str,
+        deps: &[TaskId],
+        locks: &[&str],
+        deadline: Option<std::time::Duration>,
+        prepare: F,
+    ) -> Result<Output<Op::Resp>, RegistryError>
+    where
+        Op: ExternalOp,
+        F: Fn(&TaskContext) -> Result<Op::Req, TaskError> + Send + Sync + 'static,
+    {
+        let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
+        let task = self.register_external_full(name, Op::CLASS, &outputs, locks, move |ctx| {
+            let req = prepare(ctx)?;
+            let mut submit = ExternalSubmitRequest::owned(Op::CLASS, req);
+            if let Some(d) = deadline {
+                submit = submit.with_deadline(d);
+            }
+            Ok(submit)
+        })?;
+        Ok(Output::new(task))
+    }
+
+    /// Register a heterogeneous external node backed by a one-shot closure job.
+    ///
+    /// The non-blocking `prepare` closure builds an `FnOnce` job wrapped in
+    /// [`crate::task::DynExternalJob`] via [`ExternalSubmitRequest::closure`],
+    /// allowing `!Clone` state to be moved onto an external closure worker pool.
+    pub fn register_external_fn<R, F, J>(
+        &mut self,
+        name: &str,
+        class: DeviceClass,
+        deps: &[TaskId],
+        locks: &[&str],
+        deadline: Option<std::time::Duration>,
+        prepare: F,
+    ) -> Result<Output<R>, RegistryError>
+    where
+        R: Any + Send + Sync + 'static,
+        F: Fn(&TaskContext) -> Result<J, TaskError> + Send + Sync + 'static,
+        J: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
+        let task = self.register_external_full(name, class, &outputs, locks, move |ctx| {
+            let job = prepare(ctx)?;
+            let mut submit = ExternalSubmitRequest::closure(class, job);
+            if let Some(d) = deadline {
+                submit = submit.with_deadline(d);
+            }
+            Ok(submit)
+        })?;
+        Ok(Output::new(task))
+    }
+
     pub fn register_data<T, I>(
         &mut self,
         name: &str,

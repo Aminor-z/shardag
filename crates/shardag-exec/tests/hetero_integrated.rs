@@ -879,3 +879,287 @@ fn external_output_drop_panic_fails_promptly_instead_of_timing_out() {
         "expected prompt TaskFailed instead of timeout, got {result:?}"
     );
 }
+
+#[test]
+fn threaded_external_backend_for_op_owned_and_error_codes() {
+    use shardag_exec::{CompletionSink, ExternalBackend, ExternalSubmission};
+
+    struct NonCloneReq(u32);
+    struct ConsumeOp;
+    impl ExternalOp for ConsumeOp {
+        type Req = NonCloneReq;
+        type Resp = u64;
+        const CLASS: DeviceClass = DeviceClass::Custom(91);
+        const NAME: &'static str = "consume_owned";
+    }
+
+    let mut reg = DagRegistry::new("owned");
+    let out: shardag_graph::Output<u64> = reg
+        .register_external_op_owned::<ConsumeOp, _>(
+            "owned_op",
+            &[],
+            &[],
+            Some(Duration::from_secs(2)),
+            |_| Ok(NonCloneReq(17)),
+        )
+        .unwrap();
+    let compiled = reg.compile().unwrap();
+    let backend = Arc::new(
+        ThreadedExternalBackend::for_op_owned::<ConsumeOp, _>(2, 8, |req| {
+            let NonCloneReq(v) = req;
+            Ok((v as u64) * 5)
+        })
+        .unwrap(),
+    );
+    let router = ExternalRouter::new().with_op::<ConsumeOp>(Arc::clone(&backend) as _);
+    let runner = DagRunner::new(2).unwrap();
+    runner.attach_external_router(Arc::new(router));
+
+    let report = runner.run_compiled(&compiled).unwrap();
+    assert_eq!(*report.get_output(out).unwrap(), 85);
+
+    // Mismatch error code when non-OwnedReq payload is submitted.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = CompletionSink::new(move |res| {
+        let _ = tx.send(res);
+    });
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 1,
+                generation: 1,
+                task: shardag_graph::TaskId::new(0),
+                class: ConsumeOp::CLASS,
+                payload: Arc::new(NonCloneReq(1)),
+                deadline: None,
+            },
+            sink,
+        )
+        .unwrap();
+    let res = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let err = res.outcome.unwrap_err();
+    assert_eq!(err.code(), Some("external_payload_mismatch"));
+    assert!(err.message.contains("consume_owned"));
+
+    // Double-take error code when the same OwnedReq payload is submitted twice.
+    let shared_payload: shardag_graph::ExternalPayload =
+        Arc::new(shardag_graph::OwnedReq::new(NonCloneReq(4)));
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 2,
+                generation: 1,
+                task: shardag_graph::TaskId::new(0),
+                class: ConsumeOp::CLASS,
+                payload: Arc::clone(&shared_payload),
+                deadline: None,
+            },
+            CompletionSink::new(move |res| {
+                let _ = tx1.send(res);
+            }),
+        )
+        .unwrap();
+    let first = rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(first.outcome.is_ok());
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 3,
+                generation: 1,
+                task: shardag_graph::TaskId::new(0),
+                class: ConsumeOp::CLASS,
+                payload: shared_payload,
+                deadline: None,
+            },
+            CompletionSink::new(move |res| {
+                let _ = tx2.send(res);
+            }),
+        )
+        .unwrap();
+    let second = rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+    let err = second.outcome.unwrap_err();
+    assert_eq!(err.code(), Some("external_payload_consumed"));
+    assert!(err.message.contains("consume_owned"));
+}
+
+#[test]
+fn threaded_external_backend_for_closures_and_mismatch_error() {
+    use shardag_exec::{CompletionSink, ExternalBackend, ExternalSubmission};
+
+    struct NonCloneToken(u32);
+
+    let mut reg = DagRegistry::new("closures");
+    let job_out = reg
+        .register_external_fn(
+            "fn_job",
+            DeviceClass::Gpu,
+            &[],
+            &[],
+            Some(Duration::from_secs(2)),
+            |_| {
+                let token = NonCloneToken(21);
+                Ok(move || {
+                    let NonCloneToken(v) = token;
+                    Ok(v * 2)
+                })
+            },
+        )
+        .unwrap();
+    let compiled = reg.compile().unwrap();
+    let backend = Arc::new(ThreadedExternalBackend::for_closures(2, 8).unwrap());
+    let runner = DagRunner::new(2).unwrap();
+    runner.attach_external_backend(DeviceClass::Gpu, Arc::clone(&backend) as _);
+
+    let report = runner.run_compiled(&compiled).unwrap();
+    assert_eq!(*report.get_output(job_out).unwrap(), 42);
+
+    // Mismatch error code when payload is not a DynExternalJob.
+    let (tx, rx) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 1,
+                generation: 1,
+                task: shardag_graph::TaskId::new(0),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(123u32),
+                deadline: None,
+            },
+            CompletionSink::new(move |res| {
+                let _ = tx.send(res);
+            }),
+        )
+        .unwrap();
+    let res = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        res.outcome.unwrap_err().code(),
+        Some("external_payload_mismatch")
+    );
+
+    // Double-run error code when the same DynExternalJob payload is submitted twice.
+    let shared_job: shardag_graph::ExternalPayload =
+        Arc::new(shardag_graph::DynExternalJob::new(|| Ok(output(7u32))));
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 2,
+                generation: 1,
+                task: shardag_graph::TaskId::new(0),
+                class: DeviceClass::Gpu,
+                payload: Arc::clone(&shared_job),
+                deadline: None,
+            },
+            CompletionSink::new(move |res| {
+                let _ = tx1.send(res);
+            }),
+        )
+        .unwrap();
+    assert!(
+        rx1.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 3,
+                generation: 1,
+                task: shardag_graph::TaskId::new(0),
+                class: DeviceClass::Gpu,
+                payload: shared_job,
+                deadline: None,
+            },
+            CompletionSink::new(move |res| {
+                let _ = tx2.send(res);
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        rx2.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .outcome
+            .unwrap_err()
+            .code(),
+        Some("external_payload_consumed")
+    );
+}
+
+#[test]
+fn run_report_take_owned_preserves_output_on_errors_for_non_clone() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct UniqueBuf(Vec<u8>);
+
+    let mut reg = DagRegistry::new("take_owned");
+    let def_task = reg
+        .register("def", |_| Ok(output(UniqueBuf(vec![1, 2, 3]))))
+        .unwrap();
+    let named_task = reg
+        .register("named", |_| {
+            Ok(TaskOutputs::new().with("buf", UniqueBuf(vec![9, 8])))
+        })
+        .unwrap();
+    reg.retain_output(named_task, "buf");
+    let compiled = reg.compile().unwrap();
+    let mut report = DagRunner::new(1).unwrap().run_compiled(&compiled).unwrap();
+
+    // Missing output returns Err.
+    assert!(
+        report
+            .take_named_owned::<UniqueBuf>(def_task, "nope")
+            .is_err()
+    );
+
+    // Type mismatch must NOT destroy stored output.
+    let err = report.take_owned::<String>(def_task).unwrap_err();
+    assert!(err.message.contains("type mismatch"));
+    assert!(report.contains(def_task));
+
+    // Held extra Arc must NOT destroy stored output.
+    let held = report.get::<UniqueBuf>(def_task).unwrap();
+    let err = report
+        .take_output_owned(shardag_graph::Output::<UniqueBuf>::new(def_task))
+        .unwrap_err();
+    assert!(err.message.contains("still has other readers"));
+    assert!(report.contains(def_task));
+
+    // Once extra Arc drops, moving extraction succeeds without Clone.
+    drop(held);
+    let owned = report
+        .take_output_owned(shardag_graph::Output::<UniqueBuf>::new(def_task))
+        .unwrap();
+    assert_eq!(owned, UniqueBuf(vec![1, 2, 3]));
+    assert!(!report.contains(def_task));
+    assert!(report.take_owned::<UniqueBuf>(def_task).is_err());
+
+    // Named moving extraction also preserves on error then succeeds.
+    assert!(
+        report
+            .take_named_owned::<u32>(named_task, "buf")
+            .unwrap_err()
+            .message
+            .contains("type mismatch")
+    );
+    let held_named = report.get_named::<UniqueBuf>(named_task, "buf").unwrap();
+    assert!(
+        report
+            .take_named_owned::<UniqueBuf>(named_task, "buf")
+            .unwrap_err()
+            .message
+            .contains("still has other readers")
+    );
+    drop(held_named);
+    assert_eq!(
+        report
+            .take_named_owned::<UniqueBuf>(named_task, "buf")
+            .unwrap(),
+        UniqueBuf(vec![9, 8])
+    );
+    assert!(!report.contains_named(named_task, "buf"));
+}

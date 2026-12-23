@@ -824,3 +824,72 @@ fn audit_regressions_take_slot_event_mismatch_module_of_and_oob_dep() {
         }
     );
 }
+
+#[test]
+fn owned_req_supports_non_sync_and_dyn_external_job_is_single_use() {
+    use std::cell::Cell;
+
+    // `Cell<u32>` is `Send + !Sync`; `OwnedReq` must accept it and expose it once.
+    let req = OwnedReq::new(Cell::new(77u32));
+    assert!(!req.is_taken());
+    assert!(format!("{req:?}").contains("taken: false"));
+    let taken = req.take().expect("first take succeeds");
+    assert_eq!(taken.get(), 77);
+    assert!(req.is_taken());
+    assert!(format!("{req:?}").contains("taken: true"));
+    assert!(req.take().is_none());
+
+    // `ExternalSubmitRequest::owned` accepts `!Sync` payloads.
+    let submit = ExternalSubmitRequest::owned(DeviceClass::Gpu, Cell::new(9u32));
+    let wrapped = submit
+        .payload
+        .downcast_ref::<OwnedReq<Cell<u32>>>()
+        .unwrap();
+    assert_eq!(wrapped.take().unwrap().into_inner(), 9);
+    assert!(wrapped.take().is_none());
+
+    // `DynExternalJob::run` succeeds once and reports `external_payload_consumed` afterwards.
+    let non_clone = Cell::new(41u32);
+    let job = DynExternalJob::new(move || Ok(output(non_clone.into_inner() + 1)));
+    assert!(format!("{job:?}").contains("taken: false"));
+    let outputs = job.run().expect("first run succeeds");
+    assert_eq!(
+        *outputs
+            .get(DEFAULT_OUTPUT)
+            .unwrap()
+            .downcast_ref::<u32>()
+            .unwrap(),
+        42
+    );
+    assert!(format!("{job:?}").contains("taken: true"));
+    let err = job.run().unwrap_err();
+    assert_eq!(err.code(), Some("external_payload_consumed"));
+
+    // `ExternalSubmitRequest::closure` and `closure_outputs`.
+    let c_req = ExternalSubmitRequest::closure(DeviceClass::DiskIo, || Ok(123u64));
+    let c_job = c_req.payload.downcast_ref::<DynExternalJob>().unwrap();
+    let c_out = c_job.run().unwrap();
+    assert_eq!(
+        *c_out
+            .get(DEFAULT_OUTPUT)
+            .unwrap()
+            .downcast_ref::<u64>()
+            .unwrap(),
+        123
+    );
+
+    let co_req = ExternalSubmitRequest::closure_outputs(DeviceClass::NetIo, || {
+        Ok(named_output("k", "ok".to_string()))
+    });
+    let co_job = co_req.payload.downcast_ref::<DynExternalJob>().unwrap();
+    let co_out = co_job.run().unwrap();
+    assert_eq!(
+        co_out
+            .get("k")
+            .unwrap()
+            .downcast_ref::<String>()
+            .unwrap()
+            .as_str(),
+        "ok"
+    );
+}

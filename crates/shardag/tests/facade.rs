@@ -414,3 +414,82 @@ fn facade_exports_local_dispatch_active_and_retain_output() {
     assert_eq!(report.get::<u64>(seed).as_deref(), Some(&123u64));
     assert_eq!(report.get::<u64>(leaf).as_deref(), Some(&124u64));
 }
+
+#[test]
+fn dag_graph_owned_op_closure_pool_and_non_clone_take_output_owned() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct UniqueHandle(u64);
+
+    struct MoveOp;
+    impl ExternalOp for MoveOp {
+        type Req = UniqueHandle;
+        type Resp = UniqueHandle;
+        const CLASS: DeviceClass = DeviceClass::Custom(201);
+        const NAME: &'static str = "move_op";
+    }
+
+    let owned_backend = Arc::new(
+        ThreadedExternalBackend::for_op_owned::<MoveOp, _>(1, 4, |req| {
+            let UniqueHandle(v) = req;
+            Ok(UniqueHandle(v + 10))
+        })
+        .expect("owned backend"),
+    );
+    let closure_backend =
+        Arc::new(ThreadedExternalBackend::for_closures(1, 4).expect("closure backend"));
+    let router = Arc::new(
+        ExternalRouter::new()
+            .with_op::<MoveOp>(owned_backend)
+            .with_backend(DeviceClass::Gpu, closure_backend),
+    );
+
+    let runner = DagRunner::new(2).expect("runner");
+    runner.attach_external_router(Arc::clone(&router));
+
+    let mut graph = DagGraph::<()>::new("p22_facade");
+    let moved = graph
+        .register_external_op_owned::<MoveOp, _>(
+            "move_op",
+            &[],
+            &[],
+            Some(Duration::from_secs(2)),
+            |_| Ok(UniqueHandle(7)),
+        )
+        .expect("register_external_op_owned");
+    let closed = graph
+        .register_external_fn(
+            "closure_job",
+            DeviceClass::Gpu,
+            &[moved.task()],
+            &[],
+            Some(Duration::from_secs(2)),
+            move |ctx| {
+                let v = ctx.get::<UniqueHandle>(moved.task())?.0;
+                let captured = UniqueHandle(v * 3);
+                Ok(move || {
+                    let UniqueHandle(inner) = captured;
+                    Ok(UniqueHandle(inner + 1))
+                })
+            },
+        )
+        .expect("register_external_fn");
+
+    let compiled = graph.compile().expect("compile");
+    let mut report = runner.run_compiled(&compiled).expect("run");
+
+    // Failed type mismatch and held Arc keep the `!Clone` output intact.
+    assert!(report.take_owned::<u64>(closed.task()).is_err());
+    let held = report.get_output(closed).expect("held arc");
+    assert!(report.take_output_owned(closed).is_err());
+    drop(held);
+    assert_eq!(
+        report.take_output_owned(closed).expect("take_output_owned"),
+        UniqueHandle(52)
+    );
+
+    // Ensure `OwnedReq` and `DynExternalJob` are re-exported from prelude.
+    let _req: OwnedReq<UniqueHandle> = OwnedReq::new(UniqueHandle(1));
+    let _job: DynExternalJob = DynExternalJob::new(|| Ok(output(1u32)));
+
+    router.shutdown();
+}

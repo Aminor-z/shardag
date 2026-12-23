@@ -41,12 +41,12 @@ pub use graph_builder::{DagGraph, GraphRun};
 
 // Layer 1: shardag-graph
 pub use shardag_graph::{
-    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DeviceClass, EnvKey, EventBus,
-    EventBusError, EventTopic, ExecKind, ExternalOp, ExternalPayload, ExternalSubmitRequest,
-    Output, OutputHandle, OutputId, OutputKey, PruneReason, RegistryError, ResourceId,
-    ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess,
-    StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskResult,
-    TypedOutput, TypedSymbol, local_dispatch_active, named_output, output,
+    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DeviceClass, DynExternalJob, EnvKey,
+    EventBus, EventBusError, EventTopic, ExecKind, ExternalOp, ExternalPayload,
+    ExternalSubmitRequest, Output, OutputHandle, OutputId, OutputKey, OwnedReq, PruneReason,
+    RegistryError, ResourceId, ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded,
+    SkipPolicy, StageAccess, StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId,
+    TaskOutputs, TaskResult, TypedOutput, TypedSymbol, local_dispatch_active, named_output, output,
 };
 
 // Layer 2: shardag-plan

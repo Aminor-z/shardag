@@ -288,6 +288,98 @@ pub enum ExecKind {
     External(DeviceClass),
 }
 
+/// Single-use owned payload wrapper allowing `!Sync` values (`T: Send + 'static`)
+/// to be moved through [`ExternalPayload`] (`Arc<dyn Any + Send + Sync>`) and
+/// consumed by value exactly once.
+///
+/// Since `Mutex<Option<T>>: Sync` for `T: Send`, `OwnedReq<T>` satisfies `Sync`
+/// without requiring `T: Sync`. Poisoned mutexes are recovered cleanly.
+pub struct OwnedReq<T>(Mutex<Option<T>>);
+
+impl<T> OwnedReq<T> {
+    #[inline]
+    pub fn new(value: T) -> Self {
+        Self(Mutex::new(Some(value)))
+    }
+
+    /// Take the wrapped value once; subsequent calls return `None`.
+    #[inline]
+    pub fn take(&self) -> Option<T> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Returns `true` if the wrapped value has already been taken.
+    #[inline]
+    pub fn is_taken(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+    }
+}
+
+impl<T> std::fmt::Debug for OwnedReq<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedReq")
+            .field("taken", &self.is_taken())
+            .finish()
+    }
+}
+
+type DynExternalJobFn = Box<dyn FnOnce() -> Result<TaskOutputs, TaskError> + Send + 'static>;
+
+/// Single-use type-erased closure job executed by an external closure worker pool.
+pub struct DynExternalJob(Mutex<Option<DynExternalJobFn>>);
+
+impl DynExternalJob {
+    #[inline]
+    pub fn new<F>(f: F) -> Self
+    where
+        F: FnOnce() -> Result<TaskOutputs, TaskError> + Send + 'static,
+    {
+        Self(Mutex::new(Some(Box::new(f))))
+    }
+
+    /// Take the wrapped closure once; subsequent calls return `None`.
+    #[inline]
+    pub fn take(
+        &self,
+    ) -> Option<Box<dyn FnOnce() -> Result<TaskOutputs, TaskError> + Send + 'static>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Take and invoke the wrapped closure, returning an error with code
+    /// `"external_payload_consumed"` if it was already taken.
+    pub fn run(&self) -> Result<TaskOutputs, TaskError> {
+        let Some(job) = self.take() else {
+            return Err(
+                TaskError::new("external closure job has already been consumed")
+                    .with_code("external_payload_consumed"),
+            );
+        };
+        job()
+    }
+}
+
+impl std::fmt::Debug for DynExternalJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let taken = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none();
+        f.debug_struct("DynExternalJob")
+            .field("taken", &taken)
+            .finish()
+    }
+}
+
 /// Type-erased payload handed to an external backend upon submission.
 pub type ExternalPayload = Arc<dyn Any + Send + Sync>;
 
@@ -312,6 +404,37 @@ impl ExternalSubmitRequest {
         Self {
             class,
             payload: Arc::new(payload),
+            deadline: None,
+        }
+    }
+
+    /// Wrap a single-use `T: Send + 'static` payload inside [`OwnedReq<T>`] so
+    /// an external backend can consume it by value without requiring `Sync`.
+    pub fn owned<T: Send + 'static>(class: DeviceClass, payload: T) -> Self {
+        Self {
+            class,
+            payload: Arc::new(OwnedReq::new(payload)),
+            deadline: None,
+        }
+    }
+
+    /// Wrap a one-shot external closure producing a single typed output `R`.
+    pub fn closure<R, F>(class: DeviceClass, job: F) -> Self
+    where
+        R: Any + Send + Sync + 'static,
+        F: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        Self::closure_outputs(class, move || job().map(output))
+    }
+
+    /// Wrap a one-shot external closure producing full [`TaskOutputs`].
+    pub fn closure_outputs<F>(class: DeviceClass, job: F) -> Self
+    where
+        F: FnOnce() -> Result<TaskOutputs, TaskError> + Send + 'static,
+    {
+        Self {
+            class,
+            payload: Arc::new(DynExternalJob::new(job)),
             deadline: None,
         }
     }

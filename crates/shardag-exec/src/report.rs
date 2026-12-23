@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use shardag_graph::{
     DEFAULT_OUTPUT, DeviceClass, Output, OutputId, OutputKey, OutputLayout, OutputSlot,
-    OutputStore, PruneReason, TaskId, TypedOutput,
+    OutputStore, PruneReason, TaskError, TaskId, TypedOutput,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,6 +258,73 @@ impl RunReport {
     /// Moving form of [`Self::get_key`].
     pub fn take_key<T: Any + Send + Sync + Clone>(&mut self, key: OutputKey) -> Option<T> {
         self.take_slot(key.slot())
+    }
+
+    /// Remove a task's default output by value without requiring `Clone`.
+    ///
+    /// Fails without modifying the store if the output is missing, has a
+    /// different type, or still has other live `Arc` readers.
+    pub fn take_owned<T: Any + Send + Sync>(&mut self, id: TaskId) -> Result<T, TaskError> {
+        self.take_named_owned(id, DEFAULT_OUTPUT)
+    }
+
+    /// Remove a named output by value without requiring `Clone`.
+    ///
+    /// Fails without modifying the store if the output is missing, has a
+    /// different type, or still has other live `Arc` readers.
+    pub fn take_named_owned<T: Any + Send + Sync>(
+        &mut self,
+        id: TaskId,
+        name: &str,
+    ) -> Result<T, TaskError> {
+        let slot = self
+            .layout
+            .slot(id, name)
+            .ok_or_else(|| TaskError::missing_output(id, name))?;
+        self.take_slot_owned(slot, || format!("task {id} output {name:?}"))
+    }
+
+    /// Remove a typed [`Output`] by value without requiring `Clone`.
+    ///
+    /// Fails without modifying the store if the output is missing, has a
+    /// different type, or still has other live `Arc` readers.
+    pub fn take_output_owned<T: Any + Send + Sync>(
+        &mut self,
+        output: Output<T>,
+    ) -> Result<T, TaskError> {
+        self.take_named_owned(output.task(), DEFAULT_OUTPUT)
+    }
+
+    fn take_slot_owned<T: Any + Send + Sync>(
+        &mut self,
+        slot: OutputSlot,
+        label: impl Fn() -> String,
+    ) -> Result<T, TaskError> {
+        let Some(existing) = self.outputs.get(slot) else {
+            return Err(TaskError::new(format!("{} has not been produced", label())));
+        };
+        if !existing.as_ref().is::<T>() {
+            return Err(TaskError::new(format!("{} type mismatch", label())));
+        }
+        if Arc::strong_count(existing) != 1 {
+            return Err(TaskError::new(format!(
+                "{} still has other readers, cannot take ownership",
+                label()
+            )));
+        }
+        let value = self
+            .outputs
+            .take(slot)
+            .expect("verified present before taking");
+        let value = value
+            .downcast::<T>()
+            .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
+        Arc::try_unwrap(value).map_err(|_| {
+            TaskError::new(format!(
+                "{} still has other readers, cannot take ownership",
+                label()
+            ))
+        })
     }
 
     fn take_slot<T: Any + Send + Sync + Clone>(&mut self, slot: OutputSlot) -> Option<T> {
