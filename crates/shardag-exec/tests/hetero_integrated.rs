@@ -1176,9 +1176,9 @@ fn threaded_closure_backend_direct_submit_call_and_timeout_share_ids_with_runner
     assert_eq!(handle.wait().expect("wait"), NonCloneOut(41));
 
     let direct = backend
-        .call_fn(DeviceClass::Gpu, || Ok(NonCloneOut(77)))
-        .expect("call_fn");
-    assert_eq!(direct, NonCloneOut(77));
+        .call_fn(DeviceClass::Gpu, || Ok(std::cell::RefCell::new(77u64)))
+        .expect("call_fn with !Sync return");
+    assert_eq!(direct.into_inner(), 77);
 
     let err = backend
         .call_fn_timeout(DeviceClass::NetIo, Duration::from_millis(40), || {

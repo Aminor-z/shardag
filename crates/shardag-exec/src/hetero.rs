@@ -14,7 +14,6 @@
 //!    filtering, deterministic id-sorted completion batches, and bounded
 //!    consumer-pull backpressure.
 
-use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -484,7 +483,7 @@ impl ThreadedExternalBackend {
         job: F,
     ) -> Result<ExternalCallHandle<R>, TaskError>
     where
-        R: Any + Send + Sync + 'static,
+        R: Send + 'static,
         F: FnOnce() -> Result<R, TaskError> + Send + 'static,
     {
         self.submit_fn_with_deadline(class, None, job)
@@ -493,7 +492,7 @@ impl ThreadedExternalBackend {
     /// Submit a one-shot closure directly and block until it completes.
     pub fn call_fn<R, F>(&self, class: DeviceClass, job: F) -> Result<R, TaskError>
     where
-        R: Any + Send + Sync + 'static,
+        R: Send + 'static,
         F: FnOnce() -> Result<R, TaskError> + Send + 'static,
     {
         self.submit_fn(class, job)?.wait()
@@ -508,7 +507,7 @@ impl ThreadedExternalBackend {
         job: F,
     ) -> Result<R, TaskError>
     where
-        R: Any + Send + Sync + 'static,
+        R: Send + 'static,
         F: FnOnce() -> Result<R, TaskError> + Send + 'static,
     {
         let deadline = Instant::now().checked_add(timeout);
@@ -523,29 +522,34 @@ impl ThreadedExternalBackend {
         job: F,
     ) -> Result<ExternalCallHandle<R>, TaskError>
     where
-        R: Any + Send + Sync + 'static,
+        R: Send + 'static,
         F: FnOnce() -> Result<R, TaskError> + Send + 'static,
     {
         let request_id = next_external_request_id();
+        let (tx, rx) = mpsc::channel();
+        // Bypass `TaskOutputs`'s `Arc<dyn Any + Send + Sync>` so `!Sync`
+        // return types (`R: Send + 'static`) work without cloning or boxing.
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let tx_job = Arc::clone(&tx);
         let submission = ExternalSubmission {
             request_id,
             generation: 1,
             task: TaskId::new(0),
             class,
             payload: Arc::new(DynExternalJob::new(move || {
-                job().map(shardag_graph::output)
+                let res = job();
+                if let Some(sender) = lock(&tx_job).take() {
+                    let _ = sender.send(res);
+                }
+                Ok(TaskOutputs::new())
             })),
             deadline,
         };
-        let (tx, rx) = mpsc::channel();
-        let tx = Mutex::new(Some(tx));
         let sink = CompletionSink::new(move |result| {
-            let decoded = match result.outcome {
-                Ok(outputs) => decode_default_output::<R>(outputs),
-                Err(err) => Err(err),
-            };
-            if let Some(sender) = lock(&tx).take() {
-                let _ = sender.send(decoded);
+            if let Err(err) = result.outcome
+                && let Some(sender) = lock(&tx).take()
+            {
+                let _ = sender.send(Err(err));
             }
         });
         self.submit(submission, sink)?;
@@ -604,29 +608,6 @@ impl<R> ExternalCallHandle<R> {
     pub fn cancel(&self) {
         cancel_threaded_request(&self.state, self.request_id);
     }
-}
-
-fn decode_default_output<R: Any + Send + Sync + 'static>(
-    outputs: TaskOutputs,
-) -> Result<R, TaskError> {
-    let (default, _, _) = outputs.into_parts();
-    let Some(raw) = default else {
-        return Err(
-            TaskError::new("external closure backend completed without a default output")
-                .with_code("external_missing_output"),
-        );
-    };
-    let typed = raw.downcast::<R>().map_err(|_| {
-        TaskError::new(format!(
-            "external closure result type mismatch: expected {}",
-            std::any::type_name::<R>()
-        ))
-        .with_code("external_output_type_mismatch")
-    })?;
-    Arc::try_unwrap(typed).map_err(|_| {
-        TaskError::new("external closure result is unexpectedly shared")
-            .with_code("external_output_shared")
-    })
 }
 
 fn cancel_threaded_request(state: &(Mutex<ThreadedExternalState>, Condvar), request_id: u64) {
