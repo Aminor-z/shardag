@@ -142,7 +142,9 @@ fn next_run_starts_after_previous_env_is_dropped() {
 
 #[test]
 fn lease_wait_times_out_and_runner_stays_usable() {
-    let runner = Arc::new(DagRunner::new(1).unwrap());
+    let runner = Arc::new(
+        DagRunner::with_config(1, DagRunnerMode::Fast, AdmissionConfig::single_flight()).unwrap(),
+    );
     let hook_started = Arc::new(Gate::new());
     let hook_gate = Arc::new(Gate::new());
     {
@@ -201,7 +203,9 @@ fn lease_wait_times_out_and_runner_stays_usable() {
 
 #[test]
 fn timed_out_job_keeps_runner_busy_until_lease_is_released() {
-    let runner = Arc::new(DagRunner::new(1).unwrap());
+    let runner = Arc::new(
+        DagRunner::with_config(1, DagRunnerMode::Fast, AdmissionConfig::single_flight()).unwrap(),
+    );
     let hook_started = Arc::new(Gate::new());
     let hook_gate = Arc::new(Gate::new());
     {

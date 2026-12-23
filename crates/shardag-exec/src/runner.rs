@@ -1,10 +1,17 @@
 //! Unified DAG runner executing CPU tasks, data-plane compute shards, and
 //! heterogeneous external device/IO nodes without blocking CPU workers.
+//!
+//! Multiple concurrent jobs share one persistent worker pool through a
+//! work-conserving pull-based [`PoolIndex`] over per-job ready queues. There is
+//! no round-robin or time-slicing: idle workers pull the highest-ranked ready
+//! job, and active workers switch only when a strictly higher-ranked job is
+//! ready, the current job runs out of ready tasks, the job is cancelled, or
+//! shared compute work needs preemption.
 
 use std::any::Any;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -25,6 +32,13 @@ use crate::report::{
 };
 
 type PoolSpanBuffer = Mutex<Vec<(Instant, Instant, WorkerPhase)>>;
+
+const MAX_SCRATCH_TASKS: usize = 4096;
+const MAX_SCRATCH_RESOURCES: usize = 512;
+const MAX_SCRATCH_BUCKET_CAP: usize = 256;
+const MAX_SCRATCH_EXTERNAL: usize = 256;
+const MAX_HINT_ENTRIES: usize = 64;
+const NO_DEADLINE_NS: u64 = u64::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DagRunnerError {
@@ -79,6 +93,83 @@ pub struct OrderShim {
     pub delay_mask: u64,
 }
 
+/// Pool-wide admission configuration for concurrent jobs and generic
+/// caller-defined resource quotas (for example `"ram_mb"`, `"vram_mb"`,
+/// `"disk_gb"`, or any custom quota key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionConfig {
+    /// Maximum number of admitted jobs resident simultaneously (including jobs
+    /// awaiting external I/O and retiring jobs whose workers still hold leases).
+    /// Defaults to `std::thread::available_parallelism()` (fallback `1`).
+    pub max_concurrent_jobs: usize,
+    /// Maximum number of callers waiting in the bounded admission queue.
+    /// Defaults to `4 * max_concurrent_jobs`. Set to `0` for fail-fast
+    /// [`RunError::Busy`].
+    pub max_pending_jobs: usize,
+    /// Generic caller-defined resource capacities keyed by resource name.
+    /// Empty by default (only `max_concurrent_jobs` is enforced).
+    pub resources: BTreeMap<String, u64>,
+}
+
+impl Default for AdmissionConfig {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self::new(cores)
+    }
+}
+
+impl AdmissionConfig {
+    /// Create an admission config with `max_concurrent_jobs` and a bounded
+    /// wait queue sized to `4 * max_concurrent_jobs`.
+    pub fn new(max_concurrent_jobs: usize) -> Self {
+        Self {
+            max_concurrent_jobs,
+            max_pending_jobs: max_concurrent_jobs.saturating_mul(4),
+            resources: BTreeMap::new(),
+        }
+    }
+
+    /// Strict fail-fast single-flight configuration (`max_concurrent_jobs = 1`,
+    /// `max_pending_jobs = 0`).
+    pub fn single_flight() -> Self {
+        Self {
+            max_concurrent_jobs: 1,
+            max_pending_jobs: 0,
+            resources: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_max_concurrent_jobs(mut self, max_concurrent_jobs: usize) -> Self {
+        self.max_concurrent_jobs = max_concurrent_jobs;
+        self
+    }
+
+    pub fn with_max_pending_jobs(mut self, max_pending_jobs: usize) -> Self {
+        self.max_pending_jobs = max_pending_jobs;
+        self
+    }
+
+    /// Declare or override the pool-wide capacity of a custom admission resource.
+    pub fn with_resource(mut self, name: impl Into<String>, capacity: u64) -> Self {
+        self.resources.insert(name.into(), capacity);
+        self
+    }
+
+    /// Declare or override multiple custom admission resource capacities.
+    pub fn with_resources<I, K>(mut self, items: I) -> Self
+    where
+        I: IntoIterator<Item = (K, u64)>,
+        K: Into<String>,
+    {
+        for (name, capacity) in items {
+            self.resources.insert(name.into(), capacity);
+        }
+        self
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RunOptions {
     /// Whether to collect per-task timings (effective only on
@@ -92,6 +183,12 @@ pub struct RunOptions {
     pub env: Option<Arc<dyn Any + Send + Sync>>,
     /// Test-only order perturbation; `None` in production.
     pub order_shim: Option<OrderShim>,
+    /// Coarse pool-level scheduling tier (higher values preempt lower tiers
+    /// when `pool_top > current_prio`). Defaults to `0`.
+    pub admission_priority: u8,
+    /// Generic admission resource demands checked and reserved before `Job::new`.
+    /// Empty by default (zero heap allocation).
+    pub resource_demand: BTreeMap<String, u64>,
 }
 
 impl RunOptions {
@@ -102,6 +199,8 @@ impl RunOptions {
             failure_policy: FailurePolicy::AbortRun,
             env: Some(env),
             order_shim: None,
+            admission_priority: 0,
+            resource_demand: BTreeMap::new(),
         }
     }
 
@@ -120,7 +219,40 @@ impl RunOptions {
             failure_policy: FailurePolicy::AbortRun,
             env: None,
             order_shim: None,
+            admission_priority: 0,
+            resource_demand: BTreeMap::new(),
         }
+    }
+
+    pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self {
+        self.failure_policy = policy;
+        self
+    }
+
+    /// Set the coarse pool-level scheduling tier (higher values win).
+    pub fn with_admission_priority(mut self, tier: u8) -> Self {
+        self.admission_priority = tier;
+        self
+    }
+
+    /// Request `amount` units of a custom admission resource declared in
+    /// [`AdmissionConfig::resources`].
+    pub fn with_resource(mut self, name: impl Into<String>, amount: u64) -> Self {
+        self.resource_demand.insert(name.into(), amount);
+        self
+    }
+
+    /// Request multiple custom admission resources declared in
+    /// [`AdmissionConfig::resources`].
+    pub fn with_resources<I, K>(mut self, items: I) -> Self
+    where
+        I: IntoIterator<Item = (K, u64)>,
+        K: Into<String>,
+    {
+        for (name, amount) in items {
+            self.resource_demand.insert(name.into(), amount);
+        }
+        self
     }
 }
 
@@ -141,6 +273,18 @@ fn next_external_request_id() -> u64 {
     }
 }
 
+#[inline]
+fn pack_score(tier: u8, prio: u8) -> u32 {
+    (1u32 << 16) | ((tier as u32) << 8) | (prio as u32)
+}
+
+#[inline]
+fn instant_to_epoch_ns(epoch: Instant, ts: Instant) -> u64 {
+    ts.saturating_duration_since(epoch)
+        .as_nanos()
+        .min((NO_DEADLINE_NS - 1) as u128) as u64
+}
+
 struct ComputeAttachment {
     executor: Arc<ComputeExecutor>,
     wake_hook_id: u64,
@@ -157,77 +301,524 @@ impl Drop for ComputeAttachment {
 pub struct DagRunner {
     workers: usize,
     mode: DagRunnerMode,
+    admission_config: AdmissionConfig,
     shared: Arc<PoolShared>,
-    run_lock: Mutex<()>,
     handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
     compute_attachment: Mutex<Option<ComputeAttachment>>,
-    scratch: Mutex<Option<RuntimeScratch>>,
+    scratches: Mutex<Vec<RuntimeScratch>>,
     empty_events: Arc<Mutex<EventStore>>,
     empty_event_emits: Arc<Vec<Vec<(String, String)>>>,
 }
 
-struct PriorityHint {
-    plan: Arc<CompiledPlan>,
+struct PriorityHintEntry {
+    plan: Weak<CompiledPlan>,
     values: Arc<Vec<u8>>,
+    last_used: u64,
+}
+
+struct PriorityHintCache {
+    entries: HashMap<usize, PriorityHintEntry>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl PriorityHintCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&mut self, plan: &Arc<CompiledPlan>) -> Option<Arc<Vec<u8>>> {
+        let key = Arc::as_ptr(plan) as usize;
+        let tick = {
+            self.tick = self.tick.wrapping_add(1);
+            self.tick
+        };
+        let remove = match self.entries.get_mut(&key) {
+            Some(entry) => {
+                if let Some(existing) = entry.plan.upgrade()
+                    && Arc::ptr_eq(&existing, plan)
+                {
+                    entry.last_used = tick;
+                    return Some(Arc::clone(&entry.values));
+                }
+                true
+            }
+            None => false,
+        };
+        if remove {
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    fn insert(&mut self, plan: Arc<CompiledPlan>, values: Arc<Vec<u8>>) {
+        let key = Arc::as_ptr(&plan) as usize;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.plan = Arc::downgrade(&plan);
+            entry.values = values;
+            entry.last_used = tick;
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries
+                .retain(|_, entry| entry.plan.strong_count() > 0);
+        }
+        if self.entries.len() >= self.max_entries
+            && let Some((&evict_key, _)) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.entries.insert(
+            key,
+            PriorityHintEntry {
+                plan: Arc::downgrade(&plan),
+                values,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PoolKey {
+    tier: Reverse<u8>,
+    prio: Reverse<u8>,
+    ready_seq: u64,
+    slot: usize,
+}
+
+impl PoolKey {
+    #[inline]
+    fn new(tier: u8, prio: u8, ready_seq: u64, slot: usize) -> Self {
+        Self {
+            tier: Reverse(tier),
+            prio: Reverse(prio),
+            ready_seq,
+            slot,
+        }
+    }
+}
+
+enum SlotEntry {
+    /// Reserved by admission while the caller constructs `Job` outside locks.
+    Reserved {
+        job_id: u64,
+        claim: Vec<u64>,
+        caller_done: bool,
+    },
+    /// Active (or sealed/retiring) job occupying the slot until
+    /// `active_leases == 0 && (caller_done || retiring)`.
+    Active(JobSlot),
+}
+
+struct JobSlot {
+    job_id: u64,
+    job: Arc<Job>,
+    tier: u8,
+    ready_seq: u64,
+    ready_key: Option<PoolKey>,
+    published_dl: Option<Instant>,
+    active_leases: usize,
+    /// True once terminal (or retiring): no new worker/external leases granted.
+    sealed: bool,
+    /// True once caller timed out or runner shut down.
+    retiring: bool,
+    /// True once caller finished observing completion / collecting report.
+    caller_done: bool,
+    claim: Vec<u64>,
+}
+
+struct PendingWaiter {
+    id: u64,
+    claim: Vec<u64>,
+}
+
+struct AdmissionState {
+    max_concurrent_jobs: usize,
+    max_pending_jobs: usize,
+    resource_names: Vec<String>,
+    resource_index: HashMap<String, usize>,
+    capacities: Vec<u64>,
+    used: Vec<u64>,
+    active_jobs: usize,
+    next_waiter_id: u64,
+    pending: VecDeque<PendingWaiter>,
+    /// Pre-granted slot reservations keyed by waiter id.
+    granted: HashMap<u64, (usize, u64)>,
+}
+
+impl AdmissionState {
+    fn from_config(config: &AdmissionConfig) -> Self {
+        let mut resource_names = Vec::with_capacity(config.resources.len());
+        let mut resource_index = HashMap::with_capacity(config.resources.len());
+        let mut capacities = Vec::with_capacity(config.resources.len());
+        for (idx, (name, &cap)) in config.resources.iter().enumerate() {
+            resource_names.push(name.clone());
+            resource_index.insert(name.clone(), idx);
+            capacities.push(cap);
+        }
+        let used = vec![0u64; capacities.len()];
+        Self {
+            max_concurrent_jobs: config.max_concurrent_jobs,
+            max_pending_jobs: config.max_pending_jobs,
+            resource_names,
+            resource_index,
+            capacities,
+            used,
+            active_jobs: 0,
+            next_waiter_id: 1,
+            pending: VecDeque::new(),
+            granted: HashMap::new(),
+        }
+    }
+
+    fn validate_and_build_claim(
+        &self,
+        demand: &BTreeMap<String, u64>,
+    ) -> Result<Vec<u64>, RunError> {
+        if demand.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut claim = vec![0u64; self.capacities.len()];
+        for (name, &requested) in demand {
+            let Some(&idx) = self.resource_index.get(name) else {
+                return Err(RunError::ResourceQuotaExceeded {
+                    resource: name.clone(),
+                    requested,
+                    capacity: 0,
+                });
+            };
+            let capacity = self.capacities[idx];
+            if requested > capacity {
+                return Err(RunError::ResourceQuotaExceeded {
+                    resource: name.clone(),
+                    requested,
+                    capacity,
+                });
+            }
+            claim[idx] = requested;
+        }
+        Ok(claim)
+    }
+
+    #[inline]
+    fn claim_fits(&self, claim: &[u64]) -> bool {
+        if claim.is_empty() {
+            return true;
+        }
+        for (r, &req) in claim.iter().enumerate() {
+            if req > 0 && self.used[r].saturating_add(req) > self.capacities[r] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn can_admit_pos(&self, pos: usize, draining: bool, shutdown: bool) -> bool {
+        if shutdown || draining || self.active_jobs >= self.max_concurrent_jobs {
+            return false;
+        }
+        let claim = &self.pending[pos].claim;
+        if !self.claim_fits(claim) {
+            return false;
+        }
+        if pos == 0 {
+            return true;
+        }
+        if self.capacities.is_empty() {
+            return false;
+        }
+        // Conservative backfilling with transitive blocking:
+        // - If an earlier waiter is directly blocked on resource `r`, mark `r`
+        //   contested.
+        // - If an earlier waiter requests any already-contested resource, it is
+        //   transitively blocked behind an earlier waiter, so mark all of its
+        //   demands contested too (preventing later jobs from starving it).
+        // - If an earlier waiter is neither directly nor transitively blocked,
+        //   it already fits and gets the next free job slot first (FIFO).
+        let mut stack_contested = [false; 16];
+        let mut heap_contested = Vec::new();
+        let contested: &mut [bool] = if self.capacities.len() <= stack_contested.len() {
+            &mut stack_contested[..self.capacities.len()]
+        } else {
+            heap_contested.resize(self.capacities.len(), false);
+            &mut heap_contested
+        };
+        for i in 0..pos {
+            let earlier = &self.pending[i];
+            if earlier.claim.is_empty() {
+                return false;
+            }
+            let mut blocked = false;
+            for r in 0..self.capacities.len() {
+                let ereq = earlier.claim[r];
+                if ereq > 0
+                    && (contested[r] || self.used[r].saturating_add(ereq) > self.capacities[r])
+                {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                return false;
+            }
+            // Mark all resources demanded by this blocked waiter contested so
+            // later arrivals cannot starve it across coupled dimensions.
+            for r in 0..self.capacities.len() {
+                if earlier.claim[r] > 0 {
+                    contested[r] = true;
+                }
+            }
+        }
+        if !claim.is_empty() {
+            for r in 0..self.capacities.len() {
+                if claim[r] > 0 && contested[r] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn reserve_resources(&mut self, claim: &[u64]) {
+        self.active_jobs += 1;
+        for (r, &req) in claim.iter().enumerate() {
+            if req > 0 {
+                self.used[r] = self.used[r].saturating_add(req);
+            }
+        }
+    }
+
+    #[inline]
+    fn release_resources(&mut self, claim: &[u64]) {
+        self.active_jobs = self.active_jobs.saturating_sub(1);
+        for (r, &req) in claim.iter().enumerate() {
+            if req > 0 {
+                self.used[r] = self.used[r].saturating_sub(req);
+            }
+        }
+    }
+}
+
+struct PoolIndex {
+    shutdown: bool,
+    draining: bool,
+    next_job_id: u64,
+    next_ready_seq: u64,
+    slots: Vec<Option<SlotEntry>>,
+    free_slots: Vec<usize>,
+    ready_jobs: BTreeSet<PoolKey>,
+    deadlines: BinaryHeap<Reverse<(Instant, usize, u64)>>,
+    total_leases: usize,
+    pool_waiters: usize,
+    exclusive_trace_owner: Option<u64>,
+    admission: AdmissionState,
+}
+
+impl PoolIndex {
+    fn new(config: &AdmissionConfig) -> Self {
+        let cap = config.max_concurrent_jobs;
+        let mut slots = Vec::with_capacity(cap);
+        slots.resize_with(cap, || None);
+        let free_slots = (0..cap).rev().collect();
+        Self {
+            shutdown: false,
+            draining: false,
+            next_job_id: 1,
+            next_ready_seq: 1,
+            slots,
+            free_slots,
+            ready_jobs: BTreeSet::new(),
+            deadlines: BinaryHeap::new(),
+            total_leases: 0,
+            pool_waiters: 0,
+            exclusive_trace_owner: None,
+            admission: AdmissionState::from_config(config),
+        }
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self, claim: Vec<u64>) -> (usize, u64) {
+        let slot = self
+            .free_slots
+            .pop()
+            .expect("active_jobs < max_concurrent_jobs implies free slot");
+        let job_id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        self.admission.reserve_resources(&claim);
+        self.slots[slot] = Some(SlotEntry::Reserved {
+            job_id,
+            claim,
+            caller_done: false,
+        });
+        (slot, job_id)
+    }
+
+    fn admit_next_waiters(&mut self) -> bool {
+        let mut granted_any = false;
+        let mut pos = 0;
+        while pos < self.admission.pending.len() {
+            if self.shutdown || self.draining {
+                break;
+            }
+            if self.admission.active_jobs >= self.admission.max_concurrent_jobs {
+                break;
+            }
+            if self
+                .admission
+                .can_admit_pos(pos, self.draining, self.shutdown)
+            {
+                let waiter = self
+                    .admission
+                    .pending
+                    .remove(pos)
+                    .expect("pos within bounds");
+                let (slot, job_id) = self.alloc_slot(waiter.claim);
+                self.admission.granted.insert(waiter.id, (slot, job_id));
+                granted_any = true;
+            } else {
+                pos += 1;
+            }
+        }
+        granted_any
+    }
+
+    fn sync_top_score(&self, top_score: &AtomicU32) {
+        let score = match self.ready_jobs.first() {
+            Some(key) => pack_score(key.tier.0, key.prio.0),
+            None => 0,
+        };
+        top_score.store(score, Ordering::Release);
+    }
+
+    fn is_live_deadline(&self, dl: Instant, slot_idx: usize, job_id: u64) -> bool {
+        matches!(
+            self.slots.get(slot_idx).and_then(Option::as_ref),
+            Some(SlotEntry::Active(slot))
+                if slot.job_id == job_id
+                    && !slot.sealed
+                    && !slot.retiring
+                    && slot.published_dl == Some(dl)
+        )
+    }
+
+    fn peek_live_deadline(&mut self) -> Option<Instant> {
+        while let Some(&Reverse((dl, slot_idx, job_id))) = self.deadlines.peek() {
+            if self.is_live_deadline(dl, slot_idx, job_id) {
+                return Some(dl);
+            }
+            self.deadlines.pop();
+        }
+        None
+    }
+
+    fn sync_earliest_deadline(
+        &mut self,
+        epoch: Instant,
+        earliest_ns: &AtomicU64,
+    ) -> Option<Instant> {
+        let dl = self.peek_live_deadline();
+        let ns = dl
+            .map(|ts| instant_to_epoch_ns(epoch, ts))
+            .unwrap_or(NO_DEADLINE_NS);
+        earliest_ns.store(ns, Ordering::Release);
+        dl
+    }
+
+    fn free_slot(&mut self, slot_idx: usize, shared: &PoolShared) -> (bool, bool, bool) {
+        let Some(entry) = self.slots[slot_idx].take() else {
+            return (false, false, false);
+        };
+        let (job_id, claim) = match entry {
+            SlotEntry::Reserved { job_id, claim, .. } => (job_id, claim),
+            SlotEntry::Active(slot) => {
+                if let Some(key) = slot.ready_key {
+                    self.ready_jobs.remove(&key);
+                    self.sync_top_score(&shared.top_score);
+                }
+                (slot.job_id, slot.claim)
+            }
+        };
+        if self.exclusive_trace_owner == Some(job_id) {
+            self.exclusive_trace_owner = None;
+            shared.trace_workers.store(false, Ordering::Release);
+        }
+        self.admission.release_resources(&claim);
+        self.free_slots.push(slot_idx);
+        let granted = self.admit_next_waiters();
+        let wake_leases = self.total_leases == 0 || self.admission.active_jobs == 0;
+        let _ = self.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
+        (granted, wake_leases, true)
+    }
+
+    fn disable_exclusive_trace(&mut self, shared: &PoolShared) {
+        if self.exclusive_trace_owner.take().is_some() {
+            shared.trace_workers.store(false, Ordering::Release);
+            for entry in self.slots.iter().flatten() {
+                if let SlotEntry::Active(slot) = entry {
+                    slot.job
+                        .used_exclusive_trace
+                        .store(false, Ordering::Release);
+                }
+            }
+        }
+    }
 }
 
 struct PoolShared {
-    state: Mutex<PoolState>,
+    index: Mutex<PoolIndex>,
+    /// Worker wakeup condvar paired with `index`.
     cv: Condvar,
-    /// Number of workers currently blocked in `cv.wait`.
+    /// Admission queue wakeup condvar paired with `index`.
+    admission_cv: Condvar,
+    /// Lease/drain wakeup condvar paired with `index`.
+    leases_cv: Condvar,
+    /// Fixed monotonic reference for packing `earliest_deadline_ns`.
+    pool_epoch: Instant,
+    /// Packed `(1 << 16) | (tier << 8) | prio` for `ready_jobs.first()`, or `0` if empty.
+    top_score: AtomicU32,
+    /// Earliest live external deadline relative to `pool_epoch`, or `u64::MAX`.
+    earliest_deadline_ns: AtomicU64,
+    /// Mirror of `index.pool_waiters` for fast lock-free checks.
     pool_waiters: Padded<AtomicUsize>,
     /// Fast flag avoiding `compute.read()` when no compute executor is attached.
     has_compute: AtomicBool,
+    /// Mirror of `index.draining` for fast checks inside `work_job`.
+    draining: AtomicBool,
     /// Unified CPU plane: optional lane-only [`ComputeExecutor`] whose shards
     /// are executed by idle DAG workers.
     compute: RwLock<Option<Arc<ComputeExecutor>>>,
     /// Optional router dispatching heterogeneous external nodes.
     external_router: RwLock<Option<Arc<ExternalRouter>>>,
-    /// Previous `Profiled` run's weighted bottom-level priority hint, keyed by
-    /// `Arc<CompiledPlan>` identity.
-    hint: Mutex<Option<PriorityHint>>,
-    /// Set when the current `Profiled` job requested scheduler tracing.
+    /// Previous `Profiled` runs' weighted bottom-level priority hints keyed by
+    /// weak `CompiledPlan` identity.
+    hints: Mutex<PriorityHintCache>,
+    /// Set only when exactly one `Profiled` job requested scheduler tracing.
     trace_workers: AtomicBool,
     /// Per-worker parked/compute intervals recorded while workers are between jobs.
     pool_spans: Arc<Vec<PoolSpanBuffer>>,
-    /// Currently published job (weak handle used by compute wake hook).
-    active_job: Mutex<Option<Weak<Job>>>,
-    /// Number of workers holding an `Arc<Job>` lease.
-    ///
-    /// Incremented while holding `state` when cloning `state.current`, and
-    /// decremented *after* the local `Arc<Job>` drops. Waiting for zero before
-    /// returning guarantees `RunOptions.env` has no lingering worker owners on
-    /// normal completion (on abort/timeout, `run_compiled_with_timeout` may
-    /// return early while retiring workers finish unwinding).
-    leases: Mutex<LeaseState>,
-    leases_cv: Condvar,
     /// Number of live worker threads (decremented on exit or unwind).
     live: Padded<AtomicUsize>,
-    /// Set on drop; workers check it at task boundaries and cooperative tasks
-    /// can observe it via [`TaskContext::cancelled`].
-    cancel: Arc<AtomicBool>,
+    /// Set on `DagRunner::drop`; stops all workers and cancels all live jobs.
+    pool_cancel: AtomicBool,
     /// Set while a compute dispatch is waiting for helpers.
     preempt: Arc<AtomicBool>,
-    /// Set when a run times out or aborts before leases drain.
-    retiring: AtomicBool,
     /// Fault injection flag for liveness tests.
     #[cfg(any(test, feature = "test-hooks"))]
     fault: AtomicBool,
-    /// Test hook invoked after `job.finish()` and before releasing the lease.
+    /// Test hook invoked after `job.finish()` and before releasing a job lease.
     #[cfg(any(test, feature = "test-hooks"))]
     lease_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(any(test, feature = "test-hooks"))]
     lease_hook_set: AtomicBool,
-}
-
-#[derive(Default)]
-struct LeaseState {
-    active: usize,
-}
-
-struct PoolState {
-    current: Option<Arc<Job>>,
-    shutdown: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,11 +854,45 @@ struct RuntimeScratch {
     cancelled_while_submitting: Vec<u64>,
 }
 
+impl RuntimeScratch {
+    fn is_within_limits(&self) -> bool {
+        self.indegree.capacity() <= MAX_SCRATCH_TASKS
+            && self.state.capacity() <= MAX_SCRATCH_TASKS
+            && self.continuations.capacity() <= MAX_SCRATCH_TASKS
+            && self.default_consumer_counts.capacity() <= MAX_SCRATCH_TASKS
+            && self.named_consumer_counts.capacity() <= MAX_SCRATCH_TASKS * 2
+            && self.blocked.capacity() <= MAX_SCRATCH_RESOURCES
+            && self.resource_owner.capacity() <= MAX_SCRATCH_RESOURCES
+            && self.in_flight_external.capacity() <= MAX_SCRATCH_EXTERNAL
+            && self.in_flight_by_id.capacity() <= MAX_SCRATCH_EXTERNAL * 2
+            && self.free_external.capacity() <= MAX_SCRATCH_EXTERNAL
+            && self.external_deadlines.capacity() <= MAX_SCRATCH_EXTERNAL * 2
+            && self.cancelled_while_submitting.capacity() <= MAX_SCRATCH_EXTERNAL
+    }
+
+    fn shrink_buckets(&mut self) {
+        for bucket in &mut self.ready {
+            if bucket.capacity() > MAX_SCRATCH_BUCKET_CAP {
+                *bucket = VecDeque::new();
+            }
+        }
+        for list in &mut self.blocked {
+            if list.capacity() > MAX_SCRATCH_BUCKET_CAP {
+                *list = VecDeque::new();
+            }
+        }
+    }
+}
+
 struct Job {
+    job_id: u64,
+    slot: usize,
+    tier: u8,
     plan: Arc<CompiledPlan>,
-    state: (Mutex<Runtime>, Condvar),
+    state: Mutex<Runtime>,
     outputs: Arc<RwLock<OutputStore>>,
     context: TaskContext,
+    cancel: Arc<AtomicBool>,
     options: RunOptions,
     external_router: Option<Arc<ExternalRouter>>,
     compute: Option<Arc<ComputeExecutor>>,
@@ -276,12 +901,19 @@ struct Job {
     worker_spans: Vec<Mutex<Vec<WorkerSpan>>>,
     /// Per-worker pool-level parked/compute intervals shared with workers outside `work_job`.
     pool_spans: Arc<Vec<PoolSpanBuffer>>,
+    /// True iff this job stayed the sole profiled tracing job for its run.
+    used_exclusive_trace: AtomicBool,
+    /// Actual count of outputs dropped early from `OutputStore` (avoids
+    /// double-counting when a named consumer is skipped before its producer runs).
+    released_outputs_dropped: AtomicUsize,
     done: (Mutex<bool>, Condvar),
 }
 
 impl Job {
     #[allow(clippy::too_many_arguments)]
     fn new(
+        job_id: u64,
+        slot: usize,
         plan: Arc<CompiledPlan>,
         options: RunOptions,
         profiled: bool,
@@ -298,6 +930,7 @@ impl Job {
     ) -> Self {
         let n = plan.tasks().len();
         let res_len = plan.resource_names().len();
+        let tier = options.admission_priority;
         let priorities = match priority_hints {
             Some(hints) if hints.len() == n => hints,
             _ => Arc::clone(plan.priorities_arc()),
@@ -427,7 +1060,6 @@ impl Job {
             ready_bits,
             blocked,
             running: 0,
-            waiting_job_workers: 0,
             awaiting_external: 0,
             next_ext_gen: 1,
             in_flight_external,
@@ -454,6 +1086,9 @@ impl Job {
             pruned: Vec::new(),
             failures: Vec::new(),
             aborted: false,
+            outputs_cleared: false,
+            published_top: None,
+            published_dl: None,
             timings: Vec::with_capacity(if collect_timings { n } else { 0 }),
             order_counter: 0,
         };
@@ -463,16 +1098,22 @@ impl Job {
             Vec::new()
         };
         Job {
+            job_id,
+            slot,
+            tier,
             outputs,
             context,
+            cancel,
             options,
             external_router,
             compute,
             start: Instant::now(),
             worker_spans,
             pool_spans,
+            used_exclusive_trace: AtomicBool::new(false),
+            released_outputs_dropped: AtomicUsize::new(0),
             done: (Mutex::new(false), Condvar::new()),
-            state: (Mutex::new(runtime), Condvar::new()),
+            state: Mutex::new(runtime),
             plan,
         }
     }
@@ -511,7 +1152,6 @@ struct Runtime {
     ready_bits: [u64; 4],
     blocked: Vec<VecDeque<TaskId>>,
     running: usize,
-    waiting_job_workers: usize,
     awaiting_external: usize,
     next_ext_gen: u32,
     in_flight_external: Vec<Option<InFlightExternal>>,
@@ -534,6 +1174,9 @@ struct Runtime {
     pruned: Vec<PrunedTask>,
     failures: Vec<Failure>,
     aborted: bool,
+    outputs_cleared: bool,
+    published_top: Option<u8>,
+    published_dl: Option<Instant>,
     timings: Vec<TaskTiming>,
     order_counter: u64,
 }
@@ -597,8 +1240,7 @@ fn is_live_deadline(rt: &Runtime, req_id: u64, dl: Instant) -> bool {
         .is_some_and(|e| e.request_id == req_id && e.deadline == Some(dl))
 }
 
-fn insert_external(rt: &mut Runtime, mut entry: InFlightExternal) -> (u64, u32, bool) {
-    let prev_earliest = peek_earliest_deadline(rt);
+fn insert_external(rt: &mut Runtime, mut entry: InFlightExternal) -> (u64, u32) {
     let slot = if let Some(slot) = rt.free_external.pop() {
         slot
     } else {
@@ -615,12 +1257,10 @@ fn insert_external(rt: &mut Runtime, mut entry: InFlightExternal) -> (u64, u32, 
     rt.in_flight_external[slot as usize] = Some(entry);
     rt.in_flight_by_id.insert(request_id, slot);
     rt.awaiting_external += 1;
-    let mut earlier = false;
     if let Some(dl) = deadline {
         rt.external_deadlines.push(Reverse((dl, request_id)));
-        earlier = prev_earliest.is_none_or(|prev| dl < prev);
     }
-    (request_id, generation, earlier)
+    (request_id, generation)
 }
 
 fn take_external(rt: &mut Runtime, request_id: u64, generation: u32) -> Option<InFlightExternal> {
@@ -660,7 +1300,8 @@ fn peek_earliest_deadline_slow(rt: &mut Runtime) -> Option<Instant> {
 }
 
 impl DagRunner {
-    /// Create a persistent worker pool using [`DagRunnerMode::Fast`].
+    /// Create a persistent worker pool using [`DagRunnerMode::Fast`] and
+    /// default [`AdmissionConfig`] (`max_concurrent_jobs = CPU cores`).
     pub fn new(workers: usize) -> Result<Self, DagRunnerError> {
         Self::with_mode(workers, DagRunnerMode::Fast)
     }
@@ -675,34 +1316,51 @@ impl DagRunner {
         Self::with_mode(workers, DagRunnerMode::Profiled)
     }
 
-    /// Create a runner with an explicit [`DagRunnerMode`].
+    /// Create a runner with an explicit [`DagRunnerMode`] and default
+    /// [`AdmissionConfig`].
     pub fn with_mode(workers: usize, mode: DagRunnerMode) -> Result<Self, DagRunnerError> {
+        Self::with_config(workers, mode, AdmissionConfig::default())
+    }
+
+    /// Create a runner with an explicit [`DagRunnerMode`] and pool-wide
+    /// [`AdmissionConfig`] (concurrency limit, bounded wait queue, and custom
+    /// admission resource quotas).
+    pub fn with_config(
+        workers: usize,
+        mode: DagRunnerMode,
+        admission: AdmissionConfig,
+    ) -> Result<Self, DagRunnerError> {
         if workers == 0 {
             return Err(DagRunnerError {
                 workers,
                 message: "workers must be >= 1".to_string(),
             });
         }
+        if admission.max_concurrent_jobs == 0 {
+            return Err(DagRunnerError {
+                workers,
+                message: "max_concurrent_jobs must be >= 1".to_string(),
+            });
+        }
         let shared = Arc::new(PoolShared {
-            state: Mutex::new(PoolState {
-                current: None,
-                shutdown: false,
-            }),
+            index: Mutex::new(PoolIndex::new(&admission)),
             cv: Condvar::new(),
+            admission_cv: Condvar::new(),
+            leases_cv: Condvar::new(),
+            pool_epoch: Instant::now(),
+            top_score: AtomicU32::new(0),
+            earliest_deadline_ns: AtomicU64::new(NO_DEADLINE_NS),
             pool_waiters: Padded(AtomicUsize::new(0)),
             has_compute: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             compute: RwLock::new(None),
             external_router: RwLock::new(None),
-            hint: Mutex::new(None),
+            hints: Mutex::new(PriorityHintCache::new(MAX_HINT_ENTRIES)),
             trace_workers: AtomicBool::new(false),
             pool_spans: Arc::new((0..workers).map(|_| Mutex::new(Vec::new())).collect()),
-            active_job: Mutex::new(None),
-            leases: Mutex::new(LeaseState::default()),
-            leases_cv: Condvar::new(),
             live: Padded(AtomicUsize::new(workers)),
-            cancel: Arc::new(AtomicBool::new(false)),
+            pool_cancel: AtomicBool::new(false),
             preempt: Arc::new(AtomicBool::new(false)),
-            retiring: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             fault: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -723,10 +1381,12 @@ impl DagRunner {
             {
                 Ok(handle) => handles.push(handle),
                 Err(err) => {
-                    if let Ok(mut state) = shared.state.lock() {
-                        state.shutdown = true;
+                    {
+                        let mut index = lock(&shared.index);
+                        index.shutdown = true;
                     }
                     shared.cv.notify_all();
+                    shared.admission_cv.notify_all();
                     for handle in handles {
                         let _ = handle.join();
                     }
@@ -740,11 +1400,11 @@ impl DagRunner {
         Ok(DagRunner {
             workers,
             mode,
+            admission_config: admission,
             shared,
-            run_lock: Mutex::new(()),
             handles: Mutex::new(handles),
             compute_attachment: Mutex::new(None),
-            scratch: Mutex::new(None),
+            scratches: Mutex::new(Vec::new()),
             empty_events: Arc::new(Mutex::new(EventStore::default())),
             empty_event_emits: Arc::new(Vec::new()),
         })
@@ -765,6 +1425,41 @@ impl DagRunner {
         self.mode
     }
 
+    pub fn admission_config(&self) -> &AdmissionConfig {
+        &self.admission_config
+    }
+
+    pub fn max_concurrent_jobs(&self) -> usize {
+        self.admission_config.max_concurrent_jobs
+    }
+
+    pub fn max_pending_jobs(&self) -> usize {
+        self.admission_config.max_pending_jobs
+    }
+
+    /// Number of currently admitted jobs (including `AwaitingExternal` and
+    /// retiring jobs holding worker leases).
+    pub fn active_jobs(&self) -> usize {
+        lock(&self.shared.index).admission.active_jobs
+    }
+
+    /// Number of callers currently waiting in the bounded admission queue.
+    pub fn pending_jobs(&self) -> usize {
+        lock(&self.shared.index).admission.pending.len()
+    }
+
+    /// Snapshot of currently reserved units for each configured admission resource.
+    pub fn resource_usage(&self) -> BTreeMap<String, u64> {
+        let index = lock(&self.shared.index);
+        index
+            .admission
+            .resource_names
+            .iter()
+            .zip(index.admission.used.iter().copied())
+            .map(|(name, used)| (name.clone(), used))
+            .collect()
+    }
+
     /// Attach the lane-only [`ComputeExecutor`] to this worker pool so idle
     /// DAG workers help drain unclaimed compute shards.
     ///
@@ -773,7 +1468,6 @@ impl DagRunner {
     /// targets. On drop (or re-attach), this runner's registrations are removed
     /// automatically.
     pub fn attach_compute_executor(&self, executor: Arc<ComputeExecutor>) {
-        // Drop any previous attachment first so stale hooks are cleaned up.
         *lock(&self.compute_attachment) = None;
         *self.shared.compute.write().unwrap_or_else(recover_poisoned) = Some(Arc::clone(&executor));
         self.shared.has_compute.store(true, Ordering::Release);
@@ -782,19 +1476,10 @@ impl DagRunner {
             let Some(shared) = weak_shared.upgrade() else {
                 return;
             };
-            // Lock order: `pool.state -> active_job -> job.state.0`.
-            let state = lock(&shared.state);
-            let job = lock(&shared.active_job).as_ref().and_then(Weak::upgrade);
-            let notify_job = if let Some(ref job) = job {
-                lock(&job.state.0).waiting_job_workers > 0
-            } else {
-                false
+            let notify_pool = {
+                let index = lock(&shared.index);
+                index.pool_waiters > 0
             };
-            let notify_pool = shared.pool_waiters.0.load(Ordering::Acquire) > 0;
-            drop(state);
-            if notify_job && let Some(job) = job {
-                job.state.1.notify_all();
-            }
             if notify_pool {
                 shared.cv.notify_all();
             }
@@ -862,7 +1547,7 @@ impl DagRunner {
         *lock(&self.shared.lease_hook) = None;
     }
 
-    /// Test hook: intentionally poison `PoolShared::state` to verify graceful
+    /// Test hook: intentionally poison `PoolShared::index` to verify graceful
     /// recovery during shutdown.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
@@ -870,16 +1555,21 @@ impl DagRunner {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = self
                 .shared
-                .state
+                .index
                 .lock()
                 .expect("first lock should not be poisoned");
-            panic!("poison_state_for_test: intentionally poisoning DagRunner::state");
+            panic!("poison_state_for_test: intentionally poisoning DagRunner::index");
         }));
     }
 
     /// Number of worker threads still alive.
     pub fn live_workers(&self) -> usize {
         self.shared.live.0.load(Ordering::Acquire)
+    }
+
+    /// Number of workers (and external callbacks) currently holding a job lease.
+    pub fn active_workers(&self) -> usize {
+        lock(&self.shared.index).total_leases
     }
 
     /// Convenience entry compiling `dag` on each call.
@@ -916,6 +1606,8 @@ impl DagRunner {
                 failure_policy: FailurePolicy::AbortRun,
                 env: Some(env),
                 order_shim: None,
+                admission_priority: 0,
+                resource_demand: BTreeMap::new(),
             },
         )
     }
@@ -944,6 +1636,8 @@ impl DagRunner {
                 failure_policy: FailurePolicy::AbortRun,
                 env: Some(env),
                 order_shim: None,
+                admission_priority: 0,
+                resource_demand: BTreeMap::new(),
             },
         )
     }
@@ -957,8 +1651,19 @@ impl DagRunner {
         compiled: &CompiledDag,
         options: RunOptions,
     ) -> Result<RunReport, RunError> {
-        let _run_guard = lock(&self.run_lock);
-        self.begin_run(None)?;
+        let deadline = Instant::now().checked_add(DEFAULT_WAIT_TIMEOUT);
+        let reservation = self.acquire_admission(
+            &options.resource_demand,
+            deadline,
+            DEFAULT_WAIT_TIMEOUT,
+            false,
+        )?;
+        let _guard = SlotCallerGuard {
+            shared: &self.shared,
+            slot: reservation.slot,
+            job_id: reservation.job_id,
+            active: true,
+        };
         if compiled.is_empty() {
             return Ok(RunReport::empty());
         }
@@ -969,15 +1674,17 @@ impl DagRunner {
             None
         };
         let compute = read_compute(&self.shared);
-        let scratch = lock(&self.scratch).take();
+        let scratch = self.take_scratch();
         let job = Arc::new(Job::new(
+            reservation.job_id,
+            reservation.slot,
             Arc::clone(compiled.plan()),
             options,
             profiled,
             router,
             compute,
             Arc::clone(&self.shared.preempt),
-            Arc::clone(&self.shared.cancel),
+            Arc::new(AtomicBool::new(false)),
             None,
             Arc::clone(&self.shared.pool_spans),
             &self.empty_events,
@@ -994,7 +1701,7 @@ impl DagRunner {
             DagRunnerMode::Profiled => collect_report::<true>(&job, true),
         };
         if let Some(scratch) = reclaimed {
-            *lock(&self.scratch) = Some(scratch);
+            self.reclaim_scratch(scratch);
         }
         let report = result?;
         if profiled {
@@ -1011,28 +1718,35 @@ impl DagRunner {
         self.run_compiled_with_timeout(compiled, options, DEFAULT_WAIT_TIMEOUT)
     }
 
-    /// Bounded execution entry returning [`RunError::TimedOut`] if the job does
-    /// not finish within `wait_timeout`, or [`RunError::WorkerDied`] if all
-    /// workers exit.
+    /// Bounded execution entry returning [`RunError::TimedOut`] if admission
+    /// wait plus job execution exceeds `wait_timeout`, [`RunError::Busy`] if
+    /// the bounded admission queue is full (or `max_pending_jobs == 0`),
+    /// [`RunError::ResourceQuotaExceeded`] for unknown/oversized resource
+    /// demands, or [`RunError::WorkerDied`] if all workers exit.
     pub fn run_compiled_with_timeout(
         &self,
         compiled: &CompiledDag,
         options: RunOptions,
         wait_timeout: Duration,
     ) -> Result<RunReport, RunError> {
-        let _run_guard = lock(&self.run_lock);
+        let deadline = Instant::now().checked_add(wait_timeout);
+        // Gate admission BEFORE calling `Job::new` so queued callers allocate
+        // zero OutputStore / Runtime / EventStore / timing buffers.
+        let reservation =
+            self.acquire_admission(&options.resource_demand, deadline, wait_timeout, true)?;
+        let mut slot_guard = SlotCallerGuard {
+            shared: &self.shared,
+            slot: reservation.slot,
+            job_id: reservation.job_id,
+            active: true,
+        };
         if compiled.is_empty() {
-            self.begin_run(None)?;
             return Ok(RunReport::empty());
         }
 
         let profiled = self.mode == DagRunnerMode::Profiled;
         let priority_hints = if profiled {
-            let hints = lock(&self.shared.hint);
-            hints
-                .as_ref()
-                .filter(|hint| Arc::ptr_eq(&hint.plan, compiled.plan()))
-                .map(|hint| Arc::clone(&hint.values))
+            lock(&self.shared.hints).get(compiled.plan())
         } else {
             None
         };
@@ -1042,15 +1756,17 @@ impl DagRunner {
             None
         };
         let compute = read_compute(&self.shared);
-        let scratch = lock(&self.scratch).take();
+        let scratch = self.take_scratch();
         let job = Arc::new(Job::new(
+            reservation.job_id,
+            reservation.slot,
             Arc::clone(compiled.plan()),
             options,
             profiled,
             router,
             compute,
             Arc::clone(&self.shared.preempt),
-            Arc::clone(&self.shared.cancel),
+            Arc::new(AtomicBool::new(false)),
             priority_hints,
             Arc::clone(&self.shared.pool_spans),
             &self.empty_events,
@@ -1058,38 +1774,39 @@ impl DagRunner {
             scratch,
             self.workers,
         ));
-        self.begin_run(Some(&job))?;
-        if compiled.diagnostics().max_ready_width <= 1 && !compiled.has_external() {
-            self.shared.cv.notify_one();
-        } else {
-            self.shared.cv.notify_all();
+        let initial_ready_len = compiled.plan().initial_ready().len();
+        let max_ready_width = compiled.diagnostics().max_ready_width;
+        let has_external = compiled.has_external();
+        if !self.publish_job(
+            &job,
+            initial_ready_len,
+            max_ready_width as usize,
+            has_external,
+        ) {
+            return Err(RunError::Poisoned);
         }
 
         let mut done = lock(&job.done.0);
-        let deadline = Instant::now().checked_add(wait_timeout);
         loop {
             if *done {
                 break;
             }
             let live = self.live_workers();
             if live == 0 {
-                // Re-check `*done` after observing `live == 0` so a worker that
-                // finished the job and immediately exited never triggers `WorkerDied`.
                 if *done {
                     break;
                 }
                 drop(done);
-                self.clear_current(&job);
-                cancel_in_flight_external(&job);
+                self.retire_and_cancel_job(&job);
+                slot_guard.active = false;
                 return Err(RunError::WorkerDied { live });
             }
             let slice = if let Some(deadline) = deadline {
                 let now = Instant::now();
                 if now >= deadline {
                     drop(done);
-                    self.shared.retiring.store(true, Ordering::Release);
-                    self.clear_current(&job);
-                    cancel_in_flight_external(&job);
+                    self.retire_and_cancel_job(&job);
+                    slot_guard.active = false;
                     return Err(RunError::TimedOut {
                         waited: wait_timeout,
                     });
@@ -1107,30 +1824,357 @@ impl DagRunner {
         }
         drop(done);
 
-        self.clear_current(&job);
-
-        let aborted = lock(&job.state.0).aborted;
+        let aborted = lock(&job.state).aborted;
         if !aborted {
-            if let Err(error) = self.wait_leases(deadline, wait_timeout) {
-                self.shared.retiring.store(true, Ordering::Release);
+            if let Err(error) = self.wait_job_leases(job.slot, job.job_id, deadline, wait_timeout) {
+                self.mark_slot_retiring(job.slot, job.job_id);
+                slot_guard.active = false;
                 return Err(error);
             }
-        } else {
-            self.shared.retiring.store(true, Ordering::Release);
         }
+        // Explicitly release caller ownership (if `active_leases == 0`, slot and
+        // admission resources are reclaimed immediately; otherwise they stay
+        // reserved until the last lingering worker/callback drops its lease).
+        slot_guard.release();
 
         let (result, reclaimed) = match self.mode {
             DagRunnerMode::Fast => collect_report::<false>(&job, !aborted),
             DagRunnerMode::Profiled => collect_report::<true>(&job, !aborted),
         };
         if let Some(scratch) = reclaimed {
-            *lock(&self.scratch) = Some(scratch);
+            self.reclaim_scratch(scratch);
         }
         let report = result?;
         if profiled {
             self.publish_greedy_hints(Arc::clone(compiled.plan()), &report);
         }
         Ok(report)
+    }
+
+    fn acquire_admission(
+        &self,
+        demand: &BTreeMap<String, u64>,
+        deadline: Option<Instant>,
+        wait_timeout: Duration,
+        require_workers: bool,
+    ) -> Result<SlotReservation, RunError> {
+        let claim = {
+            let index = lock(&self.shared.index);
+            if index.shutdown {
+                return Err(RunError::Poisoned);
+            }
+            index.admission.validate_and_build_claim(demand)?
+        };
+        if require_workers && self.live_workers() == 0 {
+            return Err(RunError::WorkerDied { live: 0 });
+        }
+
+        let mut index = lock(&self.shared.index);
+        if index.shutdown {
+            return Err(RunError::Poisoned);
+        }
+        let can_try_now = !index.draining
+            && index.admission.active_jobs < index.admission.max_concurrent_jobs
+            && index.admission.claim_fits(&claim);
+        if can_try_now {
+            if index.admission.pending.is_empty() {
+                let (slot, job_id) = index.alloc_slot(claim);
+                return Ok(SlotReservation { slot, job_id });
+            }
+            // Non-empty pending queue: reuse the exact conservative backfill
+            // check before bypassing earlier waiters.
+            let id = index.admission.next_waiter_id;
+            index.admission.next_waiter_id = id.wrapping_add(1).max(1);
+            let pos = index.admission.pending.len();
+            index
+                .admission
+                .pending
+                .push_back(PendingWaiter { id, claim });
+            if index
+                .admission
+                .can_admit_pos(pos, index.draining, index.shutdown)
+            {
+                let waiter = index
+                    .admission
+                    .pending
+                    .remove(pos)
+                    .expect("pos within bounds");
+                let (slot, job_id) = index.alloc_slot(waiter.claim);
+                return Ok(SlotReservation { slot, job_id });
+            }
+            // Could not bypass earlier waiters; either reject if queue is full
+            // or stay queued as this newly pushed waiter.
+            if index.admission.pending.len() > index.admission.max_pending_jobs {
+                index.admission.pending.pop_back();
+                let active_workers = index.total_leases.max(index.admission.active_jobs);
+                return Err(RunError::Busy { active_workers });
+            }
+            return self.wait_for_grant(index, id, deadline, wait_timeout, require_workers);
+        }
+
+        if index.admission.pending.len() >= index.admission.max_pending_jobs {
+            let active_workers = index.total_leases.max(index.admission.active_jobs);
+            return Err(RunError::Busy { active_workers });
+        }
+        let id = index.admission.next_waiter_id;
+        index.admission.next_waiter_id = id.wrapping_add(1).max(1);
+        index
+            .admission
+            .pending
+            .push_back(PendingWaiter { id, claim });
+        self.wait_for_grant(index, id, deadline, wait_timeout, require_workers)
+    }
+
+    fn wait_for_grant<'a>(
+        &'a self,
+        mut index: std::sync::MutexGuard<'a, PoolIndex>,
+        waiter_id: u64,
+        deadline: Option<Instant>,
+        wait_timeout: Duration,
+        require_workers: bool,
+    ) -> Result<SlotReservation, RunError> {
+        loop {
+            if let Some((slot, job_id)) = index.admission.granted.remove(&waiter_id) {
+                return Ok(SlotReservation { slot, job_id });
+            }
+            if index.shutdown {
+                if let Some(pos) = index
+                    .admission
+                    .pending
+                    .iter()
+                    .position(|w| w.id == waiter_id)
+                {
+                    index.admission.pending.remove(pos);
+                }
+                return Err(RunError::Poisoned);
+            }
+            if require_workers && self.live_workers() == 0 {
+                let mut wake_adm = false;
+                if let Some(pos) = index
+                    .admission
+                    .pending
+                    .iter()
+                    .position(|w| w.id == waiter_id)
+                {
+                    index.admission.pending.remove(pos);
+                    wake_adm = index.admit_next_waiters();
+                }
+                drop(index);
+                if wake_adm {
+                    self.shared.admission_cv.notify_all();
+                }
+                return Err(RunError::WorkerDied { live: 0 });
+            }
+            let slice = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    let (wake_adm, wake_leases) = if let Some(pos) = index
+                        .admission
+                        .pending
+                        .iter()
+                        .position(|w| w.id == waiter_id)
+                    {
+                        index.admission.pending.remove(pos);
+                        let granted = index.admit_next_waiters();
+                        (granted, false)
+                    } else if let Some((slot, _job_id)) = index.admission.granted.remove(&waiter_id)
+                    {
+                        let (granted, wake_leases, _) = index.free_slot(slot, &self.shared);
+                        (granted, wake_leases)
+                    } else {
+                        (false, false)
+                    };
+                    drop(index);
+                    if wake_adm {
+                        self.shared.admission_cv.notify_all();
+                    }
+                    if wake_leases {
+                        self.shared.leases_cv.notify_all();
+                    }
+                    return Err(RunError::TimedOut {
+                        waited: wait_timeout,
+                    });
+                }
+                (deadline - now).min(POLL_SLICE)
+            } else {
+                POLL_SLICE
+            };
+            let (guard, _) = self
+                .shared
+                .admission_cv
+                .wait_timeout(index, slice)
+                .unwrap_or_else(recover_poisoned);
+            index = guard;
+        }
+    }
+
+    fn publish_job(
+        &self,
+        job: &Arc<Job>,
+        initial_ready_len: usize,
+        max_ready_width: usize,
+        has_external: bool,
+    ) -> bool {
+        let top_prio = {
+            let rt = lock(&job.state);
+            highest_ready(&rt).map(|p| p as u8)
+        };
+        let (wakes, pool_waiters) = {
+            let mut rt = lock(&job.state);
+            let mut index = lock(&self.shared.index);
+            if index.shutdown {
+                return false;
+            }
+            let claim = match index.slots[job.slot].take() {
+                Some(SlotEntry::Reserved { job_id, claim, .. }) if job_id == job.job_id => claim,
+                other => {
+                    index.slots[job.slot] = other;
+                    return false;
+                }
+            };
+            let ready_seq = index.next_ready_seq;
+            index.next_ready_seq = index.next_ready_seq.wrapping_add(1).max(1);
+            let ready_key = top_prio.map(|prio| {
+                let key = PoolKey::new(job.tier, prio, ready_seq, job.slot);
+                index.ready_jobs.insert(key);
+                key
+            });
+            rt.published_top = top_prio;
+            rt.published_dl = None;
+            index.slots[job.slot] = Some(SlotEntry::Active(JobSlot {
+                job_id: job.job_id,
+                job: Arc::clone(job),
+                tier: job.tier,
+                ready_seq,
+                ready_key,
+                published_dl: None,
+                active_leases: 0,
+                sealed: false,
+                retiring: false,
+                caller_done: false,
+                claim,
+            }));
+            if index.admission.active_jobs == 1
+                && self.mode == DagRunnerMode::Profiled
+                && job.options.collect_worker_trace
+            {
+                index.exclusive_trace_owner = Some(job.job_id);
+                job.used_exclusive_trace.store(true, Ordering::Release);
+                for spans in self.shared.pool_spans.iter() {
+                    lock(spans).clear();
+                }
+                self.shared.trace_workers.store(true, Ordering::Release);
+            } else {
+                index.disable_exclusive_trace(&self.shared);
+            }
+            index.sync_top_score(&self.shared.top_score);
+            let waiters = index.pool_waiters;
+            let wakes = if initial_ready_len == 0 || waiters == 0 {
+                0
+            } else if max_ready_width <= 1 && !has_external {
+                1
+            } else if initial_ready_len >= waiters {
+                usize::MAX
+            } else {
+                initial_ready_len
+            };
+            (wakes, waiters)
+        };
+        if pool_waiters > 0 {
+            fire_pool_wakes(&self.shared.cv, wakes);
+        }
+        true
+    }
+
+    fn mark_slot_retiring(&self, slot_idx: usize, job_id: u64) {
+        let (wake_adm, wake_leases) = {
+            let mut index = lock(&self.shared.index);
+            let (removed_key, free_now) = if let Some(SlotEntry::Active(slot)) =
+                index.slots.get_mut(slot_idx).and_then(Option::as_mut)
+                && slot.job_id == job_id
+            {
+                slot.retiring = true;
+                slot.sealed = true;
+                let key = slot.ready_key.take();
+                slot.published_dl = None;
+                (key, slot.active_leases == 0)
+            } else {
+                (None, false)
+            };
+            if let Some(key) = removed_key {
+                index.ready_jobs.remove(&key);
+                index.sync_top_score(&self.shared.top_score);
+            }
+            let _ = index
+                .sync_earliest_deadline(self.shared.pool_epoch, &self.shared.earliest_deadline_ns);
+            if free_now {
+                let (g, l, _) = index.free_slot(slot_idx, &self.shared);
+                (g, l)
+            } else {
+                (false, false)
+            }
+        };
+        if wake_adm {
+            self.shared.admission_cv.notify_all();
+        }
+        if wake_leases {
+            self.shared.leases_cv.notify_all();
+        }
+    }
+
+    fn retire_and_cancel_job(&self, job: &Arc<Job>) {
+        self.mark_slot_retiring(job.slot, job.job_id);
+        job.cancel.store(true, Ordering::Release);
+        cancel_in_flight_external(job);
+    }
+
+    fn wait_job_leases(
+        &self,
+        slot_idx: usize,
+        job_id: u64,
+        deadline: Option<Instant>,
+        waited: Duration,
+    ) -> Result<(), RunError> {
+        let mut index = lock(&self.shared.index);
+        loop {
+            let active = match index.slots.get(slot_idx).and_then(Option::as_ref) {
+                Some(SlotEntry::Active(slot)) if slot.job_id == job_id => slot.active_leases,
+                _ => 0,
+            };
+            if active == 0 {
+                return Ok(());
+            }
+            let slice = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RunError::TimedOut { waited });
+                }
+                (deadline - now).min(POLL_SLICE)
+            } else {
+                POLL_SLICE
+            };
+            let (guard, _) = self
+                .shared
+                .leases_cv
+                .wait_timeout(index, slice)
+                .unwrap_or_else(recover_poisoned);
+            index = guard;
+        }
+    }
+
+    fn take_scratch(&self) -> Option<RuntimeScratch> {
+        lock(&self.scratches).pop()
+    }
+
+    fn reclaim_scratch(&self, mut scratch: RuntimeScratch) {
+        if !scratch.is_within_limits() {
+            return;
+        }
+        scratch.shrink_buckets();
+        let mut pool = lock(&self.scratches);
+        if pool.len() < self.admission_config.max_concurrent_jobs {
+            pool.push(scratch);
+        }
     }
 
     #[cold]
@@ -1178,77 +2222,33 @@ impl DagRunner {
                 }
             })
             .collect();
-        *lock(&self.shared.hint) = Some(PriorityHint {
-            plan,
-            values: Arc::new(values),
-        });
+        lock(&self.shared.hints).insert(plan, Arc::new(values));
     }
 
-    fn clear_current(&self, job: &Arc<Job>) {
-        let mut state = lock(&self.shared.state);
-        if state
-            .current
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, job))
-        {
-            state.current = None;
-            self.shared.trace_workers.store(false, Ordering::Release);
-            *lock(&self.shared.active_job) = None;
-        }
-    }
-
-    fn begin_run(&self, new_job: Option<&Arc<Job>>) -> Result<(), RunError> {
-        let mut state = lock(&self.shared.state);
-        if state.shutdown {
-            return Err(RunError::Poisoned);
-        }
-        let active_workers = lock(&self.shared.leases).active;
-        if active_workers > 0 {
-            return Err(RunError::Busy { active_workers });
-        }
-        state.current = None;
-        if let Some(job) = new_job {
-            state.current = Some(Arc::clone(job));
-        }
-        let trace_workers = self.mode == DagRunnerMode::Profiled
-            && new_job.is_some_and(|job| job.options.collect_worker_trace);
-        self.shared
-            .trace_workers
-            .store(trace_workers, Ordering::Release);
-        if trace_workers {
-            for spans in self.shared.pool_spans.iter() {
-                lock(spans).clear();
-            }
-        }
-        *lock(&self.shared.active_job) = new_job.map(Arc::downgrade);
-        self.shared.retiring.store(false, Ordering::Release);
-        self.shared.cancel.store(false, Ordering::Release);
-        Ok(())
-    }
-
-    pub fn active_workers(&self) -> usize {
-        lock(&self.shared.leases).active
-    }
-
-    /// Seal `state.current` and wait up to `timeout` for all worker leases to drain.
+    /// Temporarily seal admission and new worker leases until all currently
+    /// held worker/callback leases drain, or `timeout` elapses.
     pub fn drain_workers(&self, timeout: Duration) -> Result<(), RunError> {
         {
-            let mut state = lock(&self.shared.state);
-            if state.shutdown {
+            let mut index = lock(&self.shared.index);
+            if index.shutdown {
                 return Err(RunError::Poisoned);
             }
-            state.current = None;
-            self.shared.trace_workers.store(false, Ordering::Release);
-            *lock(&self.shared.active_job) = None;
+            index.draining = true;
+            self.shared.draining.store(true, Ordering::Release);
         }
+        let _drain_guard = DrainGuard(&self.shared);
         let deadline = Instant::now().checked_add(timeout);
-        self.wait_leases(deadline, timeout)
+        self.wait_total_leases(deadline, timeout)
     }
 
-    fn wait_leases(&self, deadline: Option<Instant>, waited: Duration) -> Result<(), RunError> {
-        let mut leases = lock(&self.shared.leases);
+    fn wait_total_leases(
+        &self,
+        deadline: Option<Instant>,
+        waited: Duration,
+    ) -> Result<(), RunError> {
+        let mut index = lock(&self.shared.index);
         loop {
-            if leases.active == 0 {
+            if index.total_leases == 0 {
                 return Ok(());
             }
             let slice = if let Some(deadline) = deadline {
@@ -1263,9 +2263,87 @@ impl DagRunner {
             let (guard, _) = self
                 .shared
                 .leases_cv
-                .wait_timeout(leases, slice)
+                .wait_timeout(index, slice)
                 .unwrap_or_else(recover_poisoned);
-            leases = guard;
+            index = guard;
+        }
+    }
+}
+
+struct SlotReservation {
+    slot: usize,
+    job_id: u64,
+}
+
+struct SlotCallerGuard<'a> {
+    shared: &'a PoolShared,
+    slot: usize,
+    job_id: u64,
+    active: bool,
+}
+
+impl SlotCallerGuard<'_> {
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let (wake_adm, wake_leases) = {
+            let mut index = lock(&self.shared.index);
+            let free_now = match index.slots.get_mut(self.slot).and_then(Option::as_mut) {
+                Some(SlotEntry::Reserved {
+                    job_id,
+                    caller_done,
+                    ..
+                }) if *job_id == self.job_id => {
+                    *caller_done = true;
+                    true
+                }
+                Some(SlotEntry::Active(slot)) if slot.job_id == self.job_id => {
+                    slot.caller_done = true;
+                    slot.active_leases == 0
+                }
+                _ => false,
+            };
+            if free_now {
+                let (g, l, _) = index.free_slot(self.slot, self.shared);
+                (g, l)
+            } else {
+                (false, false)
+            }
+        };
+        if wake_adm {
+            self.shared.admission_cv.notify_all();
+        }
+        if wake_leases {
+            self.shared.leases_cv.notify_all();
+        }
+    }
+}
+
+impl Drop for SlotCallerGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct DrainGuard<'a>(&'a PoolShared);
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        let (wake_adm, wake_workers) = {
+            let mut index = lock(&self.0.index);
+            index.draining = false;
+            self.0.draining.store(false, Ordering::Release);
+            let granted = index.admit_next_waiters();
+            let wake_workers = !index.ready_jobs.is_empty() && index.pool_waiters > 0;
+            (granted, wake_workers)
+        };
+        if wake_adm {
+            self.0.admission_cv.notify_all();
+        }
+        if wake_workers {
+            self.0.cv.notify_all();
         }
     }
 }
@@ -1273,17 +2351,41 @@ impl DagRunner {
 impl Drop for DagRunner {
     fn drop(&mut self) {
         *lock(&self.compute_attachment) = None;
-        self.shared.cancel.store(true, Ordering::Release);
-        self.shared.cv.notify_all();
-        let drained = self.drain_workers(DEFAULT_SHUTDOWN_TIMEOUT).is_ok();
-        {
-            let mut state = lock(&self.shared.state);
-            state.shutdown = true;
-            state.current = None;
-            self.shared.trace_workers.store(false, Ordering::Release);
-            *lock(&self.shared.active_job) = None;
+        self.shared.pool_cancel.store(true, Ordering::Release);
+        let live_jobs: Vec<Arc<Job>> = {
+            let mut index = lock(&self.shared.index);
+            index.shutdown = true;
+            index.draining = true;
+            self.shared.draining.store(true, Ordering::Release);
+            index.ready_jobs.clear();
+            index.sync_top_score(&self.shared.top_score);
+            index
+                .slots
+                .iter_mut()
+                .filter_map(|entry| match entry.as_mut() {
+                    Some(SlotEntry::Active(slot)) => {
+                        slot.retiring = true;
+                        slot.sealed = true;
+                        slot.ready_key = None;
+                        slot.published_dl = None;
+                        Some(Arc::clone(&slot.job))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for job in &live_jobs {
+            job.cancel.store(true, Ordering::Release);
+            cancel_in_flight_external(job);
         }
         self.shared.cv.notify_all();
+        self.shared.admission_cv.notify_all();
+        let drained = self
+            .wait_total_leases(
+                Instant::now().checked_add(DEFAULT_SHUTDOWN_TIMEOUT),
+                DEFAULT_SHUTDOWN_TIMEOUT,
+            )
+            .is_ok();
         let handles = std::mem::take(&mut *lock(&self.handles));
         if drained {
             for handle in handles {
@@ -1436,19 +2538,35 @@ fn send_cancels(router: Option<&Arc<ExternalRouter>>, to_cancel: Vec<(DeviceClas
 #[cold]
 #[inline(never)]
 fn cancel_in_flight_external(job: &Job) {
-    if !job.plan.has_external() {
-        return;
-    }
-    let to_cancel = {
-        let mut rt = lock(&job.state.0);
-        abort_locked(&mut rt);
-        drain_cancels(&mut rt)
+    let (to_cancel, clear_outputs) = {
+        let mut rt = lock(&job.state);
+        abort_locked(job, &mut rt);
+        let to_cancel = if job.plan.has_external() {
+            drain_cancels(&mut rt)
+        } else {
+            Vec::new()
+        };
+        let clear = rt.running == 0
+            && (!job.plan.has_external() || rt.awaiting_external == 0)
+            && !rt.outputs_cleared;
+        if clear {
+            rt.outputs_cleared = true;
+        }
+        (to_cancel, clear)
     };
     send_cancels(job.external_router.as_ref(), to_cancel);
+    if clear_outputs {
+        clear_job_outputs(&job.outputs);
+    }
+}
+
+fn clear_job_outputs(outputs: &RwLock<OutputStore>) {
+    let taken = std::mem::take(&mut *outputs.write().unwrap_or_else(recover_poisoned));
+    drop(taken);
 }
 
 fn run_job_serial<const PROFILED: bool>(job: &Job) {
-    let mut rt = lock(&job.state.0);
+    let mut rt = lock(&job.state);
     rt.max_concurrency = 1;
     let mut release_defaults = Vec::new();
     let mut release_named = Vec::new();
@@ -1470,6 +2588,22 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 id,
                 reason: SkipReason::Pruned { task: id },
             });
+            release_defaults.clear();
+            release_named.clear();
+            collect_consumed_releases_append(
+                &job.plan,
+                &mut rt,
+                id,
+                &mut release_defaults,
+                &mut release_named,
+            );
+            drop_released_outputs(
+                &job.outputs,
+                &job.released_outputs_dropped,
+                &release_defaults,
+                &release_named,
+                &mut garbage,
+            );
             continue;
         }
 
@@ -1477,6 +2611,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
         {
             drop_released_outputs(
                 &job.outputs,
+                &job.released_outputs_dropped,
                 &release_defaults,
                 &release_named,
                 &mut garbage,
@@ -1497,15 +2632,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 );
                 let name = task.name().to_string();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     &name,
                     TaskError::new("external task missing prepare closure"),
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -1525,15 +2664,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     );
                     let name = task.name().to_string();
                     handle_failure(
+                        job,
                         &job.plan,
                         &mut rt,
                         id,
                         &name,
                         err,
                         job.options.failure_policy,
+                        &mut release_defaults,
+                        &mut release_named,
                     );
                     drop_released_outputs(
                         &job.outputs,
+                        &job.released_outputs_dropped,
                         &release_defaults,
                         &release_named,
                         &mut garbage,
@@ -1550,15 +2693,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     );
                     let name = task.name().to_string();
                     handle_failure(
+                        job,
                         &job.plan,
                         &mut rt,
                         id,
                         &name,
                         TaskError::new("external prepare panicked"),
                         job.options.failure_policy,
+                        &mut release_defaults,
+                        &mut release_named,
                     );
                     drop_released_outputs(
                         &job.outputs,
+                        &job.released_outputs_dropped,
                         &release_defaults,
                         &release_named,
                         &mut garbage,
@@ -1618,15 +2765,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 );
                 let name = task.name().to_string();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     &name,
                     err,
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -1706,7 +2857,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     outputs,
                 )),
                 Err(err) => {
-                    rt = lock(&job.state.0);
+                    rt = lock(&job.state);
                     push_external_span::<PROFILED>(
                         job,
                         &mut rt,
@@ -1728,15 +2879,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     );
                     let name = task.name().to_string();
                     handle_failure(
+                        job,
                         &job.plan,
                         &mut rt,
                         id,
                         &name,
                         err,
                         job.options.failure_policy,
+                        &mut release_defaults,
+                        &mut release_named,
                     );
                     drop_released_outputs(
                         &job.outputs,
+                        &job.released_outputs_dropped,
                         &release_defaults,
                         &release_named,
                         &mut garbage,
@@ -1744,7 +2899,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     continue;
                 }
             };
-            rt = lock(&job.state.0);
+            rt = lock(&job.state);
             push_external_span::<PROFILED>(
                 job,
                 &mut rt,
@@ -1769,21 +2924,32 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     rt.released_outputs += released;
                     rt.state[id.index()] = TaskState::Done;
                     rt.completed.push(id);
+                    release_orphan_produced_outputs(
+                        &job.plan,
+                        &mut rt,
+                        id,
+                        &mut release_defaults,
+                        &mut release_named,
+                    );
                 }
                 Err(err) => {
                     let name = task.name().to_string();
                     handle_failure(
+                        job,
                         &job.plan,
                         &mut rt,
                         id,
                         &name,
                         err,
                         job.options.failure_policy,
+                        &mut release_defaults,
+                        &mut release_named,
                     );
                 }
             }
             drop_released_outputs(
                 &job.outputs,
+                &job.released_outputs_dropped,
                 &release_defaults,
                 &release_named,
                 &mut garbage,
@@ -1813,21 +2979,32 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                         rt.released_outputs += released;
                         rt.state[id.index()] = TaskState::Done;
                         rt.completed.push(id);
+                        release_orphan_produced_outputs(
+                            &job.plan,
+                            &mut rt,
+                            id,
+                            &mut release_defaults,
+                            &mut release_named,
+                        );
                     }
                     Err(err) => {
                         let name = task.name().to_string();
                         handle_failure(
+                            job,
                             &job.plan,
                             &mut rt,
                             id,
                             &name,
                             err,
                             job.options.failure_policy,
+                            &mut release_defaults,
+                            &mut release_named,
                         );
                     }
                 }
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -1846,9 +3023,17 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     id,
                     reason: PruneReason(reason.0),
                 });
-                propagate_skip(&job.plan, &mut rt, id, SkipReason::Pruned { task: id });
+                propagate_skip(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    SkipReason::Pruned { task: id },
+                    &mut release_defaults,
+                    &mut release_named,
+                );
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -1864,15 +3049,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 );
                 let name = task.name().to_string();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     &name,
                     err,
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -1888,15 +3077,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 );
                 let name = task.name().to_string();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     &name,
                     TaskError::new("serial runner cannot resume a yielded task"),
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -1912,15 +3105,19 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 );
                 let name = task.name().to_string();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     &name,
                     TaskError::new("task panicked"),
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
                 drop_released_outputs(
                     &job.outputs,
+                    &job.released_outputs_dropped,
                     &release_defaults,
                     &release_named,
                     &mut garbage,
@@ -2013,7 +3210,7 @@ fn collect_report<const PROFILED: bool>(
     job: &Job,
     reclaim_scratch: bool,
 ) -> (Result<RunReport, RunError>, Option<RuntimeScratch>) {
-    let mut runtime = lock(&job.state.0);
+    let mut runtime = lock(&job.state);
     let elapsed = job.start.elapsed();
     if runtime.aborted {
         let failure = runtime.failures.first().cloned().unwrap_or(Failure {
@@ -2042,7 +3239,8 @@ fn collect_report<const PROFILED: bool>(
         (Vec::new(), Vec::new(), Vec::new())
     };
     let max_concurrency = runtime.max_concurrency;
-    let released_outputs = runtime.released_outputs;
+    let released_outputs =
+        runtime.released_outputs + job.released_outputs_dropped.load(Ordering::Relaxed);
     let mut completed_tasks = std::mem::take(&mut runtime.completed);
     completed_tasks.sort_unstable();
     let mut skipped_tasks = std::mem::take(&mut runtime.skipped);
@@ -2062,21 +3260,23 @@ fn collect_report<const PROFILED: bool>(
             let mut local = std::mem::take(&mut *lock(spans));
             spans_out.append(&mut local);
         }
-        for (worker, pool_buf) in job.pool_spans.iter().enumerate() {
-            let pool_spans = std::mem::take(&mut *lock(pool_buf));
-            for (started, ended, phase) in pool_spans {
-                if ended <= job.start {
-                    continue;
-                }
-                let start = started.saturating_duration_since(job.start);
-                let end = ended.saturating_duration_since(job.start);
-                if end > start {
-                    spans_out.push(WorkerSpan {
-                        worker,
-                        phase,
-                        start,
-                        end,
-                    });
+        if job.used_exclusive_trace.load(Ordering::Acquire) {
+            for (worker, pool_buf) in job.pool_spans.iter().enumerate() {
+                let pool_spans = std::mem::take(&mut *lock(pool_buf));
+                for (started, ended, phase) in pool_spans {
+                    if ended <= job.start {
+                        continue;
+                    }
+                    let start = started.saturating_duration_since(job.start);
+                    let end = ended.saturating_duration_since(job.start);
+                    if end > start {
+                        spans_out.push(WorkerSpan {
+                            worker,
+                            phase,
+                            start,
+                            end,
+                        });
+                    }
                 }
             }
         }
@@ -2133,12 +3333,134 @@ fn push_pool_span<const PROFILED: bool>(
     }
 }
 
+#[inline]
+fn fire_pool_wakes(cv: &Condvar, wakes: usize) {
+    if wakes == 0 {
+        return;
+    }
+    if wakes == usize::MAX {
+        cv.notify_all();
+    } else {
+        for _ in 0..wakes {
+            cv.notify_one();
+        }
+    }
+}
+
+fn acquire_job_lease<'a>(
+    shared: &'a PoolShared,
+    slot_idx: usize,
+    job_id: u64,
+    allow_sealed: bool,
+) -> Option<LeasedJob<'a>> {
+    let mut index = lock(&shared.index);
+    let job = {
+        let slot = match index.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+            Some(SlotEntry::Active(slot)) if slot.job_id == job_id => slot,
+            _ => return None,
+        };
+        if slot.retiring || (!allow_sealed && slot.sealed) {
+            return None;
+        }
+        slot.active_leases += 1;
+        Arc::clone(&slot.job)
+    };
+    index.total_leases += 1;
+    Some(LeasedJob {
+        job,
+        _lease: JobLease {
+            shared,
+            slot: slot_idx,
+            job_id,
+        },
+    })
+}
+
+fn poll_expired_deadlines<const PROFILED: bool>(shared: &Arc<PoolShared>) {
+    let earliest_ns = shared.earliest_deadline_ns.load(Ordering::Acquire);
+    if earliest_ns == NO_DEADLINE_NS {
+        return;
+    }
+    let now = Instant::now();
+    if instant_to_epoch_ns(shared.pool_epoch, now) < earliest_ns {
+        return;
+    }
+    let expired: Vec<LeasedJob<'_>> = {
+        let mut index = lock(&shared.index);
+        let mut leased = Vec::new();
+        while let Some(&Reverse((dl, slot_idx, job_id))) = index.deadlines.peek() {
+            if now < dl {
+                break;
+            }
+            index.deadlines.pop();
+            if !index.is_live_deadline(dl, slot_idx, job_id) {
+                continue;
+            }
+            let job = {
+                let Some(SlotEntry::Active(slot)) =
+                    index.slots.get_mut(slot_idx).and_then(Option::as_mut)
+                else {
+                    continue;
+                };
+                slot.active_leases += 1;
+                Arc::clone(&slot.job)
+            };
+            index.total_leases += 1;
+            leased.push(LeasedJob {
+                job,
+                _lease: JobLease {
+                    shared,
+                    slot: slot_idx,
+                    job_id,
+                },
+            });
+        }
+        let _ = index.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
+        leased
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let mut release_defaults = Vec::new();
+    let mut release_named = Vec::new();
+    let mut garbage = Vec::new();
+    for leased in expired {
+        let job = &leased.job;
+        let actions = {
+            let mut rt = lock(&job.state);
+            release_defaults.clear();
+            release_named.clear();
+            let (to_cancel, unblocked) = expire_external_deadlines::<PROFILED>(
+                job,
+                &mut rt,
+                now,
+                &mut release_defaults,
+                &mut release_named,
+            );
+            let mut actions = finalize_job_locked(job, shared, true, &mut rt, unblocked, 0);
+            actions.to_cancel.extend(to_cancel);
+            actions
+        };
+        execute_finalize_actions(
+            job,
+            shared,
+            actions,
+            &release_defaults,
+            &release_named,
+            &mut garbage,
+        );
+        drop(leased);
+    }
+}
+
 fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
     let _live = LiveWorker(shared);
     loop {
-        if shared.cancel.load(Ordering::Acquire) {
+        if shared.pool_cancel.load(Ordering::Acquire) {
             return;
         }
+        poll_expired_deadlines::<PROFILED>(shared);
+
         let compute = if shared.has_compute.load(Ordering::Acquire) {
             let compute_started = pool_trace_now::<PROFILED>(shared);
             let compute = read_compute(shared);
@@ -2163,7 +3485,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                     continue;
                 }
                 if status == HelpOutcome::Busy {
-                    if lock(&shared.state).shutdown || shared.cancel.load(Ordering::Acquire) {
+                    if lock(&shared.index).shutdown || shared.pool_cancel.load(Ordering::Acquire) {
                         return;
                     }
                     std::hint::spin_loop();
@@ -2176,24 +3498,51 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
         };
 
         let leased = {
-            let state = lock(&shared.state);
-            if state.shutdown || shared.cancel.load(Ordering::Acquire) {
+            let mut index = lock(&shared.index);
+            if index.shutdown || shared.pool_cancel.load(Ordering::Acquire) {
                 return;
             }
             #[cfg(any(test, feature = "test-hooks"))]
             if shared.fault.swap(false, Ordering::AcqRel) {
-                drop(state);
+                drop(index);
                 panic!("dag worker {worker} fault injection");
             }
-            match state.current.as_ref() {
-                Some(job) => {
-                    let lease_started = if PROFILED && job.options.collect_worker_trace {
-                        Some(Instant::now())
-                    } else {
-                        None
+            let picked = if index.draining {
+                None
+            } else {
+                index.ready_jobs.first().copied()
+            };
+            match picked {
+                Some(key) => {
+                    let lease_info = {
+                        let Some(SlotEntry::Active(slot)) =
+                            index.slots.get_mut(key.slot).and_then(Option::as_mut)
+                        else {
+                            index.ready_jobs.remove(&key);
+                            index.sync_top_score(&shared.top_score);
+                            continue;
+                        };
+                        if slot.sealed || slot.retiring {
+                            slot.ready_key = None;
+                            None
+                        } else {
+                            let lease_started = if PROFILED && slot.job.options.collect_worker_trace
+                            {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            slot.active_leases += 1;
+                            Some((lease_started, slot.job_id, Arc::clone(&slot.job)))
+                        }
                     };
-                    let lease = JobLease::acquire(shared);
-                    let job = Arc::clone(job);
+                    let Some((lease_started, job_id, job)) = lease_info else {
+                        index.ready_jobs.remove(&key);
+                        index.sync_top_score(&shared.top_score);
+                        continue;
+                    };
+                    index.total_leases += 1;
+                    drop(index);
                     if PROFILED && let Some(started) = lease_started {
                         record_single_worker_span::<PROFILED>(
                             &job,
@@ -2203,21 +3552,71 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                             Instant::now(),
                         );
                     }
-                    LeasedJob { job, _lease: lease }
+                    LeasedJob {
+                        job,
+                        _lease: JobLease {
+                            shared,
+                            slot: key.slot,
+                            job_id,
+                        },
+                    }
                 }
                 None => {
-                    if compute
-                        .as_ref()
-                        .is_some_and(|compute| compute.has_available_work())
+                    if !index.draining
+                        && compute
+                            .as_ref()
+                            .is_some_and(|compute| compute.has_available_work())
                     {
-                        drop(state);
+                        drop(index);
                         std::hint::spin_loop();
                         continue;
                     }
+                    let next_dl = if index.draining {
+                        None
+                    } else {
+                        index
+                            .sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns)
+                    };
+                    if let Some(dl) = next_dl {
+                        let now = Instant::now();
+                        if now >= dl {
+                            drop(index);
+                            poll_expired_deadlines::<PROFILED>(shared);
+                            continue;
+                        }
+                        let wait_started = pool_trace_now::<PROFILED>(shared);
+                        index.pool_waiters += 1;
+                        shared.pool_waiters.0.fetch_add(1, Ordering::SeqCst);
+                        let (guard, _) = shared
+                            .cv
+                            .wait_timeout(index, dl - now)
+                            .unwrap_or_else(recover_poisoned);
+                        let mut guard = guard;
+                        guard.pool_waiters = guard.pool_waiters.saturating_sub(1);
+                        shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
+                        let wait_ended = if PROFILED && wait_started.is_some() {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if PROFILED && let Some(ended) = wait_ended {
+                            push_pool_span::<PROFILED>(
+                                shared,
+                                worker,
+                                wait_started,
+                                ended,
+                                WorkerPhase::Parked,
+                            );
+                        }
+                        continue;
+                    }
                     let wait_started = pool_trace_now::<PROFILED>(shared);
-                    shared.pool_waiters.0.fetch_add(1, Ordering::AcqRel);
-                    let guard = shared.cv.wait(state).unwrap_or_else(recover_poisoned);
-                    shared.pool_waiters.0.fetch_sub(1, Ordering::AcqRel);
+                    index.pool_waiters += 1;
+                    shared.pool_waiters.0.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = shared.cv.wait(index).unwrap_or_else(recover_poisoned);
+                    guard.pool_waiters = guard.pool_waiters.saturating_sub(1);
+                    shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
                     let wait_ended = if PROFILED && wait_started.is_some() {
                         Some(Instant::now())
                     } else {
@@ -2238,45 +3637,29 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
             }
         };
 
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            work_job::<PROFILED>(worker, &leased.job, shared);
-        }))
-        .is_err();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            work_job::<PROFILED>(worker, &leased.job, shared)
+        }));
         let handoff_started = if PROFILED && leased.job.options.collect_worker_trace {
             Some(Instant::now())
         } else {
             None
         };
-        if panicked {
-            force_finish(&leased.job);
-        }
-        leased.job.finish();
+        let finished_here = match result {
+            Ok(finished) => finished,
+            Err(_) => force_finish(&leased.job, shared),
+        };
 
         #[cfg(any(test, feature = "test-hooks"))]
-        if shared.lease_hook_set.load(Ordering::Acquire) {
+        if finished_here && shared.lease_hook_set.load(Ordering::Acquire) {
             let hook = lock(&shared.lease_hook).clone();
             if let Some(hook) = hook {
                 hook();
             }
         }
 
-        let cleared_current = {
-            let mut state = lock(&shared.state);
-            if state
-                .current
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &leased.job))
-            {
-                state.current = None;
-                shared.trace_workers.store(false, Ordering::Release);
-                *lock(&shared.active_job) = None;
-                true
-            } else {
-                false
-            }
-        };
         if PROFILED
-            && !cleared_current
+            && !finished_here
             && let Some(started) = handoff_started
         {
             record_single_worker_span::<PROFILED>(
@@ -2294,30 +3677,49 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
 struct LeasedJob<'a> {
     job: Arc<Job>,
     /// Declared after `job` so `Arc<Job>` (and `RunOptions.env`) drops before
-    /// the lease count reaches zero.
+    /// the slot lease count reaches zero.
     _lease: JobLease<'a>,
 }
 
 struct JobLease<'a> {
     shared: &'a PoolShared,
-}
-
-impl<'a> JobLease<'a> {
-    fn acquire(shared: &'a PoolShared) -> Self {
-        let mut leases = lock(&shared.leases);
-        leases.active += 1;
-        JobLease { shared }
-    }
+    slot: usize,
+    job_id: u64,
 }
 
 impl Drop for JobLease<'_> {
     fn drop(&mut self) {
-        let is_zero = {
-            let mut leases = lock(&self.shared.leases);
-            leases.active = leases.active.saturating_sub(1);
-            leases.active == 0
+        let (wake_adm, wake_leases) = {
+            let mut index = lock(&self.shared.index);
+            index.total_leases = index.total_leases.saturating_sub(1);
+            let mut free_now = false;
+            if let Some(SlotEntry::Active(slot)) =
+                index.slots.get_mut(self.slot).and_then(Option::as_mut)
+                && slot.job_id == self.job_id
+            {
+                slot.active_leases = slot.active_leases.saturating_sub(1);
+                if slot.active_leases == 0 && (slot.caller_done || slot.retiring) {
+                    free_now = true;
+                }
+            }
+            let wake_adm = if free_now {
+                index.free_slot(self.slot, self.shared).0
+            } else {
+                false
+            };
+            let wake_leases = index.total_leases == 0
+                || match index.slots.get(self.slot).and_then(Option::as_ref) {
+                    Some(SlotEntry::Active(slot)) if slot.job_id == self.job_id => {
+                        slot.active_leases == 0
+                    }
+                    _ => true,
+                };
+            (wake_adm, wake_leases)
         };
-        if is_zero {
+        if wake_adm {
+            self.shared.admission_cv.notify_all();
+        }
+        if wake_leases {
             self.shared.leases_cv.notify_all();
         }
     }
@@ -2327,20 +3729,30 @@ struct LiveWorker<'a>(&'a PoolShared);
 
 impl Drop for LiveWorker<'_> {
     fn drop(&mut self) {
-        self.0.live.0.fetch_sub(1, Ordering::Release);
+        let remaining = self
+            .0
+            .live
+            .0
+            .fetch_sub(1, Ordering::Release)
+            .saturating_sub(1);
+        if remaining == 0 {
+            self.0.admission_cv.notify_all();
+        }
     }
 }
 
 struct RunningTask<'a> {
-    state: &'a (Mutex<Runtime>, Condvar),
+    job: &'a Job,
+    shared: &'a PoolShared,
     counted: bool,
 }
 
 impl<'a> RunningTask<'a> {
     #[inline]
-    fn new(state: &'a (Mutex<Runtime>, Condvar)) -> Self {
+    fn new(job: &'a Job, shared: &'a PoolShared) -> Self {
         RunningTask {
-            state,
+            job,
+            shared,
             counted: false,
         }
     }
@@ -2369,35 +3781,59 @@ impl Drop for RunningTask<'_> {
         if !self.counted {
             return;
         }
-        let notify = {
-            let mut rt = lock(&self.state.0);
-            abort_locked(&mut rt);
+        let actions = {
+            let mut rt = lock(&self.job.state);
+            abort_locked(self.job, &mut rt);
             rt.running = rt.running.saturating_sub(1);
-            rt.waiting_job_workers > 0
+            finalize_job_locked(
+                self.job,
+                self.shared,
+                self.job.plan.has_external(),
+                &mut rt,
+                0,
+                0,
+            )
         };
-        if notify {
-            self.state.1.notify_all();
+        let mut garbage = Vec::new();
+        execute_finalize_actions(self.job, self.shared, actions, &[], &[], &mut garbage);
+    }
+}
+
+#[cold]
+fn force_finish(job: &Job, shared: &PoolShared) -> bool {
+    let actions = {
+        let mut rt = lock(&job.state);
+        abort_locked(job, &mut rt);
+        let has_external = job.plan.has_external();
+        let to_cancel = if has_external {
+            drain_cancels(&mut rt)
+        } else {
+            Vec::new()
+        };
+        let clear_outputs =
+            rt.running == 0 && (!has_external || rt.awaiting_external == 0) && !rt.outputs_cleared;
+        if clear_outputs {
+            rt.outputs_cleared = true;
         }
-    }
-}
-
-#[cold]
-fn force_finish(job: &Job) {
-    let (to_cancel, notify) = {
-        let mut rt = lock(&job.state.0);
-        abort_locked(&mut rt);
-        let to_cancel = drain_cancels(&mut rt);
-        (to_cancel, rt.waiting_job_workers > 0)
+        // Seal and wake caller immediately on worker panic even if sibling tasks
+        // are still unwinding; the slot remains reserved until all leases drop.
+        let (wakes, _) = sync_job_in_pool(job, shared, &mut rt, 0, 0, true);
+        FinalizeActions {
+            to_cancel,
+            wakes,
+            finish: true,
+            clear_outputs,
+        }
     };
-    if notify {
-        job.state.1.notify_all();
-    }
-    send_cancels(job.external_router.as_ref(), to_cancel);
+    let mut garbage = Vec::new();
+    execute_finalize_actions(job, shared, actions, &[], &[], &mut garbage);
+    true
 }
 
 #[cold]
-fn abort_locked(rt: &mut Runtime) {
+fn abort_locked(job: &Job, rt: &mut Runtime) {
     rt.aborted = true;
+    job.cancel.store(true, Ordering::Release);
     for (word, bits_ref) in rt.ready_bits.iter_mut().enumerate() {
         let mut bits = *bits_ref;
         while bits != 0 {
@@ -2518,45 +3954,145 @@ impl Drop for SpanFlusher<'_> {
     }
 }
 
-#[inline]
-fn compute_job_wakes(
+struct FinalizeActions {
+    to_cancel: Vec<(DeviceClass, u64)>,
+    wakes: usize,
+    finish: bool,
+    clear_outputs: bool,
+}
+
+/// Synchronize `job` into `PoolIndex` (lock order: `JobState -> PoolIndex`).
+///
+/// Updates the job's `PoolKey` if `top_prio` changed, updates its published
+/// external deadline if changed, seals the slot if `finishing`, and computes
+/// pool worker wakeups.
+fn sync_job_in_pool(
+    job: &Job,
+    shared: &PoolShared,
     rt: &mut Runtime,
     ready_pushes: usize,
     self_claims: usize,
     finishing: bool,
-) -> usize {
-    let pending = std::mem::take(&mut rt.pending_wakes);
-    if rt.aborted || finishing {
-        if rt.waiting_job_workers > 0 {
-            usize::MAX
-        } else {
-            0
-        }
+) -> (usize, bool) {
+    let new_top = if rt.aborted || finishing {
+        None
     } else {
-        (ready_pushes + pending)
-            .saturating_sub(self_claims)
-            .min(rt.waiting_job_workers)
+        highest_ready(rt).map(|p| p as u8)
+    };
+    let new_dl = if !job.plan.has_external() || rt.aborted || finishing {
+        None
+    } else {
+        peek_earliest_deadline(rt)
+    };
+    let pending_wakes = std::mem::take(&mut rt.pending_wakes);
+    let top_changed = new_top != rt.published_top;
+    let dl_changed = new_dl != rt.published_dl;
+    let need_wake_check =
+        (ready_pushes > 0 || pending_wakes > 0) && shared.pool_waiters.0.load(Ordering::SeqCst) > 0;
+
+    if !finishing && !top_changed && !dl_changed && !need_wake_check {
+        return (0, false);
     }
+
+    let mut index = lock(&shared.index);
+    let (slot_tier, mut slot_ready_seq, old_key, inactive) =
+        match index.slots.get_mut(job.slot).and_then(Option::as_mut) {
+            Some(SlotEntry::Active(slot)) if slot.job_id == job.job_id => {
+                if finishing {
+                    let old_key = slot.ready_key.take();
+                    slot.published_dl = None;
+                    slot.sealed = true;
+                    (slot.tier, slot.ready_seq, old_key, 1u8)
+                } else if slot.sealed || slot.retiring {
+                    let old_key = slot.ready_key.take();
+                    slot.published_dl = None;
+                    (slot.tier, slot.ready_seq, old_key, 2u8)
+                } else {
+                    (slot.tier, slot.ready_seq, slot.ready_key, 0u8)
+                }
+            }
+            _ => {
+                rt.published_top = new_top;
+                rt.published_dl = new_dl;
+                return (0, false);
+            }
+        };
+
+    if inactive != 0 {
+        if let Some(key) = old_key {
+            index.ready_jobs.remove(&key);
+        }
+        rt.published_top = None;
+        rt.published_dl = None;
+        index.sync_top_score(&shared.top_score);
+        let _ = index.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
+        return (0, inactive == 1);
+    }
+
+    if top_changed {
+        if let Some(old_key) = old_key {
+            index.ready_jobs.remove(&old_key);
+        }
+        let new_key = new_top.map(|prio| {
+            if old_key.is_none() && rt.published_top.is_none() {
+                slot_ready_seq = index.next_ready_seq;
+                index.next_ready_seq = index.next_ready_seq.wrapping_add(1).max(1);
+            }
+            let key = PoolKey::new(slot_tier, prio, slot_ready_seq, job.slot);
+            index.ready_jobs.insert(key);
+            key
+        });
+        if let Some(SlotEntry::Active(slot)) =
+            index.slots.get_mut(job.slot).and_then(Option::as_mut)
+        {
+            slot.ready_seq = slot_ready_seq;
+            slot.ready_key = new_key;
+        }
+        index.sync_top_score(&shared.top_score);
+        rt.published_top = new_top;
+    }
+
+    let mut wake_all_deadline = false;
+    if dl_changed {
+        let prev_pool_dl = index.peek_live_deadline();
+        if let Some(SlotEntry::Active(slot)) =
+            index.slots.get_mut(job.slot).and_then(Option::as_mut)
+        {
+            slot.published_dl = new_dl;
+        }
+        if let Some(dl) = new_dl {
+            index.deadlines.push(Reverse((dl, job.slot, job.job_id)));
+            if prev_pool_dl.is_none_or(|prev| dl < prev) {
+                wake_all_deadline = true;
+            }
+        }
+        let _ = index.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
+        rt.published_dl = new_dl;
+    }
+
+    let wakes = if index.pool_waiters == 0 {
+        0
+    } else if wake_all_deadline {
+        usize::MAX
+    } else {
+        let should_switch = new_top.is_some_and(|p| {
+            index
+                .ready_jobs
+                .first()
+                .is_some_and(|k| pack_score(k.tier.0, k.prio.0) > pack_score(job.tier, p))
+        });
+        let effective_self = if should_switch { 0 } else { self_claims };
+        (ready_pushes + pending_wakes)
+            .saturating_sub(effective_self)
+            .min(index.pool_waiters)
+    };
+    (wakes, false)
 }
 
 #[inline]
-fn fire_job_wakes(cv: &Condvar, wakes: usize) {
-    if wakes == usize::MAX {
-        cv.notify_all();
-    } else {
-        for _ in 0..wakes {
-            cv.notify_one();
-        }
-    }
-}
-
-struct FinalizeActions {
-    to_cancel: Vec<(DeviceClass, u64)>,
-    wakes: usize,
-}
-
-#[inline]
-fn finalize_locked(
+fn finalize_job_locked(
+    job: &Job,
+    shared: &PoolShared,
     has_external: bool,
     rt: &mut Runtime,
     ready_pushes: usize,
@@ -2568,22 +4104,66 @@ fn finalize_locked(
         Vec::new()
     };
     let finishing = (rt.aborted && rt.running == 0)
-        || (!rt.aborted && rt.running == 0 && (!has_external || rt.awaiting_external == 0));
-    let wakes = compute_job_wakes(rt, ready_pushes, self_claims, finishing);
-    FinalizeActions { to_cancel, wakes }
+        || (!rt.aborted
+            && rt.running == 0
+            && highest_ready(rt).is_none()
+            && (!has_external || rt.awaiting_external == 0));
+    let clear_outputs = rt.aborted
+        && rt.running == 0
+        && (!has_external || rt.awaiting_external == 0)
+        && !rt.outputs_cleared;
+    if clear_outputs {
+        rt.outputs_cleared = true;
+    }
+    let (wakes, finish) = sync_job_in_pool(job, shared, rt, ready_pushes, self_claims, finishing);
+    FinalizeActions {
+        to_cancel,
+        wakes,
+        finish,
+        clear_outputs,
+    }
+}
+
+struct FinishGuard<'a> {
+    job: &'a Job,
+    armed: bool,
+}
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.job.finish();
+        }
+    }
 }
 
 #[inline]
 fn execute_finalize_actions(
     job: &Job,
+    shared: &PoolShared,
     actions: FinalizeActions,
     release_defaults: &[TaskId],
     release_named: &[usize],
     garbage: &mut Vec<TaskOutput>,
 ) {
-    fire_job_wakes(&job.state.1, actions.wakes);
+    let finish_guard = FinishGuard {
+        job,
+        armed: actions.finish,
+    };
+    fire_pool_wakes(&shared.cv, actions.wakes);
     send_cancels(job.external_router.as_ref(), actions.to_cancel);
-    drop_released_outputs(&job.outputs, release_defaults, release_named, garbage);
+    if actions.clear_outputs {
+        clear_job_outputs(&job.outputs);
+    } else {
+        drop_released_outputs(
+            &job.outputs,
+            &job.released_outputs_dropped,
+            release_defaults,
+            release_named,
+            garbage,
+        );
+    }
+    drop(finish_guard);
 }
 
 #[inline]
@@ -2599,14 +4179,19 @@ fn self_claims_for(compute: Option<&ComputeExecutor>) -> usize {
 /// callback thread validates and writes outputs without holding `job.state.0`.
 struct VirtualRunningGuard<'a> {
     job: &'a Job,
+    shared: &'a PoolShared,
     active: bool,
 }
 
 impl<'a> VirtualRunningGuard<'a> {
     #[inline]
-    fn new(job: &'a Job, rt: &mut Runtime) -> Self {
+    fn new(job: &'a Job, shared: &'a PoolShared, rt: &mut Runtime) -> Self {
         rt.running += 1;
-        Self { job, active: true }
+        Self {
+            job,
+            shared,
+            active: true,
+        }
     }
 
     #[inline]
@@ -2623,21 +4208,34 @@ impl Drop for VirtualRunningGuard<'_> {
             return;
         }
         let actions = {
-            let mut rt = lock(&self.job.state.0);
-            abort_locked(&mut rt);
+            let mut rt = lock(&self.job.state);
+            abort_locked(self.job, &mut rt);
             rt.running = rt.running.saturating_sub(1);
-            finalize_locked(self.job.plan.has_external(), &mut rt, 0, 0)
+            finalize_job_locked(
+                self.job,
+                self.shared,
+                self.job.plan.has_external(),
+                &mut rt,
+                0,
+                0,
+            )
         };
-        fire_job_wakes(&self.job.state.1, actions.wakes);
-        send_cancels(self.job.external_router.as_ref(), actions.to_cancel);
+        let mut garbage = Vec::new();
+        execute_finalize_actions(self.job, self.shared, actions, &[], &[], &mut garbage);
     }
 }
 
 fn complete_external_request<const PROFILED: bool>(
-    job: &Arc<Job>,
-    _shared: &Option<Arc<PoolShared>>,
+    shared: &Arc<PoolShared>,
+    slot_idx: usize,
+    job_id: u64,
     result: ExternalResult,
 ) {
+    let Some(leased) = acquire_job_lease(shared, slot_idx, job_id, false) else {
+        drop(result.outcome);
+        return;
+    };
+    let job = &leased.job;
     let woken_at = (PROFILED && job.options.collect_timings).then(Instant::now);
     let ExternalResult {
         request_id,
@@ -2654,14 +4252,13 @@ fn complete_external_request<const PROFILED: bool>(
     let (entry, write_res) = match outcome {
         Ok(outputs) => {
             let (entry, mut vguard) = {
-                let mut rt = lock(&job.state.0);
+                let mut rt = lock(&job.state);
                 let Some(entry) = take_external(&mut rt, request_id, generation) else {
                     drop(rt);
                     drop(outputs);
                     return;
                 };
-                // Hold a virtual running slot while validating and writing outputs unlocked.
-                let vguard = VirtualRunningGuard::new(job, &mut rt);
+                let vguard = VirtualRunningGuard::new(job, shared, &mut rt);
                 (entry, vguard)
             };
             let res = validate_and_write_outputs(&job.plan, &job.outputs, entry.task, outputs);
@@ -2670,7 +4267,7 @@ fn complete_external_request<const PROFILED: bool>(
         }
         Err(err) => {
             let actions = {
-                let mut rt = lock(&job.state.0);
+                let mut rt = lock(&job.state);
                 let Some(entry) = take_external(&mut rt, request_id, generation) else {
                     return;
                 };
@@ -2697,17 +4294,21 @@ fn complete_external_request<const PROFILED: bool>(
                 );
                 let name = job.plan.tasks()[id.index()].name();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     name,
                     err,
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
-                finalize_locked(true, &mut rt, unblocked, 0)
+                finalize_job_locked(job, shared, true, &mut rt, unblocked, 0)
             };
             execute_finalize_actions(
                 job,
+                shared,
                 actions,
                 &release_defaults,
                 &release_named,
@@ -2718,7 +4319,7 @@ fn complete_external_request<const PROFILED: bool>(
     };
 
     let actions = {
-        let mut rt = lock(&job.state.0);
+        let mut rt = lock(&job.state);
         rt.running = rt.running.saturating_sub(1);
         let id = entry.task;
         push_external_span::<PROFILED>(
@@ -2747,25 +4348,36 @@ fn complete_external_request<const PROFILED: bool>(
                 rt.released_outputs += released;
                 rt.state[id.index()] = TaskState::Done;
                 rt.completed.push(id);
+                release_orphan_produced_outputs(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
                 ready_pushes += push_successors(&job.plan, &mut rt, id);
             }
             Err(err) => {
                 let name = job.plan.tasks()[id.index()].name();
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     name,
                     err,
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
             }
         }
-        finalize_locked(true, &mut rt, ready_pushes, 0)
+        finalize_job_locked(job, shared, true, &mut rt, ready_pushes, 0)
     };
 
     execute_finalize_actions(
         job,
+        shared,
         actions,
         &release_defaults,
         &release_named,
@@ -2828,15 +4440,18 @@ fn expire_external_deadlines<const PROFILED: bool>(
         );
 
         unblocked += release_resources(&job.plan, rt, id);
-        collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
+        collect_consumed_releases_append(&job.plan, rt, id, release_defaults, release_named);
         let name = job.plan.tasks()[id.index()].name();
         handle_failure(
+            job,
             &job.plan,
             rt,
             id,
             name,
             TaskError::new("external task timed out").with_code("external_timeout"),
             job.options.failure_policy,
+            release_defaults,
+            release_named,
         );
     }
 
@@ -2856,7 +4471,7 @@ fn submit_external_task<const PROFILED: bool>(
     release_defaults: &mut Vec<TaskId>,
     release_named: &mut Vec<usize>,
     garbage: &mut Vec<TaskOutput>,
-) {
+) -> bool {
     let task = &job.plan.tasks()[id.index()];
     let ctx = job.context.for_task(id);
     let prepare = task.external_prepare().cloned();
@@ -2870,51 +4485,77 @@ fn submit_external_task<const PROFILED: bool>(
         Ok(Ok(req)) => req,
         Ok(Err(err)) => {
             let actions = {
-                let mut rt = lock(&job.state.0);
+                let mut rt = lock(&job.state);
                 let unblocked = release_resources(&job.plan, &mut rt, id);
                 collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     task.name(),
                     err,
                     job.options.failure_policy,
+                    release_defaults,
+                    release_named,
                 );
                 claimed.release(&mut rt);
-                finalize_locked(
+                finalize_job_locked(
+                    job,
+                    shared,
                     true,
                     &mut rt,
                     unblocked,
                     self_claims_for(job.compute.as_deref()),
                 )
             };
-            execute_finalize_actions(job, actions, release_defaults, release_named, garbage);
-            return;
+            let finish = actions.finish;
+            execute_finalize_actions(
+                job,
+                shared,
+                actions,
+                release_defaults,
+                release_named,
+                garbage,
+            );
+            return finish;
         }
         Err(_) => {
             let actions = {
-                let mut rt = lock(&job.state.0);
+                let mut rt = lock(&job.state);
                 let unblocked = release_resources(&job.plan, &mut rt, id);
                 collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     task.name(),
                     TaskError::new("external prepare panicked"),
                     job.options.failure_policy,
+                    release_defaults,
+                    release_named,
                 );
                 claimed.release(&mut rt);
-                finalize_locked(
+                finalize_job_locked(
+                    job,
+                    shared,
                     true,
                     &mut rt,
                     unblocked,
                     self_claims_for(job.compute.as_deref()),
                 )
             };
-            execute_finalize_actions(job, actions, release_defaults, release_named, garbage);
-            return;
+            let finish = actions.finish;
+            execute_finalize_actions(
+                job,
+                shared,
+                actions,
+                release_defaults,
+                release_named,
+                garbage,
+            );
+            return finish;
         }
     };
 
@@ -2934,7 +4575,7 @@ fn submit_external_task<const PROFILED: bool>(
             job.start
         };
         let actions = {
-            let mut rt = lock(&job.state.0);
+            let mut rt = lock(&job.state);
             push_external_span::<PROFILED>(
                 job,
                 &mut rt,
@@ -2950,6 +4591,7 @@ fn submit_external_task<const PROFILED: bool>(
             let unblocked = release_resources(&job.plan, &mut rt, id);
             collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
             handle_failure(
+                job,
                 &job.plan,
                 &mut rt,
                 id,
@@ -2960,36 +4602,58 @@ fn submit_external_task<const PROFILED: bool>(
                 ))
                 .with_code("no_external_backend"),
                 job.options.failure_policy,
+                release_defaults,
+                release_named,
             );
             claimed.release(&mut rt);
-            finalize_locked(
+            finalize_job_locked(
+                job,
+                shared,
                 true,
                 &mut rt,
                 unblocked,
                 self_claims_for(job.compute.as_deref()),
             )
         };
-        execute_finalize_actions(job, actions, release_defaults, release_named, garbage);
-        return;
+        let finish = actions.finish;
+        execute_finalize_actions(
+            job,
+            shared,
+            actions,
+            release_defaults,
+            release_named,
+            garbage,
+        );
+        return finish;
     };
 
-    let (request_id, generation) = {
-        let mut rt = lock(&job.state.0);
+    let (request_id, generation, finish_early) = {
+        let mut rt = lock(&job.state);
         if rt.aborted {
             let unblocked = release_resources(&job.plan, &mut rt, id);
             collect_consumed_releases(&job.plan, &mut rt, id, release_defaults, release_named);
             claimed.release(&mut rt);
-            let actions = finalize_locked(
+            let actions = finalize_job_locked(
+                job,
+                shared,
                 true,
                 &mut rt,
                 unblocked,
                 self_claims_for(job.compute.as_deref()),
             );
             drop(rt);
-            execute_finalize_actions(job, actions, release_defaults, release_named, garbage);
-            return;
+            let finish = actions.finish;
+            execute_finalize_actions(
+                job,
+                shared,
+                actions,
+                release_defaults,
+                release_named,
+                garbage,
+            );
+            return finish;
         }
-        let (request_id, generation, earlier_deadline) = insert_external(
+        let (request_id, generation) = insert_external(
             &mut rt,
             InFlightExternal {
                 request_id: 0,
@@ -3003,24 +4667,19 @@ fn submit_external_task<const PROFILED: bool>(
             },
         );
         rt.state[id.index()] = TaskState::AwaitingExternal;
-        // Release the CPU worker slot atomically while transitioning to
-        // AwaitingExternal so the worker immediately picks up other CPU tasks.
         claimed.release(&mut rt);
-        let wake_deadline = earlier_deadline && rt.waiting_job_workers > 0;
+        let actions = finalize_job_locked(job, shared, true, &mut rt, 0, 0);
         drop(rt);
-        if wake_deadline {
-            // Wake all waiters so none remains parked with an older/longer timeout.
-            job.state.1.notify_all();
-        }
-        (request_id, generation)
+        fire_pool_wakes(&shared.cv, actions.wakes);
+        (request_id, generation, actions.finish)
     };
 
-    let weak_job = Arc::downgrade(job);
     let weak_shared = Arc::downgrade(shared);
+    let slot_idx = job.slot;
+    let job_id = job.job_id;
     let sink = CompletionSink::new(move |result| {
-        if let Some(job) = weak_job.upgrade() {
-            let shared = weak_shared.upgrade();
-            complete_external_request::<PROFILED>(&job, &shared, result);
+        if let Some(shared) = weak_shared.upgrade() {
+            complete_external_request::<PROFILED>(&shared, slot_idx, job_id, result);
         }
     });
 
@@ -3036,7 +4695,7 @@ fn submit_external_task<const PROFILED: bool>(
     match router.submit(submission, sink) {
         Ok(()) => {
             let send_late_cancel = {
-                let mut rt = lock(&job.state.0);
+                let mut rt = lock(&job.state);
                 if let Some(&slot) = rt.in_flight_by_id.get(&request_id)
                     && let Some(entry) = rt
                         .in_flight_external
@@ -3060,10 +4719,11 @@ fn submit_external_task<const PROFILED: bool>(
             if send_late_cancel {
                 router.cancel_class(req_class, request_id);
             }
+            finish_early
         }
         Err(err) => {
             {
-                let mut rt = lock(&job.state.0);
+                let mut rt = lock(&job.state);
                 if let Some(pos) = rt
                     .cancelled_while_submitting
                     .iter()
@@ -3073,8 +4733,9 @@ fn submit_external_task<const PROFILED: bool>(
                 }
             }
             complete_external_request::<PROFILED>(
-                job,
-                &Some(Arc::clone(shared)),
+                shared,
+                slot_idx,
+                job_id,
                 ExternalResult {
                     request_id,
                     generation,
@@ -3087,6 +4748,7 @@ fn submit_external_task<const PROFILED: bool>(
                     },
                 },
             );
+            finish_early
         }
     }
 }
@@ -3096,316 +4758,318 @@ enum TakeResult {
     CheckSkip(TaskId),
 }
 
-fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<PoolShared>) {
+/// Work on `job` until it finishes, runs out of ready work, is cancelled/draining,
+/// or a strictly higher-ranked job appears in `PoolIndex` (`pool_top > current_prio`).
+///
+/// Returns `true` iff this call sealed and finished `job`.
+fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<PoolShared>) -> bool {
     let has_external = job.plan.has_external();
     let has_skip = job.plan.has_skip_policies();
     let mut flusher = SpanFlusher::new(job, worker);
     let mut release_defaults = Vec::new();
     let mut release_named = Vec::new();
     let mut garbage: Vec<TaskOutput> = Vec::new();
-    let mut wake_started: Option<Instant> = None;
 
     'work: loop {
-        if let Some(compute) = job.compute.as_deref() {
-            if compute.has_active_dispatch() && !lock(&job.state.0).aborted {
-                let phase_started = trace_now::<PROFILED>(job);
-                let status = compute.try_help_one_status(worker);
-                match status {
-                    HelpOutcome::Helped => {
-                        flusher.record::<PROFILED>(WorkerPhase::Compute, phase_started);
-                        continue;
-                    }
-                    HelpOutcome::Busy => {
-                        flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
-                        std::hint::spin_loop();
-                        continue 'work;
-                    }
-                    HelpOutcome::Idle => {
-                        flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
-                    }
+        if shared.pool_cancel.load(Ordering::Acquire) || shared.draining.load(Ordering::Acquire) {
+            return false;
+        }
+        if has_external {
+            poll_expired_deadlines::<PROFILED>(shared);
+        }
+        if let Some(compute) = job.compute.as_deref()
+            && compute.has_active_dispatch()
+            && !job.cancel.load(Ordering::Acquire)
+        {
+            let phase_started = trace_now::<PROFILED>(job);
+            let status = compute.try_help_one_status(worker);
+            match status {
+                HelpOutcome::Helped => {
+                    flusher.record::<PROFILED>(WorkerPhase::Compute, phase_started);
+                    continue;
+                }
+                HelpOutcome::Busy => {
+                    flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
+                    std::hint::spin_loop();
+                    continue 'work;
+                }
+                HelpOutcome::Idle => {
+                    flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
                 }
             }
         }
 
-        let (id, mut claimed, continuation, pending_break_wakes, dispatch_ts) = {
+        let (id, mut claimed, continuation, dispatch_ts) = {
             let lock_started = trace_now::<PROFILED>(job);
-            let mut rt = lock(&job.state.0);
+            let mut rt = lock(&job.state);
             let mut after_lock = flusher.record::<PROFILED>(WorkerPhase::LockWait, lock_started);
-            loop {
-                if PROFILED && let Some(started) = wake_started.take() {
-                    after_lock = flusher.record::<PROFILED>(WorkerPhase::Wake, Some(started));
-                }
-                if rt.aborted && rt.running == 0 {
-                    return;
-                }
-                if !rt.aborted {
-                    let ready_started = if PROFILED && job.options.collect_worker_trace {
-                        Some(after_lock.unwrap_or_else(Instant::now))
-                    } else {
-                        None
-                    };
-                    let taken = take_ready(&job.plan, &mut rt, job.options.order_shim, has_skip);
-                    match taken {
-                        Some(TakeResult::Ready(id)) => {
-                            after_lock =
-                                flusher.record::<PROFILED>(WorkerPhase::Claim, ready_started);
-                            let mut guard = RunningTask::new(&job.state);
-                            guard.claim(&mut rt);
-                            if !has_external || !job.plan.tasks()[id.index()].is_external() {
-                                rt.max_concurrency = rt.max_concurrency.max(rt.running);
-                            }
-                            rt.state[id.index()] = TaskState::Running;
-                            let continuation = rt.continuations[id.index()].take();
-                            let pending =
-                                std::mem::take(&mut rt.pending_wakes).min(rt.waiting_job_workers);
-                            break (id, guard, continuation, pending, after_lock);
-                        }
-                        Some(TakeResult::CheckSkip(id)) => {
-                            // Declared resources were already acquired in `take_ready`
-                            // so `should_skip` and `defaults` honor mutual exclusion
-                            // and never re-run across resource contention cycles.
-                            let mut guard = RunningTask::new(&job.state);
-                            guard.claim(&mut rt);
-                            rt.state[id.index()] = TaskState::Running;
-                            let pending =
-                                std::mem::take(&mut rt.pending_wakes).min(rt.waiting_job_workers);
-                            drop(rt);
-                            fire_job_wakes(&job.state.1, pending);
 
-                            let skip_started = trace_now::<PROFILED>(job);
-                            let policy = job.plan.skip()[id.index()]
-                                .as_ref()
-                                .expect("CheckSkip only returned when policy exists");
-                            let ctx = job.context.for_task(id);
-                            let decision =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    policy.should_skip(&ctx)
-                                }));
-                            match decision {
-                                Ok(false) => {
-                                    let after_skip = flusher
-                                        .record::<PROFILED>(WorkerPhase::SkipCheck, skip_started);
-                                    rt = lock(&job.state.0);
-                                    if rt.aborted {
-                                        let unblocked = release_resources(&job.plan, &mut rt, id);
-                                        rt.state[id.index()] = TaskState::Pending;
-                                        guard.release(&mut rt);
-                                        let actions = finalize_locked(
-                                            has_external,
-                                            &mut rt,
-                                            unblocked,
-                                            self_claims_for(job.compute.as_deref()),
-                                        );
-                                        drop(rt);
-                                        execute_finalize_actions(
-                                            job,
-                                            actions,
-                                            &release_defaults,
-                                            &release_named,
-                                            &mut garbage,
-                                        );
-                                        continue 'work;
-                                    }
-                                    if !has_external || !job.plan.tasks()[id.index()].is_external()
-                                    {
-                                        rt.max_concurrency = rt.max_concurrency.max(rt.running);
-                                    }
-                                    let continuation = rt.continuations[id.index()].take();
-                                    break (id, guard, continuation, 0, after_skip);
-                                }
-                                Ok(true) => {
-                                    let produced = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| policy.defaults(&ctx)),
-                                    );
-                                    let write_res = produced.map(|values| {
-                                        validate_and_write_outputs(
-                                            &job.plan,
-                                            &job.outputs,
-                                            id,
-                                            values,
-                                        )
-                                    });
-                                    let actions = {
-                                        let mut rt = lock(&job.state.0);
-                                        let unblocked = release_resources(&job.plan, &mut rt, id);
-                                        collect_consumed_releases(
-                                            &job.plan,
-                                            &mut rt,
-                                            id,
-                                            &mut release_defaults,
-                                            &mut release_named,
-                                        );
-                                        let mut ready_pushes = unblocked;
-                                        match write_res {
-                                            Ok(Ok(released)) => {
-                                                rt.released_outputs += released;
-                                                rt.state[id.index()] = TaskState::Done;
-                                                rt.completed.push(id);
-                                                rt.skipped_nodes.push(id);
-                                                ready_pushes +=
-                                                    push_successors(&job.plan, &mut rt, id);
-                                            }
-                                            Ok(Err(err)) => {
-                                                handle_failure(
-                                                    &job.plan,
-                                                    &mut rt,
-                                                    id,
-                                                    job.plan.tasks()[id.index()].name(),
-                                                    err,
-                                                    job.options.failure_policy,
-                                                );
-                                            }
-                                            Err(_) => {
-                                                handle_failure(
-                                                    &job.plan,
-                                                    &mut rt,
-                                                    id,
-                                                    job.plan.tasks()[id.index()].name(),
-                                                    TaskError::new("skip default_outputs panicked"),
-                                                    job.options.failure_policy,
-                                                );
-                                            }
-                                        }
-                                        guard.release(&mut rt);
-                                        finalize_locked(
-                                            has_external,
-                                            &mut rt,
-                                            ready_pushes,
-                                            self_claims_for(job.compute.as_deref()),
-                                        )
-                                    };
-                                    execute_finalize_actions(
-                                        job,
-                                        actions,
-                                        &release_defaults,
-                                        &release_named,
-                                        &mut garbage,
-                                    );
-                                    flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
-                                    continue 'work;
-                                }
-                                Err(_) => {
-                                    let actions = {
-                                        let mut rt = lock(&job.state.0);
-                                        let unblocked = release_resources(&job.plan, &mut rt, id);
-                                        collect_consumed_releases(
-                                            &job.plan,
-                                            &mut rt,
-                                            id,
-                                            &mut release_defaults,
-                                            &mut release_named,
-                                        );
-                                        handle_failure(
-                                            &job.plan,
-                                            &mut rt,
-                                            id,
-                                            job.plan.tasks()[id.index()].name(),
-                                            TaskError::new("skip predicate panicked"),
-                                            job.options.failure_policy,
-                                        );
-                                        guard.release(&mut rt);
-                                        finalize_locked(
-                                            has_external,
-                                            &mut rt,
-                                            unblocked,
-                                            self_claims_for(job.compute.as_deref()),
-                                        )
-                                    };
-                                    execute_finalize_actions(
-                                        job,
-                                        actions,
-                                        &release_defaults,
-                                        &release_named,
-                                        &mut garbage,
-                                    );
-                                    flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
-                                    continue 'work;
-                                }
-                            }
-                        }
-                        None => {
-                            after_lock =
-                                flusher.record::<PROFILED>(WorkerPhase::ReadyScan, ready_started);
-                        }
+            if rt.aborted && rt.running == 0 {
+                let actions = finalize_job_locked(job, shared, has_external, &mut rt, 0, 0);
+                drop(rt);
+                let finish = actions.finish;
+                execute_finalize_actions(
+                    job,
+                    shared,
+                    actions,
+                    &release_defaults,
+                    &release_named,
+                    &mut garbage,
+                );
+                return finish;
+            }
+            if job.cancel.load(Ordering::Acquire) {
+                return false;
+            }
+
+            if !rt.aborted {
+                // Strictly higher-ranked job preemption (`pool_top > current_prio`).
+                if let Some(local_prio) = highest_ready(&rt) {
+                    let pool_top = shared.top_score.load(Ordering::Acquire);
+                    if pool_top > pack_score(job.tier, local_prio as u8) {
+                        return false;
                     }
                 }
-                if rt.running == 0 && (!has_external || rt.awaiting_external == 0) {
-                    return;
-                }
-                if !rt.aborted
-                    && job
-                        .compute
-                        .as_deref()
-                        .is_some_and(ComputeExecutor::has_available_work)
-                {
-                    drop(rt);
-                    continue 'work;
-                }
+                let ready_started = if PROFILED && job.options.collect_worker_trace {
+                    Some(after_lock.unwrap_or_else(Instant::now))
+                } else {
+                    None
+                };
+                let taken = take_ready(&job.plan, &mut rt, job.options.order_shim, has_skip);
+                let (wakes, _) = sync_job_in_pool(job, shared, &mut rt, 0, 1, false);
+                match taken {
+                    Some(TakeResult::Ready(id)) => {
+                        after_lock = flusher.record::<PROFILED>(WorkerPhase::Claim, ready_started);
+                        let mut guard = RunningTask::new(job, shared);
+                        guard.claim(&mut rt);
+                        if !has_external || !job.plan.tasks()[id.index()].is_external() {
+                            rt.max_concurrency = rt.max_concurrency.max(rt.running);
+                        }
+                        rt.state[id.index()] = TaskState::Running;
+                        let continuation = rt.continuations[id.index()].take();
+                        drop(rt);
+                        fire_pool_wakes(&shared.cv, wakes);
+                        (id, guard, continuation, after_lock)
+                    }
+                    Some(TakeResult::CheckSkip(id)) => {
+                        let mut guard = RunningTask::new(job, shared);
+                        guard.claim(&mut rt);
+                        rt.state[id.index()] = TaskState::Running;
+                        drop(rt);
+                        fire_pool_wakes(&shared.cv, wakes);
 
-                // Pure-CPU fast path: skip external deadline inspection completely.
-                if has_external && !rt.aborted && rt.awaiting_external > 0 {
-                    if let Some(deadline) = peek_earliest_deadline(&mut rt) {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            let (to_cancel, unblocked) = expire_external_deadlines::<PROFILED>(
-                                job,
-                                &mut rt,
-                                now,
-                                &mut release_defaults,
-                                &mut release_named,
-                            );
-                            let mut actions = finalize_locked(
-                                true,
-                                &mut rt,
-                                unblocked,
-                                self_claims_for(job.compute.as_deref()),
-                            );
-                            actions.to_cancel = to_cancel;
+                        let skip_started = trace_now::<PROFILED>(job);
+                        let policy = job.plan.skip()[id.index()]
+                            .as_ref()
+                            .expect("CheckSkip only returned when policy exists");
+                        let ctx = job.context.for_task(id);
+                        let decision =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                policy.should_skip(&ctx)
+                            }));
+                        match decision {
+                            Ok(false) => {
+                                let after_skip = flusher
+                                    .record::<PROFILED>(WorkerPhase::SkipCheck, skip_started);
+                                rt = lock(&job.state);
+                                if rt.aborted {
+                                    let unblocked = release_resources(&job.plan, &mut rt, id);
+                                    rt.state[id.index()] = TaskState::Pending;
+                                    guard.release(&mut rt);
+                                    let actions = finalize_job_locked(
+                                        job,
+                                        shared,
+                                        has_external,
+                                        &mut rt,
+                                        unblocked,
+                                        self_claims_for(job.compute.as_deref()),
+                                    );
+                                    drop(rt);
+                                    let finish = actions.finish;
+                                    execute_finalize_actions(
+                                        job,
+                                        shared,
+                                        actions,
+                                        &release_defaults,
+                                        &release_named,
+                                        &mut garbage,
+                                    );
+                                    if finish {
+                                        return true;
+                                    }
+                                    continue 'work;
+                                }
+                                if !has_external || !job.plan.tasks()[id.index()].is_external() {
+                                    rt.max_concurrency = rt.max_concurrency.max(rt.running);
+                                }
+                                let continuation = rt.continuations[id.index()].take();
+                                (id, guard, continuation, after_skip)
+                            }
+                            Ok(true) => {
+                                let produced =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        policy.defaults(&ctx)
+                                    }));
+                                let write_res = produced.map(|values| {
+                                    validate_and_write_outputs(&job.plan, &job.outputs, id, values)
+                                });
+                                let actions = {
+                                    let mut rt = lock(&job.state);
+                                    let unblocked = release_resources(&job.plan, &mut rt, id);
+                                    collect_consumed_releases(
+                                        &job.plan,
+                                        &mut rt,
+                                        id,
+                                        &mut release_defaults,
+                                        &mut release_named,
+                                    );
+                                    let mut ready_pushes = unblocked;
+                                    match write_res {
+                                        Ok(Ok(released)) => {
+                                            rt.released_outputs += released;
+                                            rt.state[id.index()] = TaskState::Done;
+                                            rt.completed.push(id);
+                                            rt.skipped_nodes.push(id);
+                                            release_orphan_produced_outputs(
+                                                &job.plan,
+                                                &mut rt,
+                                                id,
+                                                &mut release_defaults,
+                                                &mut release_named,
+                                            );
+                                            ready_pushes += push_successors(&job.plan, &mut rt, id);
+                                        }
+                                        Ok(Err(err)) => {
+                                            handle_failure(
+                                                job,
+                                                &job.plan,
+                                                &mut rt,
+                                                id,
+                                                job.plan.tasks()[id.index()].name(),
+                                                err,
+                                                job.options.failure_policy,
+                                                &mut release_defaults,
+                                                &mut release_named,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            handle_failure(
+                                                job,
+                                                &job.plan,
+                                                &mut rt,
+                                                id,
+                                                job.plan.tasks()[id.index()].name(),
+                                                TaskError::new("skip default_outputs panicked"),
+                                                job.options.failure_policy,
+                                                &mut release_defaults,
+                                                &mut release_named,
+                                            );
+                                        }
+                                    }
+                                    guard.release(&mut rt);
+                                    finalize_job_locked(
+                                        job,
+                                        shared,
+                                        has_external,
+                                        &mut rt,
+                                        ready_pushes,
+                                        self_claims_for(job.compute.as_deref()),
+                                    )
+                                };
+                                let finish = actions.finish;
+                                execute_finalize_actions(
+                                    job,
+                                    shared,
+                                    actions,
+                                    &release_defaults,
+                                    &release_named,
+                                    &mut garbage,
+                                );
+                                flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
+                                if finish {
+                                    return true;
+                                }
+                                continue 'work;
+                            }
+                            Err(_) => {
+                                let actions = {
+                                    let mut rt = lock(&job.state);
+                                    let unblocked = release_resources(&job.plan, &mut rt, id);
+                                    collect_consumed_releases(
+                                        &job.plan,
+                                        &mut rt,
+                                        id,
+                                        &mut release_defaults,
+                                        &mut release_named,
+                                    );
+                                    handle_failure(
+                                        job,
+                                        &job.plan,
+                                        &mut rt,
+                                        id,
+                                        job.plan.tasks()[id.index()].name(),
+                                        TaskError::new("skip predicate panicked"),
+                                        job.options.failure_policy,
+                                        &mut release_defaults,
+                                        &mut release_named,
+                                    );
+                                    guard.release(&mut rt);
+                                    finalize_job_locked(
+                                        job,
+                                        shared,
+                                        has_external,
+                                        &mut rt,
+                                        unblocked,
+                                        self_claims_for(job.compute.as_deref()),
+                                    )
+                                };
+                                let finish = actions.finish;
+                                execute_finalize_actions(
+                                    job,
+                                    shared,
+                                    actions,
+                                    &release_defaults,
+                                    &release_named,
+                                    &mut garbage,
+                                );
+                                flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
+                                if finish {
+                                    return true;
+                                }
+                                continue 'work;
+                            }
+                        }
+                    }
+                    None => {
+                        flusher.record::<PROFILED>(WorkerPhase::ReadyScan, ready_started);
+                        if rt.running == 0 && (!has_external || rt.awaiting_external == 0) {
+                            let actions =
+                                finalize_job_locked(job, shared, has_external, &mut rt, 0, 0);
                             drop(rt);
+                            let finish = actions.finish;
                             execute_finalize_actions(
                                 job,
+                                shared,
                                 actions,
                                 &release_defaults,
                                 &release_named,
                                 &mut garbage,
                             );
-                            continue 'work;
+                            return finish;
                         }
-                        let wait_started = after_lock.or_else(|| trace_now::<PROFILED>(job));
-                        rt.waiting_job_workers += 1;
-                        let (guard, _) = job
-                            .state
-                            .1
-                            .wait_timeout(rt, deadline - now)
-                            .unwrap_or_else(recover_poisoned);
-                        rt = guard;
-                        rt.waiting_job_workers = rt.waiting_job_workers.saturating_sub(1);
-                        let wake_ts =
-                            flusher.record::<PROFILED>(WorkerPhase::JobWait, wait_started);
-                        wake_started = wake_ts;
-                        after_lock = wake_ts;
-                        continue;
+                        drop(rt);
+                        fire_pool_wakes(&shared.cv, wakes);
+                        return false;
                     }
                 }
-
-                let wait_started = after_lock.or_else(|| trace_now::<PROFILED>(job));
-                rt.waiting_job_workers += 1;
-                let guard = job.state.1.wait(rt).unwrap_or_else(recover_poisoned);
-                rt = guard;
-                rt.waiting_job_workers = rt.waiting_job_workers.saturating_sub(1);
-                let wake_ts = flusher.record::<PROFILED>(WorkerPhase::JobWait, wait_started);
-                wake_started = wake_ts;
-                after_lock = wake_ts;
-                continue;
+            } else {
+                // `rt.aborted && rt.running > 0`: let other jobs use this worker.
+                return false;
             }
         };
 
-        if pending_break_wakes > 0 {
-            fire_job_wakes(&job.state.1, pending_break_wakes);
-        }
-
         if has_external && job.plan.tasks()[id.index()].is_external() {
-            submit_external_task::<PROFILED>(
+            let finish = submit_external_task::<PROFILED>(
                 worker,
                 job,
                 shared,
@@ -3415,6 +5079,9 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 &mut release_named,
                 &mut garbage,
             );
+            if finish {
+                return true;
+            }
             continue 'work;
         }
 
@@ -3474,7 +5141,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         } else {
             None
         };
-        let mut rt = lock(&job.state.0);
+        let mut rt = lock(&job.state);
         flusher.record::<PROFILED>(WorkerPhase::LockWait, lock_started);
         push_task_timing::<PROFILED>(&mut rt, worker, id, timing);
 
@@ -3493,16 +5160,26 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                         rt.released_outputs += released;
                         rt.state[id.index()] = TaskState::Done;
                         rt.completed.push(id);
+                        release_orphan_produced_outputs(
+                            &job.plan,
+                            &mut rt,
+                            id,
+                            &mut release_defaults,
+                            &mut release_named,
+                        );
                         unblocked + push_successors(&job.plan, &mut rt, id)
                     }
                     Err(err) => {
                         handle_failure(
+                            job,
                             &job.plan,
                             &mut rt,
                             id,
                             job.plan.tasks()[id.index()].name(),
                             err,
                             job.options.failure_policy,
+                            &mut release_defaults,
+                            &mut release_named,
                         );
                         unblocked
                     }
@@ -3529,7 +5206,14 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     id,
                     reason: PruneReason(reason.0),
                 });
-                propagate_skip(&job.plan, &mut rt, id, SkipReason::Pruned { task: id });
+                propagate_skip(
+                    &job.plan,
+                    &mut rt,
+                    id,
+                    SkipReason::Pruned { task: id },
+                    &mut release_defaults,
+                    &mut release_named,
+                );
                 unblocked
             }
             DoneOutcome::Failed(_) | DoneOutcome::Panicked => {
@@ -3546,19 +5230,24 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     &mut release_named,
                 );
                 handle_failure(
+                    job,
                     &job.plan,
                     &mut rt,
                     id,
                     job.plan.tasks()[id.index()].name(),
                     err,
                     job.options.failure_policy,
+                    &mut release_defaults,
+                    &mut release_named,
                 );
                 unblocked
             }
         };
 
         claimed.release(&mut rt);
-        let actions = finalize_locked(
+        let actions = finalize_job_locked(
+            job,
+            shared,
             has_external,
             &mut rt,
             ready_pushes,
@@ -3566,14 +5255,19 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         );
         drop(rt);
 
+        let finish = actions.finish;
         execute_finalize_actions(
             job,
+            shared,
             actions,
             &release_defaults,
             &release_named,
             &mut garbage,
         );
         flusher.record::<PROFILED>(WorkerPhase::Finalize, finalize_started);
+        if finish {
+            return true;
+        }
     }
 }
 
@@ -3586,13 +5280,17 @@ enum DoneOutcome {
 }
 
 #[cold]
+#[allow(clippy::too_many_arguments)]
 fn handle_failure(
+    job: &Job,
     plan: &CompiledPlan,
     rt: &mut Runtime,
     id: TaskId,
     name: &str,
     err: TaskError,
     policy: FailurePolicy,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
 ) {
     rt.state[id.index()] = TaskState::Failed;
     rt.failures.push(Failure {
@@ -3603,17 +5301,31 @@ fn handle_failure(
     });
     match policy {
         FailurePolicy::AbortRun => {
-            abort_locked(rt);
+            abort_locked(job, rt);
         }
         FailurePolicy::BranchSkip => {
-            propagate_skip(plan, rt, id, SkipReason::Failed { task: id });
+            propagate_skip(
+                plan,
+                rt,
+                id,
+                SkipReason::Failed { task: id },
+                release_defaults,
+                release_named,
+            );
         }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn propagate_skip(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId, reason: SkipReason) {
+fn propagate_skip(
+    plan: &CompiledPlan,
+    rt: &mut Runtime,
+    id: TaskId,
+    reason: SkipReason,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
+) {
     let mut stack: Vec<TaskId> = plan.dependents()[id.index()]
         .iter()
         .rev()
@@ -3625,6 +5337,10 @@ fn propagate_skip(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId, reason: Ski
         }
         rt.state[next.index()] = TaskState::Skipped;
         rt.skipped.push(SkippedTask { id: next, reason });
+        // Release dead-branch upstream outputs early. Producers still running
+        // or awaiting external will drop their orphaned output in
+        // `release_orphan_produced_outputs` upon finishing.
+        collect_consumed_releases_append(plan, rt, next, release_defaults, release_named);
         for &downstream in plan.dependents()[next.index()].iter().rev() {
             if rt.state[downstream.index()] == TaskState::Pending {
                 stack.push(downstream);
@@ -3678,21 +5394,41 @@ fn try_skip_serial(
                         rt.state[id.index()] = TaskState::Done;
                         rt.completed.push(id);
                         rt.skipped_nodes.push(id);
+                        release_orphan_produced_outputs(
+                            &job.plan,
+                            rt,
+                            id,
+                            release_defaults,
+                            release_named,
+                        );
                     }
                     Err(err) => {
                         let name = job.plan.tasks()[id.index()].name().to_string();
-                        handle_failure(&job.plan, rt, id, &name, err, job.options.failure_policy);
+                        handle_failure(
+                            job,
+                            &job.plan,
+                            rt,
+                            id,
+                            &name,
+                            err,
+                            job.options.failure_policy,
+                            release_defaults,
+                            release_named,
+                        );
                     }
                 },
                 Err(_) => {
                     let name = job.plan.tasks()[id.index()].name().to_string();
                     handle_failure(
+                        job,
                         &job.plan,
                         rt,
                         id,
                         &name,
                         TaskError::new("skip default_outputs panicked"),
                         job.options.failure_policy,
+                        release_defaults,
+                        release_named,
                     );
                 }
             }
@@ -3702,12 +5438,15 @@ fn try_skip_serial(
             collect_consumed_releases(&job.plan, rt, id, release_defaults, release_named);
             let name = job.plan.tasks()[id.index()].name().to_string();
             handle_failure(
+                job,
                 &job.plan,
                 rt,
                 id,
                 &name,
                 TaskError::new("skip predicate panicked"),
                 job.options.failure_policy,
+                release_defaults,
+                release_named,
             );
             true
         }
@@ -3816,6 +5555,7 @@ fn validate_and_write_outputs(
     Ok(released)
 }
 
+#[inline]
 fn collect_consumed_releases(
     plan: &CompiledPlan,
     rt: &mut Runtime,
@@ -3825,11 +5565,24 @@ fn collect_consumed_releases(
 ) {
     release_defaults.clear();
     release_named.clear();
+    collect_consumed_releases_append(plan, rt, id, release_defaults, release_named);
+}
+
+fn collect_consumed_releases_append(
+    plan: &CompiledPlan,
+    rt: &mut Runtime,
+    id: TaskId,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
+) {
     for &producer in &plan.dep_default()[id.index()] {
         let count = &mut rt.default_consumer_counts[producer.index()];
         if *count > 0 {
             *count -= 1;
-            if *count == 0 && !plan.default_retained()[producer.index()] {
+            if *count == 0
+                && !plan.default_retained()[producer.index()]
+                && rt.state[producer.index()] == TaskState::Done
+            {
                 release_defaults.push(producer);
             }
         }
@@ -3849,7 +5602,10 @@ fn collect_consumed_releases(
                 let count = &mut rt.default_consumer_counts[task.index()];
                 if *count > 0 {
                     *count -= 1;
-                    if *count == 0 && !plan.default_retained()[task.index()] {
+                    if *count == 0
+                        && !plan.default_retained()[task.index()]
+                        && rt.state[task.index()] == TaskState::Done
+                    {
                         release_defaults.push(task);
                     }
                 }
@@ -3865,11 +5621,55 @@ fn collect_consumed_releases(
             }
         }
     }
-    rt.released_outputs += release_defaults.len() + release_named.len();
+}
+
+/// If a producer's downstream consumers were already skipped while the producer
+/// was still running/awaiting external, drop its non-retained outputs right as
+/// it finishes rather than pinning them in `OutputStore` until job end.
+fn release_orphan_produced_outputs(
+    plan: &CompiledPlan,
+    rt: &mut Runtime,
+    id: TaskId,
+    release_defaults: &mut Vec<TaskId>,
+    release_named: &mut Vec<usize>,
+) {
+    if !plan.has_dependents()[id.index()] {
+        return;
+    }
+    let idx = id.index();
+    if plan.default_consumer_counts()[idx] > 0
+        && rt.default_consumer_counts[idx] == 0
+        && !plan.default_retained()[idx]
+    {
+        release_defaults.push(id);
+    }
+    let layout = plan.layout();
+    for name in &plan.declared_outputs()[idx] {
+        if let Some(OutputSlot::Named(slot)) = layout.slot(id, name)
+            && plan.named_consumer_counts()[slot] > 0
+            && rt.named_consumer_counts[slot] == 0
+            && !plan.named_retained()[slot]
+        {
+            release_named.push(slot);
+        }
+    }
+    for &output_id in &plan.id_output_ids()[idx] {
+        match layout.slot_for_id(output_id) {
+            Some(OutputSlot::Named(slot))
+                if plan.named_consumer_counts()[slot] > 0
+                    && rt.named_consumer_counts[slot] == 0
+                    && !plan.named_retained()[slot] =>
+            {
+                release_named.push(slot);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn drop_released_outputs(
     outputs: &RwLock<OutputStore>,
+    released_outputs_dropped: &AtomicUsize,
     release_defaults: &[TaskId],
     release_named: &[usize],
     garbage: &mut Vec<TaskOutput>,
@@ -3890,6 +5690,9 @@ fn drop_released_outputs(
                 garbage.push(val);
             }
         }
+    }
+    if !garbage.is_empty() {
+        released_outputs_dropped.fetch_add(garbage.len(), Ordering::Relaxed);
     }
     garbage.clear();
 }
@@ -4022,7 +5825,7 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default wait timeout for `run_compiled*`.
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Polling granularity while waiting on `job.done` or leases.
+/// Polling granularity while waiting on `job.done`, admission, or leases.
 const POLL_SLICE: Duration = Duration::from_millis(5);
 
 #[cold]
@@ -4034,7 +5837,7 @@ fn recover_poisoned<T>(poisoned: std::sync::PoisonError<T>) -> T {
 #[cold]
 #[inline(never)]
 fn perturb_order_delay(job: &Job, shim: OrderShim) {
-    let bits = mix64(shim.seed ^ (job.state.0.lock().map(|rt| rt.order_counter).unwrap_or(0)));
+    let bits = mix64(shim.seed ^ (job.state.lock().map(|rt| rt.order_counter).unwrap_or(0)));
     if shim.delay_mask & bits != 0 {
         std::thread::yield_now();
         std::thread::yield_now();

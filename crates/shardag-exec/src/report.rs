@@ -478,11 +478,17 @@ pub enum RunError {
     WorkerDied {
         live: usize,
     },
-    /// A previous timed-out/aborted job still has workers holding a lease.
-    /// Callers must wait for the previous job to drain before reusing the runner
-    /// so its environment cannot run concurrently with a new run.
+    /// A previous timed-out/aborted job still has workers holding a lease, or
+    /// the runner's admission queue is full / sealed.
     Busy {
         active_workers: usize,
+    },
+    /// A job requested an admission resource that is not configured (capacity
+    /// `0`) or exceeds the runner's total capacity.
+    ResourceQuotaExceeded {
+        resource: String,
+        requested: u64,
+        capacity: u64,
     },
 }
 
@@ -507,7 +513,15 @@ impl std::fmt::Display for RunError {
             ),
             RunError::Busy { active_workers } => write!(
                 f,
-                "previous job still has {active_workers} active worker lease(s); wait for it to drain"
+                "runner busy ({active_workers} active job/worker lease(s)); retry later or increase admission limits"
+            ),
+            RunError::ResourceQuotaExceeded {
+                resource,
+                requested,
+                capacity,
+            } => write!(
+                f,
+                "admission resource '{resource}' request ({requested}) exceeds capacity ({capacity})"
             ),
         }
     }
@@ -524,7 +538,8 @@ impl RunError {
             RunError::Poisoned
             | RunError::TimedOut { .. }
             | RunError::WorkerDied { .. }
-            | RunError::Busy { .. } => None,
+            | RunError::Busy { .. }
+            | RunError::ResourceQuotaExceeded { .. } => None,
         }
     }
 }

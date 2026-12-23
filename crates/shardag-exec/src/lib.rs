@@ -22,6 +22,6 @@ pub use report::{
     WorkerPhase, WorkerSpan,
 };
 pub use runner::{
-    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WAIT_TIMEOUT, DagRunner, DagRunnerError, DagRunnerMode,
-    FailurePolicy, OrderShim, RunOptions,
+    AdmissionConfig, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WAIT_TIMEOUT, DagRunner, DagRunnerError,
+    DagRunnerMode, FailurePolicy, OrderShim, RunOptions,
 };
