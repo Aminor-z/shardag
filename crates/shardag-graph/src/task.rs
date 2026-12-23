@@ -1437,6 +1437,19 @@ impl TaskContext {
             })
     }
 
+    /// Read a dependency's default output using its strongly-typed [`Output`] handle.
+    #[inline]
+    pub fn get_output<T: Any + Send + Sync>(&self, output: Output<T>) -> Result<Arc<T>, TaskError> {
+        self.get::<T>(output.task())
+    }
+
+    /// Take a dependency's default output out of the store using its
+    /// strongly-typed [`Output`] handle (sole-consumer handoff).
+    #[inline]
+    pub fn take_output<T: Any + Send + Sync>(&self, output: Output<T>) -> Result<T, TaskError> {
+        self.take::<T>(output.task())
+    }
+
     /// Read a dependency's default output.
     #[inline]
     pub fn get<T: Any + Send + Sync>(&self, id: TaskId) -> Result<Arc<T>, TaskError> {

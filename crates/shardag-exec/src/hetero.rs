@@ -14,10 +14,11 @@
 //!    filtering, deterministic id-sorted completion batches, and bounded
 //!    consumer-pull backpressure.
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,21 @@ use shardag_graph::{
     DeviceClass, DynExternalJob, ExternalOp, ExternalPayload, OwnedReq, TaskError, TaskId,
     TaskOutputs,
 };
+
+/// Process-wide external request identifier counter shared across `DagRunner`
+/// instances and direct [`ThreadedExternalBackend::submit_fn`] / `call_fn`
+/// calls so submissions sharing one backend never collide on `request_id`.
+static NEXT_EXTERNAL_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn next_external_request_id() -> u64 {
+    let id = NEXT_EXTERNAL_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        NEXT_EXTERNAL_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    } else {
+        id
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Layer A: In-run external backend API (integrated with DagRunner)
@@ -455,6 +471,180 @@ impl ThreadedExternalBackend {
         let guard = lock(&self.state.0);
         guard.queued_count + guard.active_count
     }
+
+    /// Submit a one-shot closure directly to this backend outside of any DAG,
+    /// returning a handle to wait on or cancel the request.
+    ///
+    /// Intended for backends built with [`Self::for_closures`]. Reuses the
+    /// process-wide request-id counter shared with `DagRunner`, so direct calls
+    /// and DAG runs can safely share the same backend instance.
+    pub fn submit_fn<R, F>(
+        &self,
+        class: DeviceClass,
+        job: F,
+    ) -> Result<ExternalCallHandle<R>, TaskError>
+    where
+        R: Any + Send + Sync + 'static,
+        F: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        self.submit_fn_with_deadline(class, None, job)
+    }
+
+    /// Submit a one-shot closure directly and block until it completes.
+    pub fn call_fn<R, F>(&self, class: DeviceClass, job: F) -> Result<R, TaskError>
+    where
+        R: Any + Send + Sync + 'static,
+        F: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        self.submit_fn(class, job)?.wait()
+    }
+
+    /// Submit a one-shot closure directly and wait up to `timeout`, cancelling
+    /// the request if the deadline expires.
+    pub fn call_fn_timeout<R, F>(
+        &self,
+        class: DeviceClass,
+        timeout: Duration,
+        job: F,
+    ) -> Result<R, TaskError>
+    where
+        R: Any + Send + Sync + 'static,
+        F: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        let deadline = Instant::now().checked_add(timeout);
+        self.submit_fn_with_deadline(class, deadline, job)?
+            .wait_timeout(timeout)
+    }
+
+    fn submit_fn_with_deadline<R, F>(
+        &self,
+        class: DeviceClass,
+        deadline: Option<Instant>,
+        job: F,
+    ) -> Result<ExternalCallHandle<R>, TaskError>
+    where
+        R: Any + Send + Sync + 'static,
+        F: FnOnce() -> Result<R, TaskError> + Send + 'static,
+    {
+        let request_id = next_external_request_id();
+        let submission = ExternalSubmission {
+            request_id,
+            generation: 1,
+            task: TaskId::new(0),
+            class,
+            payload: Arc::new(DynExternalJob::new(move || {
+                job().map(shardag_graph::output)
+            })),
+            deadline,
+        };
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(Some(tx));
+        let sink = CompletionSink::new(move |result| {
+            let decoded = match result.outcome {
+                Ok(outputs) => decode_default_output::<R>(outputs),
+                Err(err) => Err(err),
+            };
+            if let Some(sender) = lock(&tx).take() {
+                let _ = sender.send(decoded);
+            }
+        });
+        self.submit(submission, sink)?;
+        Ok(ExternalCallHandle {
+            request_id,
+            state: Arc::clone(&self.state),
+            rx,
+        })
+    }
+}
+
+/// Handle returned by [`ThreadedExternalBackend::submit_fn`] for waiting on or
+/// cancelling a direct (non-DAG) closure submission.
+pub struct ExternalCallHandle<R> {
+    request_id: u64,
+    state: Arc<(Mutex<ThreadedExternalState>, Condvar)>,
+    rx: mpsc::Receiver<Result<R, TaskError>>,
+}
+
+impl<R> ExternalCallHandle<R> {
+    #[inline]
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Poll for completion without blocking.
+    pub fn try_recv(&self) -> Option<Result<R, TaskError>> {
+        match self.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(err_external_shutdown())),
+        }
+    }
+
+    /// Block until the request completes or the backend shuts down.
+    pub fn wait(self) -> Result<R, TaskError> {
+        self.rx
+            .recv()
+            .unwrap_or_else(|_| Err(err_external_shutdown()))
+    }
+
+    /// Wait up to `timeout` for completion; cancels the request on timeout.
+    pub fn wait_timeout(self, timeout: Duration) -> Result<R, TaskError> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.cancel();
+                Err(TaskError::new("external task timed out").with_code("external_timeout"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(err_external_shutdown()),
+        }
+    }
+
+    /// Request cooperative cancellation of this submission.
+    #[cold]
+    pub fn cancel(&self) {
+        cancel_threaded_request(&self.state, self.request_id);
+    }
+}
+
+fn decode_default_output<R: Any + Send + Sync + 'static>(
+    outputs: TaskOutputs,
+) -> Result<R, TaskError> {
+    let (default, _, _) = outputs.into_parts();
+    let Some(raw) = default else {
+        return Err(
+            TaskError::new("external closure backend completed without a default output")
+                .with_code("external_missing_output"),
+        );
+    };
+    let typed = raw.downcast::<R>().map_err(|_| {
+        TaskError::new(format!(
+            "external closure result type mismatch: expected {}",
+            std::any::type_name::<R>()
+        ))
+        .with_code("external_output_type_mismatch")
+    })?;
+    Arc::try_unwrap(typed).map_err(|_| {
+        TaskError::new("external closure result is unexpectedly shared")
+            .with_code("external_output_shared")
+    })
+}
+
+fn cancel_threaded_request(state: &(Mutex<ThreadedExternalState>, Condvar), request_id: u64) {
+    let mut guard = lock(&state.0);
+    if let Some(seq) = guard.live_ids.remove(&request_id)
+        && let Some(status) = guard.statuses.get_mut(&seq)
+    {
+        match *status {
+            ReqStatus::Queued => {
+                *status = ReqStatus::Cancelled;
+                guard.queued_count -= 1;
+            }
+            ReqStatus::Active => {
+                *status = ReqStatus::Cancelled;
+            }
+            ReqStatus::Cancelled => {}
+        }
+    }
 }
 
 fn threaded_external_worker<F>(state: Arc<(Mutex<ThreadedExternalState>, Condvar)>, handler: Arc<F>)
@@ -548,21 +738,7 @@ impl ExternalBackend for ThreadedExternalBackend {
 
     #[cold]
     fn cancel(&self, request_id: u64) {
-        let mut guard = lock(&self.state.0);
-        if let Some(seq) = guard.live_ids.remove(&request_id)
-            && let Some(status) = guard.statuses.get_mut(&seq)
-        {
-            match *status {
-                ReqStatus::Queued => {
-                    *status = ReqStatus::Cancelled;
-                    guard.queued_count -= 1;
-                }
-                ReqStatus::Active => {
-                    *status = ReqStatus::Cancelled;
-                }
-                ReqStatus::Cancelled => {}
-            }
-        }
+        cancel_threaded_request(&self.state, request_id);
     }
 
     #[cold]

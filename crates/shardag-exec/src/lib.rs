@@ -13,9 +13,9 @@ pub use compute::{
 };
 pub use forkjoin::ForkJoin;
 pub use hetero::{
-    CompletionSink, ExternalBackend, ExternalQueue, ExternalResult, ExternalRouter,
-    ExternalSubmission, ManualExternalBackend, PipelinedBackend, PipelinedCompletion,
-    PipelinedRequest, ThreadedExternalBackend, ThreadedPipelinedBackend,
+    CompletionSink, ExternalBackend, ExternalCallHandle, ExternalQueue, ExternalResult,
+    ExternalRouter, ExternalSubmission, ManualExternalBackend, PipelinedBackend,
+    PipelinedCompletion, PipelinedRequest, ThreadedExternalBackend, ThreadedPipelinedBackend,
 };
 pub use report::{
     ExternalSpan, Failure, PrunedTask, RunError, RunReport, SkipReason, SkippedTask, TaskTiming,

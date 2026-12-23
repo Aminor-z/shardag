@@ -84,6 +84,7 @@ fn three_lane_timeline_renders_all_tracks_failure_style_and_escaped_xml() {
 
     let compute_spans = vec![
         ComputeSpan {
+            job_id: None,
             parent: Some(0),
             lane: 0,
             shard: 0,
@@ -92,6 +93,7 @@ fn three_lane_timeline_renders_all_tracks_failure_style_and_escaped_xml() {
             end: Duration::from_millis(5),
         },
         ComputeSpan {
+            job_id: None,
             parent: Some(0),
             lane: 0,
             shard: 1,
@@ -316,6 +318,7 @@ fn overlapping_external_and_compute_spans_expand_subrows() {
     ];
     let compute_spans = vec![
         ComputeSpan {
+            job_id: None,
             parent: Some(0),
             lane: 0,
             shard: 0,
@@ -324,6 +327,7 @@ fn overlapping_external_and_compute_spans_expand_subrows() {
             end: Duration::from_millis(10),
         },
         ComputeSpan {
+            job_id: None,
             parent: Some(0),
             lane: 1,
             shard: 1,
@@ -462,6 +466,7 @@ fn worker_compute_phase_avoids_duplicate_borrowed_rects() {
         end: Duration::from_millis(6),
     }];
     let compute_spans = vec![ComputeSpan {
+        job_id: None,
         parent: Some(0),
         lane: 0,
         shard: 0,
@@ -508,6 +513,7 @@ fn svg_hint_suffix_escapes_task_names_and_handles_large_mean_counts() {
     timeline.tasks[0].name = Some("map<T>&eval".to_string());
     let compute_spans = vec![
         ComputeSpan {
+            job_id: None,
             parent: Some(0),
             lane: 0,
             shard: 0,
@@ -516,6 +522,7 @@ fn svg_hint_suffix_escapes_task_names_and_handles_large_mean_counts() {
             end: Duration::from_millis(2),
         },
         ComputeSpan {
+            job_id: None,
             parent: Some(0),
             lane: 0,
             shard: 1,

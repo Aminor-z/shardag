@@ -464,7 +464,7 @@ fn dag_graph_owned_op_closure_pool_and_non_clone_take_output_owned() {
             &[],
             Some(Duration::from_secs(2)),
             move |ctx| {
-                let v = ctx.get::<UniqueHandle>(moved.task())?.0;
+                let v = ctx.get_output(moved)?.0;
                 let captured = UniqueHandle(v * 3);
                 Ok(move || {
                     let UniqueHandle(inner) = captured;
@@ -487,9 +487,31 @@ fn dag_graph_owned_op_closure_pool_and_non_clone_take_output_owned() {
         UniqueHandle(52)
     );
 
-    // Ensure `OwnedReq` and `DynExternalJob` are re-exported from prelude.
+    // Ensure `OwnedReq`, `DynExternalJob`, and `ExternalCallHandle` are re-exported from prelude.
     let _req: OwnedReq<UniqueHandle> = OwnedReq::new(UniqueHandle(1));
     let _job: DynExternalJob = DynExternalJob::new(|| Ok(output(1u32)));
+    let _handle_ty: Option<ExternalCallHandle<u32>> = None;
 
     router.shutdown();
+}
+
+#[test]
+fn task_context_take_output_moves_unique_handle() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Sole(u64);
+
+    let mut b = DagBuilder::new();
+    let src_id = b.add("src", |_| Ok(output(Sole(99))));
+    let src = Output::<Sole>::new(src_id);
+    let dst_id = b.add_with_deps("dst", &[src_id], move |ctx| {
+        let owned = ctx.take_output(src)?;
+        Ok(output(owned.0 + 1))
+    });
+    let dst = Output::<u64>::new(dst_id);
+    let compiled = CompiledDag::compile(&b.build().expect("build"));
+    let report = DagRunner::new(1)
+        .unwrap()
+        .run_compiled(&compiled)
+        .expect("run");
+    assert_eq!(report.get_output(dst).as_deref(), Some(&100u64));
 }

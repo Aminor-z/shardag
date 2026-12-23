@@ -188,3 +188,95 @@ fn reentrant_same_lane_dispatch_runs_inline_without_deadlock() {
     // sum_{outer=0..4} sum_{inner=0..3} (outer*10 + inner + 1) = 4*(6) + 3*(60) = 204
     assert_eq!(total.load(Ordering::Relaxed), 204);
 }
+
+#[test]
+fn zero_parts_is_noop_and_over_limit_parts_auto_chunk_with_barriers() {
+    let executor = Arc::new(ComputeExecutor::try_new(2).expect("compute executor"));
+    let ran = AtomicUsize::new(0);
+    executor.run(0, |_| {
+        ran.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+
+    let parts = 16_385usize;
+    let sum = AtomicUsize::new(0);
+    executor.run(parts, |i| {
+        sum.fetch_add(i, Ordering::Relaxed);
+    });
+    assert_eq!(sum.load(Ordering::Relaxed), parts * (parts - 1) / 2);
+
+    let stage0_done = AtomicUsize::new(0);
+    let stage1_saw_all = std::sync::atomic::AtomicBool::new(true);
+    executor.run_staged(parts, 2, |_, stage| {
+        if stage == 0 {
+            stage0_done.fetch_add(1, Ordering::Relaxed);
+        } else if stage0_done.load(Ordering::Acquire) != parts {
+            stage1_saw_all.store(false, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(stage0_done.load(Ordering::Relaxed), parts);
+    assert!(stage1_saw_all.load(Ordering::Relaxed));
+
+    // Re-entrant dispatch with `parts > POOL_MAX_SHARDS` also runs cleanly.
+    let inner_exec = Arc::clone(&executor);
+    let inner_hits = Arc::new(AtomicUsize::new(0));
+    let inner_hits_c = Arc::clone(&inner_hits);
+    executor.run(1, move |_| {
+        inner_exec.run(parts, |_| {
+            inner_hits_c.fetch_add(1, Ordering::Relaxed);
+        });
+    });
+    assert_eq!(inner_hits.load(Ordering::Relaxed), parts);
+}
+
+#[test]
+fn concurrent_profiled_jobs_isolate_compute_spans_by_job_id() {
+    use shardag_exec::{AdmissionConfig, DagRunner, DagRunnerMode, RunOptions};
+    use shardag_graph::{DagBuilder, output};
+    use shardag_plan::CompiledDag;
+
+    let compute = Arc::new(ComputeExecutor::try_new(2).expect("compute executor"));
+    compute.set_trace_enabled(true);
+    let runner = Arc::new(
+        DagRunner::with_config(2, DagRunnerMode::Profiled, AdmissionConfig::new(2)).unwrap(),
+    );
+    runner.attach_compute_executor(Arc::clone(&compute));
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let make_job = |shards: usize| {
+        let compute = Arc::clone(&compute);
+        let barrier = Arc::clone(&barrier);
+        let mut b = DagBuilder::new();
+        b.add("compute_task", move |_| {
+            barrier.wait();
+            compute.run(shards, |_| {
+                std::hint::spin_loop();
+            });
+            Ok(output(shards as u32))
+        });
+        Arc::new(CompiledDag::compile(&b.build().unwrap()))
+    };
+    let dag_a = make_job(3);
+    let dag_b = make_job(5);
+
+    let r1 = Arc::clone(&runner);
+    let t1 = std::thread::spawn(move || r1.run_compiled_with(&dag_a, RunOptions::profiled()));
+    let r2 = Arc::clone(&runner);
+    let t2 = std::thread::spawn(move || r2.run_compiled_with(&dag_b, RunOptions::profiled()));
+
+    let rep_a = t1.join().unwrap().unwrap();
+    let rep_b = t2.join().unwrap().unwrap();
+    assert_ne!(rep_a.job_id(), 0);
+    assert_ne!(rep_b.job_id(), 0);
+    assert_ne!(rep_a.job_id(), rep_b.job_id());
+
+    let spans_a = compute.take_trace_for_job(rep_a.job_id());
+    assert_eq!(spans_a.len(), 3);
+    assert!(spans_a.iter().all(|s| s.job_id == Some(rep_a.job_id())));
+
+    // Job B's spans must still remain intact after draining job A.
+    let spans_b = compute.take_trace_for_job(rep_b.job_id());
+    assert_eq!(spans_b.len(), 5);
+    assert!(spans_b.iter().all(|s| s.job_id == Some(rep_b.job_id())));
+    assert!(compute.take_trace().is_empty());
+}

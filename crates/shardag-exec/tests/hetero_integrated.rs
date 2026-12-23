@@ -1163,3 +1163,60 @@ fn run_report_take_owned_preserves_output_on_errors_for_non_clone() {
     );
     assert!(!report.contains_named(named_task, "buf"));
 }
+
+#[test]
+fn threaded_closure_backend_direct_submit_call_and_timeout_share_ids_with_runner() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct NonCloneOut(u64);
+
+    let backend = Arc::new(ThreadedExternalBackend::for_closures(2, 16).unwrap());
+    let handle = backend
+        .submit_fn(DeviceClass::DiskIo, || Ok(NonCloneOut(41)))
+        .expect("submit_fn");
+    assert_eq!(handle.wait().expect("wait"), NonCloneOut(41));
+
+    let direct = backend
+        .call_fn(DeviceClass::Gpu, || Ok(NonCloneOut(77)))
+        .expect("call_fn");
+    assert_eq!(direct, NonCloneOut(77));
+
+    let err = backend
+        .call_fn_timeout(DeviceClass::NetIo, Duration::from_millis(40), || {
+            thread::sleep(Duration::from_millis(300));
+            Ok(1u32)
+        })
+        .expect_err("timeout expected");
+    assert_eq!(err.code(), Some("external_timeout"));
+
+    // Sharing one backend between direct `call_fn` and `DagRunner` never collides on request_id.
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    runner.attach_external_backend(DeviceClass::DiskIo, Arc::clone(&backend) as _);
+    let mut b = DagBuilder::new();
+    b.add_external(
+        "dag_ext",
+        DeviceClass::DiskIo,
+        &[],
+        Arc::new(|_| {
+            Ok(ExternalSubmitRequest::closure(DeviceClass::DiskIo, || {
+                Ok(5u32)
+            }))
+        }),
+    );
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+    let r = Arc::clone(&runner);
+    let c = Arc::clone(&compiled);
+    let t = thread::spawn(move || r.run_compiled(&c));
+    let mut sum = 0u64;
+    for i in 0..20u64 {
+        sum += backend
+            .call_fn(DeviceClass::DiskIo, move || Ok(i))
+            .expect("direct call alongside runner");
+    }
+    let report = t.join().unwrap().expect("dag run alongside direct calls");
+    assert_eq!(
+        *report.get::<u32>(shardag_graph::TaskId::new(0)).unwrap(),
+        5u32
+    );
+    assert_eq!(sum, (0..20u64).sum::<u64>());
+    shardag_exec::ExternalBackend::shutdown(&*backend);
+}

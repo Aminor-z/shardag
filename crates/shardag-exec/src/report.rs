@@ -153,6 +153,7 @@ pub struct ExternalSpan {
 }
 
 pub struct RunReport {
+    pub(crate) job_id: u64,
     pub(crate) outputs: OutputStore,
     pub(crate) layout: Arc<OutputLayout>,
     pub timings: Vec<TaskTiming>,
@@ -203,6 +204,7 @@ impl RunReport {
     /// Construct an empty report (used for empty DAGs).
     pub fn empty() -> Self {
         RunReport {
+            job_id: 0,
             outputs: OutputStore::default(),
             layout: Arc::new(OutputLayout::new(0, 0)),
             timings: Vec::new(),
@@ -218,6 +220,14 @@ impl RunReport {
             elapsed: Duration::ZERO,
             critical_path: Vec::new(),
         }
+    }
+
+    /// Pool-unique identifier for the job that produced this report (`0` for
+    /// [`Self::empty`]). Pass to `ComputeExecutor::take_trace_for_job` when
+    /// profiling multiple concurrent jobs on one runner.
+    #[inline]
+    pub fn job_id(&self) -> u64 {
+        self.job_id
     }
 
     #[inline]

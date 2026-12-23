@@ -25,6 +25,7 @@ use shardag_plan::{CompiledDag, CompiledPlan};
 use crate::compute::{ComputeExecutor, HelpOutcome, TaskTraceGuard};
 use crate::hetero::{
     CompletionSink, ExternalBackend, ExternalResult, ExternalRouter, ExternalSubmission,
+    next_external_request_id,
 };
 use crate::report::{
     ExternalSpan, Failure, PrunedTask, RunError, RunReport, SkipReason, SkippedTask, TaskTiming,
@@ -258,20 +259,6 @@ impl RunOptions {
 
 #[repr(align(64))]
 struct Padded<T>(T);
-
-/// Process-wide external request identifier counter so multiple `DagRunner`
-/// instances sharing one `ExternalBackend` never collide on `request_id`.
-static NEXT_EXTERNAL_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
-
-#[inline]
-fn next_external_request_id() -> u64 {
-    let id = NEXT_EXTERNAL_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-    if id == 0 {
-        NEXT_EXTERNAL_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-    } else {
-        id
-    }
-}
 
 #[inline]
 fn pack_score(tier: u8, prio: u8) -> u32 {
@@ -3289,6 +3276,7 @@ fn collect_report<const PROFILED: bool>(
     let outputs = std::mem::take(&mut *job.outputs.write().unwrap_or_else(recover_poisoned));
     (
         Ok(RunReport {
+            job_id: job.job_id,
             outputs,
             layout: Arc::clone(job.plan.layout()),
             timings,
@@ -5107,7 +5095,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         };
         flusher.push::<PROFILED>(WorkerPhase::Dispatch, dispatch_started, pre_task_ts);
         let _trace = (PROFILED && job.options.collect_timings)
-            .then(|| TaskTraceGuard::enter(id.index(), job.start));
+            .then(|| TaskTraceGuard::enter_job(job.job_id, id.index(), job.start));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             job.plan.tasks()[id.index()].run_outcome_with_continuation(&ctx, continuation)
         }));

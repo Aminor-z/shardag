@@ -1485,6 +1485,7 @@ mod compute_trace_tests {
 
     fn span(parent: usize, shard: usize, start_ms: u64, end_ms: u64) -> ComputeSpan {
         ComputeSpan {
+            job_id: None,
             parent: Some(parent),
             lane: 0,
             shard,

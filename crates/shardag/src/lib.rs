@@ -58,11 +58,11 @@ pub use shardag_plan::{
 // Layer 3: shardag-exec
 pub use shardag_exec::{
     AdmissionConfig, CompiledGraph, CompletionSink, ComputeExecutor, ComputeSpan, DagRunner,
-    DagRunnerError, DagRunnerMode, ExternalBackend, ExternalQueue, ExternalResult, ExternalRouter,
-    ExternalSpan, ExternalSubmission, FailurePolicy, ForkJoin, GraphEnv, ManualExternalBackend,
-    OrderShim, PipelinedBackend, PipelinedCompletion, PipelinedRequest, RunError, RunOptions,
-    RunReport, TaskTiming, TaskTraceGuard, ThreadedExternalBackend, ThreadedPipelinedBackend,
-    WorkerPhase, WorkerSpan,
+    DagRunnerError, DagRunnerMode, ExternalBackend, ExternalCallHandle, ExternalQueue,
+    ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission, FailurePolicy, ForkJoin,
+    GraphEnv, ManualExternalBackend, OrderShim, PipelinedBackend, PipelinedCompletion,
+    PipelinedRequest, RunError, RunOptions, RunReport, TaskTiming, TaskTraceGuard,
+    ThreadedExternalBackend, ThreadedPipelinedBackend, WorkerPhase, WorkerSpan,
 };
 
 // Layer 4: shardag-viz (optional, default-enabled)

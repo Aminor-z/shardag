@@ -55,11 +55,16 @@ const DEATH_CHECK_EVERY: u32 = 256;
 
 /// One internal compute-shard interval, relative to the owning run start.
 ///
-/// `parent` is the opaque id of the scheduler task that called the executor. The
+/// `job_id` identifies the owning `DagRunner` job when recorded inside a
+/// profiled DAG run (`None` for standalone [`TaskTraceGuard::enter`]). `parent`
+/// is the opaque id of the scheduler task that called the executor. The
 /// caller's helping shard has `worker == None`; pool shards carry the physical
 /// compute worker index. Spans are recorded only while tracing is enabled.
+/// When a dispatch exceeds `POOL_MAX_SHARDS`, `shard` identifies the
+/// auto-chunked shard index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeSpan {
+    pub job_id: Option<u64>,
     pub parent: Option<usize>,
     pub lane: usize,
     pub shard: usize,
@@ -70,6 +75,7 @@ pub struct ComputeSpan {
 
 #[derive(Clone, Copy, Debug)]
 struct TraceContext {
+    job_id: Option<u64>,
     parent: Option<usize>,
     origin: Instant,
 }
@@ -92,8 +98,20 @@ impl TaskTraceGuard {
     /// The `origin` must match the scheduler's own task start so trace spans
     /// and task bars share one time axis.
     pub fn enter(parent: usize, origin: Instant) -> Self {
+        Self::enter_with_job(None, parent, origin)
+    }
+
+    /// Mark the current thread as dispatching shards for task `parent` within
+    /// `job_id`, allowing concurrent profiled runs to isolate their spans via
+    /// [`ComputeExecutor::take_trace_for_job`].
+    pub fn enter_job(job_id: u64, parent: usize, origin: Instant) -> Self {
+        Self::enter_with_job(Some(job_id), parent, origin)
+    }
+
+    fn enter_with_job(job_id: Option<u64>, parent: usize, origin: Instant) -> Self {
         let previous = TRACE_CONTEXT.with(|slot| {
             slot.replace(Some(TraceContext {
+                job_id,
                 parent: Some(parent),
                 origin,
             }))
@@ -117,6 +135,7 @@ fn current_trace_context() -> Option<TraceContext> {
 
 #[derive(Clone, Copy, Debug)]
 struct TraceJob {
+    job_id: Option<u64>,
     parent: Option<usize>,
     origin: Instant,
 }
@@ -740,6 +759,11 @@ impl ComputeExecutor {
         self.shared.trace_enabled.store(enabled, Ordering::Release);
     }
 
+    /// Drain and return all recorded [`ComputeSpan`]s across every job.
+    ///
+    /// For concurrent profiled runs on one `DagRunner`, prefer
+    /// [`Self::take_trace_for_job`] with `report.job_id()` so spans from
+    /// sibling jobs remain intact.
     pub fn take_trace(&self) -> Vec<ComputeSpan> {
         let mut out = Vec::new();
         for shard in &self.shared.trace_shards {
@@ -751,6 +775,28 @@ impl ComputeExecutor {
                     out.append(&mut *guard);
                 }
             }
+        }
+        out
+    }
+
+    /// Drain and return only the [`ComputeSpan`]s recorded for `job_id`,
+    /// leaving spans belonging to other concurrent jobs untouched.
+    pub fn take_trace_for_job(&self, job_id: u64) -> Vec<ComputeSpan> {
+        let mut out = Vec::new();
+        for shard in &self.shared.trace_shards {
+            let mut guard = pool_lock(shard);
+            if guard.is_empty() {
+                continue;
+            }
+            let mut kept = Vec::new();
+            for span in guard.drain(..) {
+                if span.job_id == Some(job_id) {
+                    out.push(span);
+                } else {
+                    kept.push(span);
+                }
+            }
+            *guard = kept;
         }
         out
     }
@@ -1021,6 +1067,27 @@ impl ComputeExecutor {
         self.run_on_staged(lane_index, parts, 1, move |shard, _stage| f(shard));
     }
 
+    #[cold]
+    #[inline(never)]
+    fn run_on_staged_chunked<F: Fn(usize, usize) + Sync>(
+        &self,
+        lane_index: usize,
+        parts: usize,
+        stages: usize,
+        f: F,
+    ) {
+        let chunk_size = parts.div_ceil(POOL_MAX_SHARDS);
+        let num_chunks = parts.div_ceil(chunk_size);
+        let f_ref = &f;
+        self.run_on_staged_inner(lane_index, num_chunks, stages, move |chunk, stage| {
+            let start = chunk * chunk_size;
+            let end = (start + chunk_size).min(parts);
+            for idx in start..end {
+                f_ref(idx, stage);
+            }
+        });
+    }
+
     fn run_on_staged<F: Fn(usize, usize) + Sync>(
         &self,
         lane_index: usize,
@@ -1028,14 +1095,9 @@ impl ComputeExecutor {
         stages: usize,
         f: F,
     ) {
-        assert!(
-            (1..=POOL_MAX_SHARDS).contains(&parts),
-            "ComputeExecutor parts {parts} must be within 1..={POOL_MAX_SHARDS}"
-        );
-        assert!(
-            (1..=POOL_MAX_STAGES).contains(&stages),
-            "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
-        );
+        if parts == 0 || stages == 0 {
+            return;
+        }
         // Re-entrant dispatch on the same lane from a caller or worker thread
         // would deadlock on `lane.run_lock`; run sequentially inline instead.
         if lane_is_active_on_thread(lane_index) {
@@ -1046,6 +1108,24 @@ impl ComputeExecutor {
             }
             return;
         }
+        assert!(
+            (1..=POOL_MAX_STAGES).contains(&stages),
+            "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
+        );
+        if parts > POOL_MAX_SHARDS {
+            self.run_on_staged_chunked(lane_index, parts, stages, f);
+            return;
+        }
+        self.run_on_staged_inner(lane_index, parts, stages, f);
+    }
+
+    fn run_on_staged_inner<F: Fn(usize, usize) + Sync>(
+        &self,
+        lane_index: usize,
+        parts: usize,
+        stages: usize,
+        f: F,
+    ) {
         let _preempt = PreemptGuard::enter(&self.shared);
         let _dispatch_depth = DispatchDepthGuard::enter(lane_index);
         let lane = &self.shared.lanes[lane_index];
@@ -1065,6 +1145,7 @@ impl ComputeExecutor {
             .then(current_trace_context)
             .flatten()
             .map(|context| TraceJob {
+                job_id: context.job_id,
                 parent: context.parent,
                 origin: context.origin,
             });
@@ -1229,6 +1310,7 @@ fn record_compute_span(
 ) {
     let end = trace.origin.elapsed();
     local_trace.push(ComputeSpan {
+        job_id: trace.job_id,
         parent: trace.parent,
         lane: lane_index,
         shard,
