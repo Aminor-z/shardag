@@ -960,9 +960,7 @@ impl OutputStore {
     #[inline]
     pub fn take(&mut self, slot: OutputSlot) -> Option<TaskOutput> {
         match slot {
-            OutputSlot::Default(task) => {
-                self.defaults.get_mut(task.index()).and_then(Option::take)
-            }
+            OutputSlot::Default(task) => self.defaults.get_mut(task.index()).and_then(Option::take),
             OutputSlot::Named(slot) => self.named.get_mut(slot).and_then(Option::take),
         }
     }
@@ -1101,9 +1099,10 @@ pub fn validate_and_record_outputs(
         match layout.slot_for_id(output_id) {
             Some(slot) => {
                 let (needed, retained) = match slot {
-                    OutputSlot::Default(t) => {
-                        (default_consumer_counts[t.index()], default_retained[t.index()])
-                    }
+                    OutputSlot::Default(t) => (
+                        default_consumer_counts[t.index()],
+                        default_retained[t.index()],
+                    ),
                     OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
                 };
                 if needed > 0 || leaf || retained {
@@ -1122,9 +1121,10 @@ pub fn validate_and_record_outputs(
                 continue;
             };
             let (needed, retained) = match slot {
-                OutputSlot::Default(t) => {
-                    (default_consumer_counts[t.index()], default_retained[t.index()])
-                }
+                OutputSlot::Default(t) => (
+                    default_consumer_counts[t.index()],
+                    default_retained[t.index()],
+                ),
                 OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
             };
             if needed > 0 || leaf || retained {
@@ -1336,7 +1336,10 @@ impl TaskContext {
             .downcast::<T>()
             .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
         Arc::try_unwrap(value).map_err(|_| {
-            TaskError::new(format!("{} still has other readers, cannot take ownership", label()))
+            TaskError::new(format!(
+                "{} still has other readers, cannot take ownership",
+                label()
+            ))
         })
     }
 

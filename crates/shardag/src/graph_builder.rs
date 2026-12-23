@@ -110,9 +110,7 @@ where
     /// in [`GraphEnv<I, E>`], returning the full [`RunReport`].
     #[inline]
     pub fn run_report_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, DagError> {
-        self.graph
-            .run_with_env(input, env)
-            .map_err(DagError::Run)
+        self.graph.run_with_env(input, env).map_err(DagError::Run)
     }
 }
 

@@ -148,7 +148,10 @@ fn ordered_run_writes_to_the_same_scope_are_allowed() {
 
     let dag = builder.build().unwrap();
     assert_eq!(dag.writes(first)[0].key(), "block:0");
-    assert_eq!(CompiledDag::compile(&dag).writes(second)[0].key(), "block:0");
+    assert_eq!(
+        CompiledDag::compile(&dag).writes(second)[0].key(),
+        "block:0"
+    );
 }
 
 #[test]
@@ -211,7 +214,10 @@ fn legacy_graphs_without_phases_keep_working() {
     assert_eq!(dag.task_phase(a), None);
     assert_eq!(dag.task_phase(b), None);
     assert!(!dag.phase_barriers());
-    assert_eq!(CompiledDag::compile(&dag).diagnostics().phase_counts, [0; 5]);
+    assert_eq!(
+        CompiledDag::compile(&dag).diagnostics().phase_counts,
+        [0; 5]
+    );
 }
 
 #[test]

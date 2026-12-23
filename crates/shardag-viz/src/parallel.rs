@@ -108,7 +108,9 @@ pub struct ExternalTraceStats {
 
 /// Decompose one [`ExternalSpan`] into `(queue_wait, device_service, wake_delay, total)`.
 #[inline]
-pub(crate) fn external_span_durations(span: &ExternalSpan) -> (Duration, Duration, Duration, Duration) {
+pub(crate) fn external_span_durations(
+    span: &ExternalSpan,
+) -> (Duration, Duration, Duration, Duration) {
     let (queue_wait, device_service) = match span.started_at {
         Some(started) => (
             started.saturating_sub(span.submitted_at),
@@ -1371,11 +1373,9 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
         .map(|timing| timing.id.index())
         .max()
         .unwrap_or(0);
-    let total_busy = timings
-        .iter()
-        .fold(Duration::ZERO, |total, timing| {
-            total.saturating_add(timing.duration)
-        });
+    let total_busy = timings.iter().fold(Duration::ZERO, |total, timing| {
+        total.saturating_add(timing.duration)
+    });
     let raw = if max_id > timings.len().saturating_mul(4) {
         critical_path_duration_sparse(timings, critical_path)
     } else {

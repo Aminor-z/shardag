@@ -13,10 +13,15 @@ fn compile_computes_levels_priorities_liveness_and_diagnostics() {
     let mut b = DagBuilder::new();
     b.set_auto_priority(true);
     let a = b.add_with_resources("A", &[], &["res_b", "res_a"], |_| Ok(output(1u32)));
-    let d = b.add("D", |_| Ok(TaskOutputs::new().with("keep", 2u32).with("drop", 3u32)));
-    let mid = b.add_with_output_deps("Mid", &[(a, DEFAULT_OUTPUT), (d, "keep")], &["res_a"], |_| {
-        Ok(output(4u32))
+    let d = b.add("D", |_| {
+        Ok(TaskOutputs::new().with("keep", 2u32).with("drop", 3u32))
     });
+    let mid = b.add_with_output_deps(
+        "Mid",
+        &[(a, DEFAULT_OUTPUT), (d, "keep")],
+        &["res_a"],
+        |_| Ok(output(4u32)),
+    );
     let leaf = b.add_with_deps("Leaf", &[mid], |_| Ok(output(5u32)));
     b.retain_output(d, "drop");
     b.set_priority(leaf, 99);
@@ -80,7 +85,9 @@ fn compile_tracks_heterogeneous_external_nodes() {
             Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32)))
         })
         .unwrap();
-    let _apply = reg.register_with_deps("apply", &[gpu], |_| Ok(output(2u32))).unwrap();
+    let _apply = reg
+        .register_with_deps("apply", &[gpu], |_| Ok(output(2u32)))
+        .unwrap();
 
     let compiled = compile_registry(reg).unwrap();
     assert!(compiled.has_external());
@@ -132,8 +139,14 @@ fn dynamic_graphs_enforce_boundary_cache_conflict_quota_and_generations() {
     let ka = GraphKey::new("mod/a");
 
     // Register out of order; quota=1 must activate `mod/a` before `mod/z`.
-    assert_eq!(dyn_graphs.register(kz.clone(), Arc::clone(&g1), 1).unwrap(), None);
-    assert_eq!(dyn_graphs.register(ka.clone(), Arc::clone(&g2), 1).unwrap(), None);
+    assert_eq!(
+        dyn_graphs.register(kz.clone(), Arc::clone(&g1), 1).unwrap(),
+        None
+    );
+    assert_eq!(
+        dyn_graphs.register(ka.clone(), Arc::clone(&g2), 1).unwrap(),
+        None
+    );
     assert_eq!(dyn_graphs.pending_count(), 2);
 
     // Pending duplicate key conflicts.
@@ -156,7 +169,10 @@ fn dynamic_graphs_enforce_boundary_cache_conflict_quota_and_generations() {
     assert!(Arc::ptr_eq(dyn_graphs.get(ha).unwrap(), &g2));
 
     // Cache hit returns the exact handle; mismatched template errors.
-    assert_eq!(dyn_graphs.register(ka.clone(), Arc::clone(&g2), 1).unwrap(), Some(ha));
+    assert_eq!(
+        dyn_graphs.register(ka.clone(), Arc::clone(&g2), 1).unwrap(),
+        Some(ha)
+    );
     assert_eq!(
         dyn_graphs.register(ka.clone(), Arc::clone(&g1), 1),
         Err(DynamicError::KeyConflict { key: ka.clone() })
@@ -189,12 +205,18 @@ fn dynamic_graphs_enforce_boundary_cache_conflict_quota_and_generations() {
     assert_eq!(dyn_graphs.live_count(), 1);
 
     // Re-registering under freed slot bumps generation.
-    assert_eq!(dyn_graphs.register(ka.clone(), Arc::clone(&g2), 2).unwrap(), None);
+    assert_eq!(
+        dyn_graphs.register(ka.clone(), Arc::clone(&g2), 2).unwrap(),
+        None
+    );
     let act3 = dyn_graphs.activate_due();
     let ha2 = act3[0].1;
     assert_eq!(ha2.id(), ha.id());
     assert_ne!(ha2.generation(), ha.generation());
-    assert!(matches!(dyn_graphs.get(ha), Err(DynamicError::GraphClosed { .. })));
+    assert!(matches!(
+        dyn_graphs.get(ha),
+        Err(DynamicError::GraphClosed { .. })
+    ));
     assert!(Arc::ptr_eq(dyn_graphs.get(ha2).unwrap(), &g2));
 }
 
@@ -216,9 +238,15 @@ fn from_dag_owned_matches_compile_and_exposes_precomputed_metadata() {
     assert_eq!(owned.resource_names(), borrowed.resource_names());
     assert_eq!(owned.task_resources(a), borrowed.task_resources(a));
     assert_eq!(owned.plan().priorities(), borrowed.plan().priorities());
-    assert_eq!(owned.plan().priorities_arc().as_slice(), borrowed.plan().priorities());
+    assert_eq!(
+        owned.plan().priorities_arc().as_slice(),
+        borrowed.plan().priorities()
+    );
     assert_eq!(owned.plan().event_emits(), borrowed.plan().event_emits());
-    assert_eq!(owned.plan().event_emits_arc().as_slice(), borrowed.plan().event_emits());
+    assert_eq!(
+        owned.plan().event_emits_arc().as_slice(),
+        borrowed.plan().event_emits()
+    );
     assert_eq!(owned.plan().initial_indegree(), &[0, 1]);
     assert!(owned.plan().has_events());
     assert!(owned.plan().has_skip_policies());
@@ -232,10 +260,14 @@ fn dynamic_graphs_respect_activation_step_and_key_order_with_quota() {
 
     let mut dg = DynamicGraphs::new(4, 1).unwrap();
     dg.begin_step(1);
-    dg.register(GraphKey::new("step1/b"), Arc::clone(&g), 1).unwrap();
-    dg.register(GraphKey::new("step2/a"), Arc::clone(&g), 2).unwrap();
-    dg.register(GraphKey::new("step1/a"), Arc::clone(&g), 1).unwrap();
-    dg.register(GraphKey::new("step0/z"), Arc::clone(&g), 0).unwrap();
+    dg.register(GraphKey::new("step1/b"), Arc::clone(&g), 1)
+        .unwrap();
+    dg.register(GraphKey::new("step2/a"), Arc::clone(&g), 2)
+        .unwrap();
+    dg.register(GraphKey::new("step1/a"), Arc::clone(&g), 1)
+        .unwrap();
+    dg.register(GraphKey::new("step0/z"), Arc::clone(&g), 0)
+        .unwrap();
 
     // Due at step 1: step0/z, step1/a, step1/b; quota=1 activates step0/z, defers 2.
     let act1 = dg.activate_due();

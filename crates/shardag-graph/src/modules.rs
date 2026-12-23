@@ -128,8 +128,14 @@ impl ModuleRegistry<'_> {
         B: FnOnce(TaskRegistration) -> F,
         F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
     {
-        self.registry
-            .register_external_id_task(&self.key(name), class, inputs, outputs, locks, build)
+        self.registry.register_external_id_task(
+            &self.key(name),
+            class,
+            inputs,
+            outputs,
+            locks,
+            build,
+        )
     }
 
     pub fn tag_task(&mut self, task: TaskId, tags: &[&str]) {

@@ -946,9 +946,7 @@ fn resume_lane_panic(lane: &Lane) {
 #[cold]
 #[inline(never)]
 fn panic_worker_died(worker: usize, parts: usize) -> ! {
-    panic!(
-        "ComputeExecutor 并行池 worker {worker} 已退出，无法完成本次任务（parts={parts}）"
-    );
+    panic!("ComputeExecutor 并行池 worker {worker} 已退出，无法完成本次任务（parts={parts}）");
 }
 
 #[cold]

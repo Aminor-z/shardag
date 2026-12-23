@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use shardag_exec::{ComputeSpan, DagRunner, ExternalSpan, RunOptions, TaskTiming, WorkerPhase, WorkerSpan};
+use shardag_exec::{
+    ComputeSpan, DagRunner, ExternalSpan, RunOptions, TaskTiming, WorkerPhase, WorkerSpan,
+};
 use shardag_graph::{DagBuilder, DeviceClass, TaskId, output};
 use shardag_plan::CompiledDag;
 use shardag_viz::{DagParallelStats, DagTimeline, SvgOptions, render_run_svg, render_timeline_svg};
@@ -168,9 +170,9 @@ fn external_trace_stats_aggregates_queue_service_wake_and_outcomes() {
             task: TaskId::new(2),
             class: DeviceClass::DiskIo,
             submitted_at: Duration::from_millis(1),
-            started_at: None,                        // queue = 0ms
-            completed_at: Duration::from_millis(6),  // service = 5ms
-            woken_at: Duration::from_millis(8),      // wake = 2ms, total = 7ms
+            started_at: None,                       // queue = 0ms
+            completed_at: Duration::from_millis(6), // service = 5ms
+            woken_at: Duration::from_millis(8),     // wake = 2ms, total = 7ms
             succeeded: true,
         },
     ];
@@ -249,10 +251,16 @@ fn shortcut_edge_on_critical_path_is_not_highlighted_red() {
         .with_all_dependencies(true);
 
     let svg = render_timeline_svg(&timeline, &options);
-    assert!(svg.contains(r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>a → b</title>"#));
-    assert!(svg.contains(r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>b → c</title>"#));
+    assert!(svg.contains(
+        r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>a → b</title>"#
+    ));
+    assert!(svg.contains(
+        r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>b → c</title>"#
+    ));
     assert!(svg.contains(r#"class="dep" marker-end="url(#dep-arrow)"><title>a → c</title>"#));
-    assert!(!svg.contains(r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>a → c</title>"#));
+    assert!(!svg.contains(
+        r#"class="dep-critical" marker-end="url(#dep-arrow-critical)"><title>a → c</title>"#
+    ));
 }
 
 #[test]
@@ -397,7 +405,10 @@ fn worker_phase_totals_wrap_and_hide_zero_phases() {
         .nth(1)
         .expect("summary section");
     let text_lines = after_section.matches("<text ").count();
-    assert!(text_lines >= 3, "expected wrapped worker phase lines, got {text_lines}");
+    assert!(
+        text_lines >= 3,
+        "expected wrapped worker phase lines, got {text_lines}"
+    );
 }
 
 #[test]
@@ -428,8 +439,8 @@ fn from_run_and_render_run_svg_emit_utilization_summary() {
     assert_eq!(opts.dependencies, vec![(a, b)]);
     assert!(!opts.critical_path_ids.is_empty());
 
-    let svg = render_run_svg(&report, &compiled, Vec::new(), Some("Run Summary Test"))
-        .expect("svg");
+    let svg =
+        render_run_svg(&report, &compiled, Vec::new(), Some("Run Summary Test")).expect("svg");
     assert!(svg.contains("Run Summary Test"));
     assert!(svg.contains("util "));
     assert!(svg.contains("conc "));

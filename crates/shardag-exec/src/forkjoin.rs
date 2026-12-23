@@ -596,9 +596,7 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
         if sh.barrier.load(Ordering::Acquire) >= target {
             return !sh.aborted.load(Ordering::Acquire);
         }
-        if (sh.any_dead.load(Ordering::Relaxed) || spins % 512 == 0)
-            && any_worker_dead(sh, parts)
-        {
+        if (sh.any_dead.load(Ordering::Relaxed) || spins % 512 == 0) && any_worker_dead(sh, parts) {
             return false;
         }
         if spins < BARRIER_SPIN {

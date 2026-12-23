@@ -380,10 +380,8 @@ impl ThreadedExternalBackend {
     }
 }
 
-fn threaded_external_worker<F>(
-    state: Arc<(Mutex<ThreadedExternalState>, Condvar)>,
-    handler: Arc<F>,
-) where
+fn threaded_external_worker<F>(state: Arc<(Mutex<ThreadedExternalState>, Condvar)>, handler: Arc<F>)
+where
     F: Fn(&ExternalSubmission) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
 {
     loop {

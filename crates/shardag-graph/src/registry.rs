@@ -459,12 +459,12 @@ impl DagRegistry {
         F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
     {
         self.check_name(name)?;
-        let registration = self
-            .builder
-            .add_id_external_task(name, class, inputs, outputs, locks, |reg| {
-                let prepare: ExternalPrepareFn = Arc::new(build(reg));
-                prepare
-            });
+        let registration =
+            self.builder
+                .add_id_external_task(name, class, inputs, outputs, locks, |reg| {
+                    let prepare: ExternalPrepareFn = Arc::new(build(reg));
+                    prepare
+                });
         self.names.insert(self.qualified(name), registration.task);
         Ok(registration)
     }

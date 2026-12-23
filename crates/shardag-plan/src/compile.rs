@@ -642,7 +642,9 @@ impl CompiledPlan {
             }
         }
         for &id in &parts.retained_ids {
-            let slot = layout.slot_for_id(id).unwrap_or_else(|| layout.ensure_id(id));
+            let slot = layout
+                .slot_for_id(id)
+                .unwrap_or_else(|| layout.ensure_id(id));
             match slot {
                 OutputSlot::Default(task) => default_retained[task.index()] = true,
                 OutputSlot::Named(slot) => named_retained[slot] = true,
@@ -652,7 +654,9 @@ impl CompiledPlan {
         let mut id_dep_slots = vec![Vec::new(); n];
         for (task, ids) in parts.id_deps.iter().enumerate() {
             for &id in ids {
-                let slot = layout.slot_for_id(id).unwrap_or_else(|| layout.ensure_id(id));
+                let slot = layout
+                    .slot_for_id(id)
+                    .unwrap_or_else(|| layout.ensure_id(id));
                 match slot {
                     OutputSlot::Default(task) => default_consumer_counts[task.index()] += 1,
                     OutputSlot::Named(slot) => named_consumer_counts[slot] += 1,

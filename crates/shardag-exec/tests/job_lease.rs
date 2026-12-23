@@ -172,7 +172,9 @@ fn lease_wait_times_out_and_runner_stays_usable() {
 
     assert!(hook_started.wait(Duration::from_secs(5)));
     let started_at = Instant::now();
-    let result = rx.recv_timeout(Duration::from_secs(2)).expect("bounded wait");
+    let result = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("bounded wait");
     assert!(matches!(result, Err(RunError::TimedOut { .. })));
     assert!(started_at.elapsed() < Duration::from_secs(1));
     assert!(!first_dropped.load(Ordering::SeqCst));

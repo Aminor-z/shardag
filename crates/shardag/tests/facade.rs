@@ -226,8 +226,8 @@ fn viz_renders_three_lane_svg() {
         .expect("run");
 
     let spans = compute.take_trace();
-    let svg = render_run_svg(&report, &compiled, spans, Some("viz test"))
-        .expect("render_run_svg output");
+    let svg =
+        render_run_svg(&report, &compiled, spans, Some("viz test")).expect("render_run_svg output");
 
     assert!(svg.starts_with("<svg"), "expected SVG root element");
     assert!(svg.contains("</svg>"), "expected closing SVG tag");

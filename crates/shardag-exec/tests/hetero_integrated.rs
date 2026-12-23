@@ -176,7 +176,10 @@ fn interleaved_chain_preserves_typed_outputs() {
     let gpu_reqs = gpu_backend.wait_for_submissions(1, Duration::from_secs(2));
     assert_eq!(gpu_reqs.len(), 1);
     assert_eq!(gpu_reqs[0].task, gpu1);
-    assert_eq!(gpu_reqs[0].payload.downcast_ref::<String>().unwrap(), "seed");
+    assert_eq!(
+        gpu_reqs[0].payload.downcast_ref::<String>().unwrap(),
+        "seed"
+    );
     assert!(gpu_backend.complete(
         gpu_reqs[0].request_id,
         Ok(output(GpuBuffer {
@@ -271,7 +274,12 @@ fn device_class_routing_hits_distinct_backends() {
         "disk",
         DeviceClass::DiskIo,
         &[],
-        Arc::new(|_| Ok(ExternalSubmitRequest::new(DeviceClass::DiskIo, Arc::new(2u8)))),
+        Arc::new(|_| {
+            Ok(ExternalSubmitRequest::new(
+                DeviceClass::DiskIo,
+                Arc::new(2u8),
+            ))
+        }),
     );
 
     let compiled = CompiledDag::compile(&b.build().unwrap());
@@ -363,10 +371,8 @@ fn deadline_timeout_cancels_request_for_abort_and_branch_skip() {
             DeviceClass::Gpu,
             &[],
             Arc::new(|_| {
-                Ok(
-                    ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32))
-                        .with_deadline(Duration::from_millis(40)),
-                )
+                Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32))
+                    .with_deadline(Duration::from_millis(40)))
             }),
         );
         let compiled = CompiledDag::compile(&b.build().unwrap());
@@ -393,10 +399,8 @@ fn deadline_timeout_cancels_request_for_abort_and_branch_skip() {
             DeviceClass::Gpu,
             &[],
             Arc::new(|_| {
-                Ok(
-                    ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32))
-                        .with_deadline(Duration::from_millis(40)),
-                )
+                Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(1u32))
+                    .with_deadline(Duration::from_millis(40)))
             }),
         );
         let downstream = b.add_with_deps("after", &[ext], |_| Ok(output(10u32)));

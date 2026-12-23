@@ -77,13 +77,13 @@ impl std::fmt::Display for DynamicError {
                 write!(f, "dynamic graph limit {limit} reached")
             }
             DynamicError::KeyConflict { key } => {
-                write!(f, "dynamic graph key {key:?} conflicts with cached template")
-            }
-            DynamicError::NotAtStepBoundary => {
                 write!(
                     f,
-                    "dynamic graphs may only be mutated at a step boundary"
+                    "dynamic graph key {key:?} conflicts with cached template"
                 )
+            }
+            DynamicError::NotAtStepBoundary => {
+                write!(f, "dynamic graphs may only be mutated at a step boundary")
             }
             DynamicError::InvalidLimit { max_graphs } => {
                 write!(

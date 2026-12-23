@@ -151,7 +151,9 @@ fn profile_reset_clears_stats_and_percentiles_remain_exact() {
     };
     let mut profile = DagProfile::new(&compiled, 16);
     for _ in 0..5 {
-        let report = runner.run_compiled_with(&compiled, options.clone()).unwrap();
+        let report = runner
+            .run_compiled_with(&compiled, options.clone())
+            .unwrap();
         profile.record(&report);
     }
     let snap = profile.snapshot();

@@ -57,8 +57,14 @@ fn output_validation_liveness_and_store_roundtrip() {
     assert!(!ctx0.is_consumed("extra"));
 
     // Cross-task write rejected before mutating store.
-    let err = validate_task_outputs(&layout, t1, &[], &[], &TaskOutputs::new().with_id(o1, 42u32))
-        .unwrap_err();
+    let err = validate_task_outputs(
+        &layout,
+        t1,
+        &[],
+        &[],
+        &TaskOutputs::new().with_id(o1, 42u32),
+    )
+    .unwrap_err();
     assert!(err.message.contains("attempted to write"));
 
     // Duplicate id write rejected.
@@ -66,7 +72,16 @@ fn output_validation_liveness_and_store_roundtrip() {
     assert!(validate_task_outputs(&layout, t0, &[], &[], &dup).is_err());
 
     // Unknown id rejected.
-    assert!(validate_task_outputs(&layout, t0, &[], &[], &TaskOutputs::new().with_id(o99, 1u32)).is_err());
+    assert!(
+        validate_task_outputs(
+            &layout,
+            t0,
+            &[],
+            &[],
+            &TaskOutputs::new().with_id(o99, 1u32)
+        )
+        .is_err()
+    );
 
     // Record valid outputs; unconsumed "extra" released immediately.
     let vals = TaskOutputs::single(10u32)
@@ -87,12 +102,24 @@ fn output_validation_liveness_and_store_roundtrip() {
     )
     .unwrap();
     assert_eq!(released, 1);
-    assert_eq!(store.read().unwrap().get(OutputSlot::Named(named_slot)).is_none(), true);
+    assert_eq!(
+        store
+            .read()
+            .unwrap()
+            .get(OutputSlot::Named(named_slot))
+            .is_none(),
+        true
+    );
 
     let ctx1 = root.for_task(t1);
     assert_eq!(*ctx1.get::<u32>(t0).unwrap(), 10);
     assert_eq!(*ctx1.get_id::<&str>(o1).unwrap(), "hello");
-    assert_eq!(*ctx1.get_key::<u32>(OutputKey::from_slot(OutputSlot::Default(t0))).unwrap(), 10);
+    assert_eq!(
+        *ctx1
+            .get_key::<u32>(OutputKey::from_slot(OutputSlot::Default(t0)))
+            .unwrap(),
+        10
+    );
     assert_eq!(ctx1.take::<u32>(t0).unwrap(), 10);
     assert!(!ctx1.contains(t0));
 }
@@ -175,7 +202,12 @@ fn event_bus_enforces_capacity_quota_ttl_and_stale_handles() {
     bus.publish(a, t2, 20u32).unwrap();
     bus.publish(a, t2, 21u32).unwrap();
     assert_eq!(bus.published_count(), 1);
-    let read: Vec<(TaskId, u32)> = bus.read::<u32>(a).unwrap().into_iter().map(|(t, v)| (t, *v)).collect();
+    let read: Vec<(TaskId, u32)> = bus
+        .read::<u32>(a)
+        .unwrap()
+        .into_iter()
+        .map(|(t, v)| (t, *v))
+        .collect();
     assert_eq!(read, vec![(t2, 21), (t5, 50)]);
 
     // Next step clears payloads and hits capacity limit for new key.
@@ -190,14 +222,20 @@ fn event_bus_enforces_capacity_quota_ttl_and_stale_handles() {
     bus.begin_step(3);
     assert_eq!(bus.reaped(), 1);
     assert_eq!(bus.live_keys(), 1);
-    assert!(matches!(bus.name(b), Err(EventBusError::StaleSymbol { .. })));
+    assert!(matches!(
+        bus.name(b),
+        Err(EventBusError::StaleSymbol { .. })
+    ));
 
     // Reusing freed slot bumps generation so old `b` remains stale.
     let c = bus.intern("c").unwrap();
     assert_eq!(c.id(), b.id());
     assert_ne!(c.generation(), b.generation());
     assert_eq!(bus.name(c).unwrap(), "c");
-    assert!(matches!(bus.publish(b, t0, 1u32), Err(EventBusError::StaleSymbol { .. })));
+    assert!(matches!(
+        bus.publish(b, t0, 1u32),
+        Err(EventBusError::StaleSymbol { .. })
+    ));
 
     bus.end_step();
     assert_eq!(bus.published_count(), 0);
@@ -246,7 +284,10 @@ fn external_nodes_are_first_class_in_builder_and_registry() {
     assert_eq!(dag.external_task_count(), 3);
     assert_eq!(dag.task(prep).exec_kind(), ExecKind::Cpu);
     assert!(!dag.task(prep).is_external());
-    assert_eq!(dag.task(gpu).exec_kind(), ExecKind::External(DeviceClass::Gpu));
+    assert_eq!(
+        dag.task(gpu).exec_kind(),
+        ExecKind::External(DeviceClass::Gpu)
+    );
     assert!(dag.task(gpu).is_external());
     assert!(dag.task(gpu).external_prepare().is_some());
     assert_eq!(
@@ -320,7 +361,10 @@ fn phase_scope_and_ranged_conflicts_are_validated() {
     let a = b.add("a", |_| Ok(output(())));
     b.set_phase(a, TaskPhase::Prepare);
     b.declare_write(a, "world");
-    assert!(matches!(b.build(), Err(GraphError::ReadOnlyPhaseWrite { .. })));
+    assert!(matches!(
+        b.build(),
+        Err(GraphError::ReadOnlyPhaseWrite { .. })
+    ));
 
     // Multiple commit sinks rejected.
     let mut b = DagBuilder::new();
@@ -328,7 +372,10 @@ fn phase_scope_and_ranged_conflicts_are_validated() {
     let c = b.add("c", |_| Ok(output(())));
     b.set_phase(a, TaskPhase::Commit);
     b.set_phase(c, TaskPhase::Commit);
-    assert!(matches!(b.build(), Err(GraphError::MultipleCommitSinks { .. })));
+    assert!(matches!(
+        b.build(),
+        Err(GraphError::MultipleCommitSinks { .. })
+    ));
 
     // Cycle detected.
     let mut b = DagBuilder::new();
@@ -341,7 +388,10 @@ fn phase_scope_and_ranged_conflicts_are_validated() {
     let mut b = DagBuilder::new();
     let a = b.add("a", |_| Ok(output(())));
     b.join_event(a, "ev", "missing");
-    assert!(matches!(b.build(), Err(GraphError::MissingEventProducer { .. })));
+    assert!(matches!(
+        b.build(),
+        Err(GraphError::MissingEventProducer { .. })
+    ));
 }
 
 #[test]
@@ -357,7 +407,12 @@ fn event_store_overwrite_and_missing_lookup() {
     let map = store.get("ev", "k").unwrap();
     assert_eq!(map.len(), 1);
     assert_eq!(*map[&t1].downcast_ref::<u32>().unwrap(), 20);
-    assert_eq!(*store.get("ev", "k2").unwrap()[&t0].downcast_ref::<u32>().unwrap(), 30);
+    assert_eq!(
+        *store.get("ev", "k2").unwrap()[&t0]
+            .downcast_ref::<u32>()
+            .unwrap(),
+        30
+    );
 }
 
 #[test]
@@ -417,7 +472,10 @@ fn conflict_phase_barriers_and_ranged_conflicts_are_exact() {
     b.set_phase(writer, TaskPhase::Run);
     b.declare_read(reader, "buf");
     b.declare_write_range(writer, "buf", 0, 8);
-    assert!(matches!(b.build(), Err(GraphError::ReadWriteConflict { .. })));
+    assert!(matches!(
+        b.build(),
+        Err(GraphError::ReadWriteConflict { .. })
+    ));
 
     // Plain write vs ranged write without dependency conflicts.
     let mut b = DagBuilder::new();
@@ -433,7 +491,9 @@ fn conflict_phase_barriers_and_ranged_conflicts_are_exact() {
 #[test]
 fn output_tags_dedup_preserving_first_seen_order() {
     let mut b = DagBuilder::new();
-    let a = b.add("a", |_| Ok(TaskOutputs::new().with("x", 1u32).with("y", 2u32)));
+    let a = b.add("a", |_| {
+        Ok(TaskOutputs::new().with("x", 1u32).with("y", 2u32))
+    });
     let join = b.add("join", |_| Ok(output(())));
     b.tag_output(a, "x", &["t"]);
     b.tag_output(a, "y", &["t"]);
@@ -456,7 +516,10 @@ fn output_tags_dedup_preserving_first_seen_order() {
 #[test]
 fn newtype_ids_preserve_layout_and_traits() {
     assert_eq!(std::mem::size_of::<TaskId>(), std::mem::size_of::<u32>());
-    assert_eq!(std::mem::size_of::<ResourceId>(), std::mem::size_of::<u32>());
+    assert_eq!(
+        std::mem::size_of::<ResourceId>(),
+        std::mem::size_of::<u32>()
+    );
     assert_eq!(std::mem::size_of::<OutputId>(), std::mem::size_of::<u32>());
 
     let t = TaskId::new(7);
@@ -567,7 +630,9 @@ fn event_topic_and_typed_symbol_roundtrip() {
     let liveness = Arc::new(OutputLiveness::new(vec![false; 2], vec![]));
     let emits = vec![vec![("game".to_string(), "score".to_string())], vec![]];
     let (root, _) = make_ctx(2, layout, liveness, None, emits);
-    root.for_task(TaskId::new(0)).emit_topic(SCORE, 77u32).unwrap();
+    root.for_task(TaskId::new(0))
+        .emit_topic(SCORE, 77u32)
+        .unwrap();
     let evs = root.for_task(TaskId::new(1)).events_topic(SCORE).unwrap();
     assert_eq!(evs.len(), 1);
     assert_eq!((evs[0].0, *evs[0].1), (TaskId::new(0), 77u32));
@@ -578,8 +643,10 @@ fn event_topic_and_typed_symbol_roundtrip() {
     let forged: TypedSymbol<u64> = TypedSymbol::new(sym.handle());
     assert_eq!(sym.id(), forged.id());
     assert_eq!(sym.generation(), forged.generation());
-    bus.publish_typed(sym, TaskId::new(3), "hi".to_string()).unwrap();
-    bus.publish_typed(sym, TaskId::new(1), "yo".to_string()).unwrap();
+    bus.publish_typed(sym, TaskId::new(3), "hi".to_string())
+        .unwrap();
+    bus.publish_typed(sym, TaskId::new(1), "yo".to_string())
+        .unwrap();
     let got = bus.read_typed(sym).unwrap();
     let pairs: Vec<(TaskId, &str)> = got.iter().map(|(id, s)| (*id, s.as_str())).collect();
     assert_eq!(pairs, vec![(TaskId::new(1), "yo"), (TaskId::new(3), "hi")]);
@@ -606,8 +673,12 @@ fn resource_lock_scope_name_and_env_key() {
     assert_eq!(dag.dependencies(w), &[r]);
 
     let mut reg = DagRegistry::new("s");
-    let rr = reg.register_with_locks("reader", &[], &[GPU_LOCK], |_| Ok(output(()))).unwrap();
-    let rw = reg.register_with_locks("writer", &[], &[GPU_LOCK], |_| Ok(output(()))).unwrap();
+    let rr = reg
+        .register_with_locks("reader", &[], &[GPU_LOCK], |_| Ok(output(())))
+        .unwrap();
+    let rw = reg
+        .register_with_locks("writer", &[], &[GPU_LOCK], |_| Ok(output(())))
+        .unwrap();
     reg.set_phase(rr, TaskPhase::Prepare);
     reg.set_phase(rw, TaskPhase::Run);
     reg.declare_read_scope(rr, WORLD_SCOPE);
@@ -626,8 +697,17 @@ fn resource_lock_scope_name_and_env_key() {
 
     let layout = Arc::new(OutputLayout::new(1, 0));
     let liveness = Arc::new(OutputLiveness::new(vec![false], vec![]));
-    let (root, _) = make_ctx(1, layout, liveness, Some(Arc::new(AppConfig { threads: 8 })), vec![vec![]]);
-    assert_eq!(root.for_task(TaskId::new(0)).env_key(CFG).unwrap(), &AppConfig { threads: 8 });
+    let (root, _) = make_ctx(
+        1,
+        layout,
+        liveness,
+        Some(Arc::new(AppConfig { threads: 8 })),
+        vec![vec![]],
+    );
+    assert_eq!(
+        root.for_task(TaskId::new(0)).env_key(CFG).unwrap(),
+        &AppConfig { threads: 8 }
+    );
     assert!(root.for_task(TaskId::new(0)).env_key(WRONG).is_err());
 
     let (empty_root, _) = make_ctx(
@@ -674,14 +754,21 @@ fn register_external_op_binds_class_deadline_and_typed_req() {
         .unwrap();
 
     let dag = reg.build().unwrap();
-    assert_eq!(dag.task(out.task()).exec_kind(), ExecKind::External(DeviceClass::Gpu));
+    assert_eq!(
+        dag.task(out.task()).exec_kind(),
+        ExecKind::External(DeviceClass::Gpu)
+    );
     assert_eq!(dag.dependencies(out.task()), &[prep]);
 
     let layout = Arc::new(OutputLayout::new(2, 0));
     let liveness = Arc::new(OutputLiveness::new(vec![true, false], vec![]));
     let (root, store) = make_ctx(2, layout, liveness, None, vec![vec![], vec![]]);
-    store.write().unwrap().set(OutputSlot::Default(prep), Arc::new(16u32));
-    let req = (dag.task(out.task()).external_prepare().unwrap())(&root.for_task(out.task())).unwrap();
+    store
+        .write()
+        .unwrap()
+        .set(OutputSlot::Default(prep), Arc::new(16u32));
+    let req =
+        (dag.task(out.task()).external_prepare().unwrap())(&root.for_task(out.task())).unwrap();
     assert_eq!(req.class, DeviceClass::Gpu);
     assert_eq!(req.deadline, Some(Duration::from_millis(25)));
     assert_eq!(*req.payload.downcast_ref::<(u32, u32)>().unwrap(), (16, 16));

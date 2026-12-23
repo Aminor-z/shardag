@@ -110,9 +110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(TaskOutputs::single(sum))
     })?;
 
-    let gpu = graph.register_external_op::<GpuOp, _>("gpu_kernel", &[root], &[], None, move |ctx| {
-        Ok(*ctx.get::<u64>(root)?)
-    })?;
+    let gpu =
+        graph.register_external_op::<GpuOp, _>("gpu_kernel", &[root], &[], None, move |ctx| {
+            Ok(*ctx.get::<u64>(root)?)
+        })?;
 
     let disk = graph.register_external_op::<DiskFlushOp, _>(
         "disk_flush",
@@ -135,9 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let compiled = graph.compile()?;
     let report = runner.run_compiled_with(&compiled, RunOptions::profiled())?;
-    let result = *report
-        .get::<u64>(merge)
-        .ok_or("merge output missing")?;
+    let result = *report.get::<u64>(merge).ok_or("merge output missing")?;
 
     let compute_spans = compute.take_trace();
     let compute_span_count = compute_spans.len();

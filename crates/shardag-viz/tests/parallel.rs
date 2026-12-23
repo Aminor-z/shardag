@@ -447,14 +447,9 @@ fn parallel_stats_sweep_matches_timeline_idle_and_histogram() {
     ];
     let elapsed = Duration::from_millis(45);
     let timeline = DagTimeline::from_timings(&timings, elapsed).expect("timeline");
-    let stats = DagParallelStats::from_timings(
-        &timings,
-        &[TaskId::new(0), TaskId::new(3)],
-        elapsed,
-        3,
-        3,
-    )
-    .expect("stats");
+    let stats =
+        DagParallelStats::from_timings(&timings, &[TaskId::new(0), TaskId::new(3)], elapsed, 3, 3)
+            .expect("stats");
     assert_eq!(stats.idle_time, timeline.idle_time());
     assert_eq!(stats.longest_idle, timeline.longest_idle());
     assert_eq!(
@@ -492,10 +487,10 @@ fn timeline_task_binary_search_and_sparse_ids_work() {
 
 #[test]
 fn from_report_returns_some_for_external_only_run() {
+    use shardag_exec::{DagRunner, RunOptions};
     use shardag_exec::{ExternalSpan, RunReport};
     use shardag_graph::{DagBuilder, DeviceClass, output};
     use shardag_plan::CompiledDag;
-    use shardag_exec::{DagRunner, RunOptions};
 
     let mut builder = DagBuilder::new();
     let a = builder.add("A", |_| Ok(output(1u32)));
@@ -518,7 +513,10 @@ fn from_report_returns_some_for_external_only_run() {
     });
     let timeline = DagTimeline::from_report(&report).expect("external-only timeline");
     assert_eq!(timeline.external_spans.len(), 1);
-    assert_eq!(timeline.elapsed, report.elapsed.max(Duration::from_millis(7)));
+    assert_eq!(
+        timeline.elapsed,
+        report.elapsed.max(Duration::from_millis(7))
+    );
     assert!(timeline.tasks.is_empty());
 }
 

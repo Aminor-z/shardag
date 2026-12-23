@@ -101,7 +101,9 @@ fn profiled_runner_uses_previous_frame_durations_for_ready_order() {
         collect_timings: true,
         ..RunOptions::default()
     };
-    runner.run_compiled_with(&compiled, options.clone()).unwrap();
+    runner
+        .run_compiled_with(&compiled, options.clone())
+        .unwrap();
     let first_run = order.lock().unwrap().clone();
     assert_eq!(first_run, ["fast", "slow"], "no hint yet: FIFO order");
     runner.run_compiled_with(&compiled, options).unwrap();
@@ -322,7 +324,11 @@ fn workers_are_reused_across_runs() {
     }
     let seen = seen.lock().unwrap();
     assert!(!seen.is_empty());
-    assert!(seen.len() <= 4, "threads exceeded pool size: {}", seen.len());
+    assert!(
+        seen.len() <= 4,
+        "threads exceeded pool size: {}",
+        seen.len()
+    );
 }
 
 #[test]
@@ -338,8 +344,14 @@ fn registry_compiles_once_and_runs_repeatedly() {
         Err(RegistryError::DuplicateName { .. })
     ));
     let compiled = reg.compile().unwrap();
-    assert_eq!(compiled.levels(), &[vec![TaskId::new(0)], vec![TaskId::new(1)]]);
-    assert_eq!(compiled.topological_order(), &[TaskId::new(0), TaskId::new(1)]);
+    assert_eq!(
+        compiled.levels(),
+        &[vec![TaskId::new(0)], vec![TaskId::new(1)]]
+    );
+    assert_eq!(
+        compiled.topological_order(),
+        &[TaskId::new(0), TaskId::new(1)]
+    );
     let runner = DagRunner::new(2).unwrap();
     for _ in 0..3 {
         let report = runner.run_compiled(&compiled).unwrap();
@@ -369,7 +381,10 @@ fn same_resource_is_a_lock_and_prevents_overlap() {
     let compiled = CompiledDag::compile(&b.build().unwrap());
     assert_eq!(compiled.resource_names(), &["oven".to_string()]);
     for id in 0..8 {
-        assert_eq!(compiled.task_resources(TaskId::new(id)), &[ResourceId::new(0)]);
+        assert_eq!(
+            compiled.task_resources(TaskId::new(id)),
+            &[ResourceId::new(0)]
+        );
     }
     let report = DagRunner::new(4).unwrap().run_compiled(&compiled).unwrap();
     assert_eq!(report.max_concurrency, 1);

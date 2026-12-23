@@ -121,7 +121,10 @@ fn poll_sorts_by_id_and_counts_stale_and_duplicates() {
 
     let accepted = queue.poll(16);
     assert_eq!(
-        accepted.iter().map(|c| (c.id, c.result.clone())).collect::<Vec<_>>(),
+        accepted
+            .iter()
+            .map(|c| (c.id, c.result.clone()))
+            .collect::<Vec<_>>(),
         vec![(id1, Ok(10)), (id2, Ok(20)), (id3, Ok(30))]
     );
     assert_eq!(queue.stale(), 2);

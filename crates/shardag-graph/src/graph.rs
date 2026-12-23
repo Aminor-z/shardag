@@ -239,7 +239,10 @@ impl std::fmt::Display for GraphError {
                 )
             }
             GraphError::MultipleCommitSinks { first, second } => {
-                write!(f, "phased graph has multiple commit sinks: {first}, {second}")
+                write!(
+                    f,
+                    "phased graph has multiple commit sinks: {first}, {second}"
+                )
             }
             GraphError::ReadOnlyPhaseWrite { task, phase, scope } => {
                 write!(
@@ -264,7 +267,10 @@ impl std::fmt::Display for GraphError {
                 "task {reader} reads {scope:?} and task {writer} writes {scope:?} without an ordering dependency"
             ),
             GraphError::MissingProducer { task, resource } => {
-                write!(f, "task {task} requires resource {resource:?} with no producer")
+                write!(
+                    f,
+                    "task {task} requires resource {resource:?} with no producer"
+                )
             }
             GraphError::DuplicateProducer {
                 resource,
@@ -1505,13 +1511,12 @@ impl DagBuilder {
             let task = TaskId::new(task_idx);
             let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
             for tag in tags {
-                let members =
-                    task_tag_members
-                        .get(tag.as_str())
-                        .ok_or_else(|| GraphError::UnknownTaskTag {
-                            task,
-                            tag: tag.clone(),
-                        })?;
+                let members = task_tag_members.get(tag.as_str()).ok_or_else(|| {
+                    GraphError::UnknownTaskTag {
+                        task,
+                        tag: tag.clone(),
+                    }
+                })?;
                 for &member in members {
                     if member != task && dep_stamp[member.index()] != mark {
                         dep_stamp[member.index()] = mark;
@@ -1655,7 +1660,11 @@ impl DagBuilder {
         // Phased graphs: all or none; no backward edges; single commit sink.
         let has_phases = task_phases.iter().any(Option::is_some);
         if has_phases {
-            if let Some(task) = task_phases.iter().position(Option::is_none).map(TaskId::new) {
+            if let Some(task) = task_phases
+                .iter()
+                .position(Option::is_none)
+                .map(TaskId::new)
+            {
                 return Err(GraphError::MissingPhase { task });
             }
             let mut commit_sink = None;
@@ -1899,8 +1908,8 @@ impl DagBuilder {
         }
 
         let has_plain_writes = writes.iter().any(|w| !w.is_empty());
-        let has_ranged = range_writes.iter().any(|s| !s.is_empty())
-            || range_reads.iter().any(|s| !s.is_empty());
+        let has_ranged =
+            range_writes.iter().any(|s| !s.is_empty()) || range_reads.iter().any(|s| !s.is_empty());
 
         if has_plain_writes || has_ranged {
             let mut topo_pos = vec![0usize; n];
@@ -1951,9 +1960,7 @@ impl DagBuilder {
                         };
                         for &writer in writers {
                             if reader == writer
-                                || writes[reader_idx]
-                                    .iter()
-                                    .any(|w| w.key() == scope.as_str())
+                                || writes[reader_idx].iter().any(|w| w.key() == scope.as_str())
                             {
                                 continue;
                             }
