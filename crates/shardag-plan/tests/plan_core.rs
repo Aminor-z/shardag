@@ -204,11 +204,14 @@ fn dynamic_graphs_enforce_boundary_cache_conflict_quota_and_generations() {
     );
     assert_eq!(dyn_graphs.live_count(), 1);
 
-    // Re-registering under freed slot bumps generation.
+    // Re-registering under freed slot bumps generation; per-step quota is
+    // already spent in step 2, so activation waits until step 3.
     assert_eq!(
         dyn_graphs.register(ka.clone(), Arc::clone(&g2), 2).unwrap(),
         None
     );
+    assert!(dyn_graphs.activate_due().is_empty());
+    dyn_graphs.begin_step(3);
     let act3 = dyn_graphs.activate_due();
     let ha2 = act3[0].1;
     assert_eq!(ha2.id(), ha.id());

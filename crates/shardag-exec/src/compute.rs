@@ -39,8 +39,6 @@ const POOL_PARK_SLICE: Duration = Duration::from_millis(1);
 const CALLER_SPIN: u32 = 4_000;
 /// caller 长时间等待完成时的轮询粒度。
 const POLL_PARK: Duration = Duration::from_micros(50);
-/// Staged dispatches use one claim cursor per stage; staged commits use 2.
-const MAX_STAGES: usize = 16;
 
 /// After a publish, owned workers keep spinning for this long (in addition to
 /// `WORKER_SPIN`) so back-to-back dispatches inside one cycle never pay a futex
@@ -144,7 +142,7 @@ struct Lane {
     /// One fetch_add cursor per stage (padded; stage 0 is the hot one).
     /// Per-stage cursors keep the claim path a plain `fetch_add` instead of a
     /// CAS retry loop under 8-way contention.
-    claimed: [Padded<AtomicUsize>; MAX_STAGES],
+    claimed: [Padded<AtomicUsize>; POOL_MAX_STAGES],
     /// Written by every shard completion (and read at stage barriers).
     completed: Padded<AtomicUsize>,
     /// Read by every helper; written once per dispatch entry/exit.
@@ -228,10 +226,11 @@ impl Lane {
         if shards == 0 {
             return 0;
         }
-        let stages = self.stages().min(MAX_STAGES);
+        let stages = self.stages().min(POOL_MAX_STAGES);
         let completed = self.completed.load(Ordering::Acquire);
         let mut claimable = 0;
-        for stage in 0..stages {
+        let start_stage = completed / shards;
+        for stage in start_stage..stages {
             if stage > 0 && completed < stage * shards {
                 break;
             }
@@ -260,9 +259,13 @@ impl Lane {
         if shards == 0 {
             return None;
         }
-        let stages = self.stages_relaxed().min(MAX_STAGES);
+        let stages = self.stages_relaxed().min(POOL_MAX_STAGES);
         let completed = self.completed.load(Ordering::Acquire);
-        for stage in 0..stages {
+        let start_stage = completed / shards;
+        if start_stage >= stages {
+            return None;
+        }
+        for stage in start_stage..stages {
             if stage > 0 && completed < stage * shards {
                 break;
             }
@@ -275,6 +278,48 @@ impl Lane {
             }
         }
         None
+    }
+}
+
+/// Result of a non-blocking single-shard cooperative help attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpOutcome {
+    /// Executed one shard (more may remain).
+    Helped,
+    /// A lane is open with claimable work, though no shard could be claimed yet.
+    Busy,
+    /// No active lane currently has claimable work.
+    Idle,
+}
+
+#[derive(Default)]
+struct WakeHooksState {
+    next_id: u64,
+    /// Manual single-hook slot used by [`ComputeExecutor::set_wake_hook`]
+    /// (last call replaces previous manual hook).
+    single: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Multi-runner registered hooks; all attached runners are notified.
+    registered: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+}
+
+#[derive(Default)]
+struct PreemptState {
+    next_id: u64,
+    active: usize,
+    /// Manual single-target slot used by [`ComputeExecutor::set_preempt_target`].
+    single: Option<Arc<AtomicBool>>,
+    /// Multi-runner registered targets; every attached runner observes preemption.
+    registered: Vec<(u64, Arc<AtomicBool>)>,
+}
+
+impl PreemptState {
+    fn set_all(&self, value: bool) {
+        if let Some(target) = &self.single {
+            target.store(value, Ordering::Release);
+        }
+        for (_, target) in &self.registered {
+            target.store(value, Ordering::Release);
+        }
     }
 }
 
@@ -302,28 +347,36 @@ struct PoolShared {
     /// Optional wake hook used to notify a condvar-based external scheduler.
     /// When set it replaces the per-thread `unpark` loop (one notify instead of
     /// one syscall per worker).
-    /// Replaced by the scheduler at attach time; a rebuilt runner must take
-    /// over wakeups from the previous one. The publish path clones the hook
-    /// and drops the lock before calling it, so this is not re-entrant.
-    wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Fast flag avoiding `wake_hook` lock when no hook has been installed.
+    /// Wake hooks installed by external schedulers. Supports one manual
+    /// replacement slot ([`ComputeExecutor::set_wake_hook`]) plus any number of
+    /// independently registered hooks ([`ComputeExecutor::register_wake_hook`])
+    /// so multiple `DagRunner` pools can share one executor without clobbering
+    /// each other. Locks are always dropped before invoking hooks.
+    wake_hooks: Mutex<WakeHooksState>,
+    /// Fast flag avoiding `wake_hooks` lock when no hook has been installed.
     has_wake_hook: AtomicBool,
     /// True once any waker was registered, so the no-hook path can skip the
     /// `wakers` lock entirely.
     has_wakers: AtomicBool,
-    /// Optional flag observed by preemptible scheduler tasks. Set while a dispatch
-    /// is in flight so a running task can yield at its next checkpoint.
-    preempt_target: OnceLock<Arc<AtomicBool>>,
+    /// Flags observed by preemptible scheduler tasks across all attached runners.
+    /// Active dispatch count prevents one lane finishing early from clearing
+    /// preemption while the other lane is still running.
+    preempt_targets: Mutex<PreemptState>,
+    /// Number of currently published dispatches across all lanes.
+    active_dispatches: Padded<AtomicUsize>,
+    /// True when this executor spawned its own worker threads.
+    has_owned_workers: bool,
     /// Owned workers sleep on this pair; a dispatch publishes one `notify_all`
     /// only when at least one worker is actually asleep.
     publish_lock: Mutex<()>,
     publish_cv: Condvar,
+    publish_seq: Padded<AtomicU64>,
     publish_sleepers: Padded<AtomicUsize>,
     /// Coarse time of the last publish, in nanoseconds since `origin`. Owned
     /// workers spin briefly while dispatches are back-to-back so a burst never
     /// pays a futex wake per dispatch, then park normally when the burst ends.
     origin: std::time::Instant,
-    last_publish_nanos: AtomicU64,
+    last_publish_nanos: Padded<AtomicU64>,
 }
 
 pub struct ComputeExecutor {
@@ -376,9 +429,30 @@ fn flush_trace(shared: &PoolShared, slot: usize, local: &mut Vec<ComputeSpan>) {
 #[inline(never)]
 fn wake_external_shared(shared: &PoolShared) {
     if shared.has_wake_hook.load(Ordering::Acquire) {
-        let hook = pool_lock(&shared.wake_hook).clone();
-        if let Some(hook) = hook {
+        let (single, registered) = {
+            let state = pool_lock(&shared.wake_hooks);
+            let single = state.single.clone();
+            let registered = if state.registered.is_empty() {
+                Vec::new()
+            } else {
+                state
+                    .registered
+                    .iter()
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            };
+            (single, registered)
+        };
+        let mut called = false;
+        if let Some(hook) = single {
+            called = true;
             hook();
+        }
+        for hook in registered {
+            called = true;
+            hook();
+        }
+        if called {
             return;
         }
     }
@@ -391,8 +465,13 @@ fn wake_external_shared(shared: &PoolShared) {
     }
 }
 
-/// Wake parked owned workers; costless when nobody sleeps.
+/// Wake parked owned workers; costless when nobody sleeps or no owned workers exist.
 fn wake_parked(shared: &PoolShared) {
+    if !shared.has_owned_workers {
+        return;
+    }
+    shared.publish_seq.fetch_add(1, Ordering::Release);
+    std::sync::atomic::fence(Ordering::SeqCst);
     if shared.publish_sleepers.load(Ordering::Acquire) > 0 {
         let _guard = pool_lock(&shared.publish_lock);
         shared.publish_cv.notify_all();
@@ -419,7 +498,9 @@ struct LaneReader<'a>(&'a AtomicUsize);
 impl<'a> LaneReader<'a> {
     #[inline]
     fn new(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
+        // SeqCst pairs with `closed.store(true, SeqCst)` + `readers.load(SeqCst)`
+        // in `LaneCloseGuard::drop` to prevent StoreLoad reordering (Dekker).
+        counter.fetch_add(1, Ordering::SeqCst);
         Self(counter)
     }
 }
@@ -431,26 +512,43 @@ impl Drop for LaneReader<'_> {
     }
 }
 
-// Per-thread nesting of compute dispatches. A task that is itself waiting for
-// its own compute shards must not observe its own dispatch as preemption.
 thread_local! {
-    static LOCAL_DISPATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bitmask of lanes currently executing on this thread (caller, owned worker,
+    /// or helping external worker). Used to prevent single-lane re-entrancy deadlocks.
+    static ACTIVE_LANE_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-struct DispatchDepthGuard;
+#[inline]
+fn lane_is_active_on_thread(lane_index: usize) -> bool {
+    ACTIVE_LANE_MASK.with(|mask| (mask.get() & (1u8 << lane_index)) != 0)
+}
+
+struct DispatchDepthGuard {
+    prev_mask: u8,
+    prev_global: bool,
+}
 
 impl DispatchDepthGuard {
     #[inline]
-    fn enter() -> Self {
-        LOCAL_DISPATCH_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        Self
+    fn enter(lane_index: usize) -> Self {
+        let prev_mask = ACTIVE_LANE_MASK.with(|mask| {
+            let prev = mask.get();
+            mask.set(prev | (1u8 << lane_index));
+            prev
+        });
+        let prev_global = shardag_graph::set_local_dispatch_active(true);
+        Self {
+            prev_mask,
+            prev_global,
+        }
     }
 }
 
 impl Drop for DispatchDepthGuard {
     #[inline]
     fn drop(&mut self) {
-        LOCAL_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        ACTIVE_LANE_MASK.with(|mask| mask.set(self.prev_mask));
+        shardag_graph::set_local_dispatch_active(self.prev_global);
     }
 }
 
@@ -460,18 +558,77 @@ impl Drop for DispatchDepthGuard {
 /// preemption request (that would deadlock the dispatch).
 #[inline]
 pub fn local_dispatch_active() -> bool {
-    LOCAL_DISPATCH_DEPTH.with(|depth| depth.get() > 0)
+    shardag_graph::local_dispatch_active()
 }
 
-/// Clears the dispatch-wide preemption flag even if a shard panics.
-///
-/// The cloned handle is kept here so entering/exiting a dispatch needs no lock.
-struct PreemptGuard(Option<Arc<AtomicBool>>);
+/// Tracks active dispatch nesting across both lanes and clears preemption flags
+/// only when the last active dispatch exits (even on panic).
+struct PreemptGuard(Arc<PoolShared>);
+
+impl PreemptGuard {
+    #[inline]
+    fn enter(shared: &Arc<PoolShared>) -> Self {
+        let mut state = pool_lock(&shared.preempt_targets);
+        if state.active == 0 {
+            state.set_all(true);
+        }
+        state.active += 1;
+        drop(state);
+        Self(Arc::clone(shared))
+    }
+}
 
 impl Drop for PreemptGuard {
     fn drop(&mut self) {
-        if let Some(target) = &self.0 {
-            target.store(false, Ordering::Release);
+        let mut state = pool_lock(&self.0.preempt_targets);
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            state.set_all(false);
+        }
+    }
+}
+
+/// Unwind-safe lane teardown: closes the lane, drains all readers using the
+/// SeqCst Dekker pair, clears stack pointers, and decrements `active_dispatches`.
+struct LaneCloseGuard<'a> {
+    shared: &'a PoolShared,
+    lane: &'a Lane,
+    published: bool,
+    died: Option<usize>,
+}
+
+impl Drop for LaneCloseGuard<'_> {
+    fn drop(&mut self) {
+        // SeqCst pairs with `LaneReader::new`'s `fetch_add(1, SeqCst)` + `closed.load(SeqCst)`.
+        self.lane.closed.store(true, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while self.lane.readers.load(Ordering::SeqCst) > 0 {
+            if self.died.is_none() && !self.shared.dead.is_empty() {
+                if let Some(worker) = self
+                    .shared
+                    .dead
+                    .iter()
+                    .position(|dead| dead.load(Ordering::Acquire))
+                {
+                    self.died = Some(worker);
+                }
+            }
+            if spins < CALLER_SPIN {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                thread::park_timeout(POLL_PARK);
+            }
+        }
+        self.lane.job_epoch.store(0, Ordering::Release);
+        self.lane.job.store(std::ptr::null_mut(), Ordering::Release);
+        self.lane
+            .runner
+            .store(std::ptr::null_mut(), Ordering::Release);
+        if self.published {
+            self.shared
+                .active_dispatches
+                .fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -509,15 +666,18 @@ impl ComputeExecutor {
                 .map(|_| Padded(Mutex::new(Vec::new())))
                 .collect(),
             wakers: Mutex::new(Vec::new()),
-            wake_hook: Mutex::new(None),
+            wake_hooks: Mutex::new(WakeHooksState::default()),
             has_wake_hook: AtomicBool::new(false),
             has_wakers: AtomicBool::new(false),
-            preempt_target: OnceLock::new(),
+            preempt_targets: Mutex::new(PreemptState::default()),
+            active_dispatches: Padded(AtomicUsize::new(0)),
+            has_owned_workers: spawn_workers,
             publish_lock: Mutex::new(()),
             publish_cv: Condvar::new(),
+            publish_seq: Padded(AtomicU64::new(0)),
             publish_sleepers: Padded(AtomicUsize::new(0)),
             origin: std::time::Instant::now(),
-            last_publish_nanos: AtomicU64::new(0),
+            last_publish_nanos: Padded(AtomicU64::new(0)),
         });
         let mut handles = Vec::with_capacity(if spawn_workers { parts } else { 0 });
         if spawn_workers {
@@ -530,6 +690,10 @@ impl ComputeExecutor {
                     Ok(handle) => handles.push(handle),
                     Err(err) => {
                         shared.stop.store(true, Ordering::Release);
+                        {
+                            let _guard = pool_lock(&shared.publish_lock);
+                            shared.publish_cv.notify_all();
+                        }
                         for handle in handles {
                             handle.thread().unpark();
                             let _ = handle.join();
@@ -550,6 +714,17 @@ impl ComputeExecutor {
         if !wakers.iter().any(|waker| waker.id() == thread.id()) {
             wakers.push(thread);
             self.shared.has_wakers.store(true, Ordering::Release);
+        }
+    }
+
+    /// Remove a previously registered external worker thread handle.
+    pub fn unregister_waker(&self, id: thread::ThreadId) {
+        let mut wakers = pool_lock(&self.shared.wakers);
+        if let Some(pos) = wakers.iter().position(|waker| waker.id() == id) {
+            wakers.swap_remove(pos);
+            if wakers.is_empty() {
+                self.shared.has_wakers.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -612,6 +787,13 @@ impl ComputeExecutor {
         self.run_on_staged(1, parts, stages, f);
     }
 
+    /// Whether any lane currently has an active published dispatch.
+    #[inline]
+    pub fn has_active_dispatch(&self) -> bool {
+        !self.shared.stop.load(Ordering::Acquire)
+            && self.shared.active_dispatches.load(Ordering::Acquire) > 0
+    }
+
     /// Whether any active lane still has a shard that no worker has claimed.
     ///
     /// The unified scheduler uses this as a liveness gate: an idle scheduler
@@ -622,26 +804,76 @@ impl ComputeExecutor {
             return false;
         }
         self.shared.lanes.iter().any(|lane| {
-            !lane.closed.load(Ordering::Acquire)
-                && lane.epoch.load(Ordering::Acquire) != 0
+            let epoch = lane.epoch.load(Ordering::Acquire);
+            epoch != 0
+                && !lane.closed.load(Ordering::Acquire)
+                && lane.job_epoch.load(Ordering::Acquire) == epoch
+                && !lane.job.load(Ordering::Acquire).is_null()
                 && lane.claimable() > 0
         })
     }
 
-    /// Install a hook used by an external scheduler to wake its own waiting workers.
-    ///
-    /// Last attached runner owns wakeups; replaces a stale hook from a
-    /// previous scheduler build.
+    /// Install a single replacement wake hook (replaces any prior hook set via
+    /// this method). For multiple `DagRunner` pools sharing one executor, prefer
+    /// [`Self::register_wake_hook`] so hooks do not overwrite each other.
     pub fn set_wake_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
-        *pool_lock(&self.shared.wake_hook) = Some(hook);
+        pool_lock(&self.shared.wake_hooks).single = Some(hook);
         self.shared.has_wake_hook.store(true, Ordering::Release);
     }
 
-    /// Record the task-level preemption flag used by cooperative checkpoints.
-    ///
-    /// Attach once; a second call is ignored.
+    /// Register an additional wake hook invoked alongside all other registered
+    /// hooks. Returns an id that can be passed to [`Self::unregister_wake_hook`].
+    pub fn register_wake_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        let mut state = pool_lock(&self.shared.wake_hooks);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.registered.push((id, hook));
+        self.shared.has_wake_hook.store(true, Ordering::Release);
+        id
+    }
+
+    /// Remove a wake hook previously added via [`Self::register_wake_hook`].
+    pub fn unregister_wake_hook(&self, id: u64) {
+        let mut state = pool_lock(&self.shared.wake_hooks);
+        if let Some(pos) = state.registered.iter().position(|(entry, _)| *entry == id) {
+            state.registered.swap_remove(pos);
+        }
+        if state.single.is_none() && state.registered.is_empty() {
+            self.shared.has_wake_hook.store(false, Ordering::Release);
+        }
+    }
+
+    /// Install or replace the single manual task-level preemption flag used by
+    /// cooperative checkpoints. For multiple runners, prefer
+    /// [`Self::register_preempt_target`].
     pub fn set_preempt_target(&self, target: Arc<AtomicBool>) {
-        let _ = self.shared.preempt_target.set(target);
+        let mut state = pool_lock(&self.shared.preempt_targets);
+        if state.active > 0 {
+            target.store(true, Ordering::Release);
+        }
+        state.single = Some(target);
+    }
+
+    /// Register an additional preemption flag kept in sync with all active
+    /// dispatches. Returns an id for [`Self::unregister_preempt_target`].
+    pub fn register_preempt_target(&self, target: Arc<AtomicBool>) -> u64 {
+        let mut state = pool_lock(&self.shared.preempt_targets);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        if state.active > 0 {
+            target.store(true, Ordering::Release);
+        }
+        state.registered.push((id, target));
+        id
+    }
+
+    /// Remove a preemption target previously added via [`Self::register_preempt_target`].
+    pub fn unregister_preempt_target(&self, id: u64) {
+        let mut state = pool_lock(&self.shared.preempt_targets);
+        if let Some(pos) = state.registered.iter().position(|(entry, _)| *entry == id) {
+            let (_, target) = state.registered.swap_remove(pos);
+            target.store(false, Ordering::Release);
+        }
     }
 
     /// Wake outside helpers. When the scheduler installed a wake hook (condvar
@@ -650,12 +882,18 @@ impl ComputeExecutor {
         wake_external_shared(&self.shared);
     }
 
-    /// Wake parked owned workers after a publish. Costless when nobody sleeps.
+    /// Wake parked owned workers after a publish. Costless when nobody sleeps
+    /// or when this is a lane-only external executor.
     fn wake_pool(&self) {
-        self.shared.last_publish_nanos.store(
+        if !self.shared.has_owned_workers {
+            return;
+        }
+        self.shared.last_publish_nanos.0.store(
             self.shared.origin.elapsed().as_nanos() as u64,
             Ordering::Relaxed,
         );
+        self.shared.publish_seq.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.shared.publish_sleepers.load(Ordering::Acquire) > 0 {
             let _guard = pool_lock(&self.shared.publish_lock);
             self.shared.publish_cv.notify_all();
@@ -664,19 +902,32 @@ impl ComputeExecutor {
 
     /// Run unclaimed shards from either active lane, if any.
     pub fn try_help(&self, worker: usize) -> bool {
-        self.try_help_limited(worker, usize::MAX)
+        matches!(
+            self.try_help_limited(worker, usize::MAX),
+            HelpOutcome::Helped
+        )
     }
 
     /// Run at most one unclaimed shard, then return to the external scheduler.
     #[inline]
     pub fn try_help_one(&self, worker: usize) -> bool {
+        matches!(self.try_help_limited(worker, 1), HelpOutcome::Helped)
+    }
+
+    /// Single-scan cooperative help returning whether a shard ran, claimable
+    /// work is transiently busy, or all lanes are idle.
+    #[inline]
+    pub fn try_help_one_status(&self, worker: usize) -> HelpOutcome {
         self.try_help_limited(worker, 1)
     }
 
-    fn try_help_limited(&self, worker: usize, max_shards: usize) -> bool {
-        if self.shared.stop.load(Ordering::Acquire) {
-            return false;
+    fn try_help_limited(&self, worker: usize, max_shards: usize) -> HelpOutcome {
+        if self.shared.stop.load(Ordering::Acquire)
+            || self.shared.active_dispatches.load(Ordering::Acquire) == 0
+        {
+            return HelpOutcome::Idle;
         }
+        let mut saw_busy = false;
         for (lane_index, lane) in self.shared.lanes.iter().enumerate() {
             if lane.closed.load(Ordering::Acquire) {
                 continue;
@@ -691,11 +942,12 @@ impl ComputeExecutor {
             }
             // Keep the stack job alive until this helper has finished using it.
             let _reader = LaneReader::new(&lane.readers);
-            if lane.closed.load(Ordering::Acquire)
-                || lane.job_epoch.load(Ordering::Acquire) != epoch
+            if lane.closed.load(Ordering::SeqCst) || lane.job_epoch.load(Ordering::SeqCst) != epoch
             {
                 continue;
             }
+            // SAFETY: `_reader` was acquired and `closed`/`job_epoch` rechecked
+            // with SeqCst Dekker ordering before materializing `&PoolJob`.
             let job = unsafe { &*(raw as *const PoolJob) };
             let slot = shared_slot(&self.shared, Some(worker));
             let mut local_trace = Vec::new();
@@ -725,8 +977,11 @@ impl ComputeExecutor {
                         ran_count += 1;
                         waits = 0;
                         if ran_count >= max_shards {
-                            flush_trace(&self.shared, slot, &mut local_trace);
-                            return true;
+                            drop(_reader);
+                            if !local_trace.is_empty() {
+                                flush_trace(&self.shared, slot, &mut local_trace);
+                            }
+                            return HelpOutcome::Helped;
                         }
                     }
                     None => {
@@ -740,16 +995,26 @@ impl ComputeExecutor {
                             std::hint::spin_loop();
                             continue;
                         }
+                        if !lane.closed.load(Ordering::Acquire) && lane.claimable() > 0 {
+                            saw_busy = true;
+                        }
                         break;
                     }
                 }
             }
-            if ran {
+            drop(_reader);
+            if !local_trace.is_empty() {
                 flush_trace(&self.shared, slot, &mut local_trace);
-                return true;
+            }
+            if ran {
+                return HelpOutcome::Helped;
             }
         }
-        false
+        if saw_busy {
+            HelpOutcome::Busy
+        } else {
+            HelpOutcome::Idle
+        }
     }
 
     fn run_on<F: Fn(usize) + Sync>(&self, lane_index: usize, parts: usize, f: F) {
@@ -763,23 +1028,34 @@ impl ComputeExecutor {
         stages: usize,
         f: F,
     ) {
-        let preempt = self.shared.preempt_target.get().cloned();
-        if let Some(target) = &preempt {
-            target.store(true, Ordering::Release);
+        assert!(
+            (1..=POOL_MAX_SHARDS).contains(&parts),
+            "ComputeExecutor parts {parts} must be within 1..={POOL_MAX_SHARDS}"
+        );
+        assert!(
+            (1..=POOL_MAX_STAGES).contains(&stages),
+            "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
+        );
+        // Re-entrant dispatch on the same lane from a caller or worker thread
+        // would deadlock on `lane.run_lock`; run sequentially inline instead.
+        if lane_is_active_on_thread(lane_index) {
+            for stage in 0..stages {
+                for shard in 0..parts {
+                    f(shard, stage);
+                }
+            }
+            return;
         }
-        let _preempt = PreemptGuard(preempt);
-        let _dispatch_depth = DispatchDepthGuard::enter();
+        let _preempt = PreemptGuard::enter(&self.shared);
+        let _dispatch_depth = DispatchDepthGuard::enter(lane_index);
         let lane = &self.shared.lanes[lane_index];
         let _single_flight = pool_lock(&lane.run_lock);
         // `parts` is the number of shards, not the number of worker threads.
-        // A caller may hand out more shards than there are workers; the atomic
-        // claim cursor lets the workers drain them without leaving holes.
-        let parts = parts.clamp(1, POOL_MAX_SHARDS);
-        let stages = stages.clamp(1, POOL_MAX_STAGES);
         let total = parts * stages;
         let f_ref: &(dyn Fn(usize, usize) + Sync) = &f;
-        // SAFETY: `run_on_staged` closes the lane and drains `readers` before
-        // returning, so no worker can dereference this stack job afterwards.
+        // SAFETY: `LaneCloseGuard` closes the lane and drains `readers` before
+        // returning (including on unwind), so no worker can dereference this
+        // stack job afterwards.
         let f_static: &'static (dyn Fn(usize, usize) + Sync) =
             unsafe { std::mem::transmute(f_ref) };
         let trace = self
@@ -794,16 +1070,21 @@ impl ComputeExecutor {
             });
         let job = PoolJob { f: f_static, trace };
         let caller_thread = thread::current();
+        let mut close_guard = LaneCloseGuard {
+            shared: &self.shared,
+            lane,
+            published: false,
+            died: None,
+        };
         // SAFETY: `caller_thread` outlives the dispatch; helpers only read this
-        // slot while holding a `LaneReader`, and `readers` is drained before
-        // the slot is cleared below.
+        // slot while holding a `LaneReader`, and `close_guard` drains `readers`
+        // before clearing the slot on drop.
         lane.runner.store(
             &caller_thread as *const thread::Thread as *mut thread::Thread,
             Ordering::Release,
         );
         lane.runner_woken.store(false, Ordering::Release);
         let epoch = lane.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        lane.closed.store(false, Ordering::Release);
         let shape = &*lane.shape;
         shape.0.store(parts, Ordering::Release);
         shape.1.store(stages, Ordering::Release);
@@ -812,22 +1093,26 @@ impl ComputeExecutor {
         }
         lane.completed.store(0, Ordering::Release);
         lane.aborted.store(false, Ordering::Release);
-        // Publish the pointer before its epoch. A worker that observes the
-        // old epoch value retries instead of dereferencing a pointer from the
-        // previous dispatch.
-        lane.job_epoch.store(0, Ordering::Release);
+        // Publish pointer and epoch while lane is still closed, then open the lane
+        // so helpers never observe half-initialized shape/claimed/completed fields.
         lane.job
             .store(&job as *const PoolJob as *mut (), Ordering::Release);
         lane.job_epoch.store(epoch, Ordering::Release);
-        self.wake_external();
-        self.wake_pool();
+        self.shared
+            .active_dispatches
+            .fetch_add(1, Ordering::Release);
+        close_guard.published = true;
+        lane.closed.store(false, Ordering::Release);
+        if total > 1 {
+            self.wake_external();
+            self.wake_pool();
+        }
         // The caller is also a compute resource: it claims and runs shards
         // before it parks, so a missing/slow helper never turns into a
         // 100 µs-per-shard stall. Short dispatches never sleep at all.
         let caller_slot = shared_slot(&self.shared, None);
         let mut local_trace = Vec::new();
         let mut spins = 0u32;
-        let mut died: Option<usize> = None;
         let mut caller_shards = 0u32;
         loop {
             while let Some((shard, stage)) = lane.claim() {
@@ -856,14 +1141,16 @@ impl ComputeExecutor {
             {
                 break;
             }
-            if !self.shared.dead.is_empty() && spins % DEATH_CHECK_EVERY == 0 {
+            if !self.shared.dead.is_empty()
+                && (spins % DEATH_CHECK_EVERY == 0 || spins >= CALLER_SPIN)
+            {
                 if let Some(worker) = self
                     .shared
                     .dead
                     .iter()
                     .position(|dead| dead.load(Ordering::Acquire))
                 {
-                    died.get_or_insert(worker);
+                    close_guard.died.get_or_insert(worker);
                     break;
                 }
             }
@@ -880,31 +1167,11 @@ impl ComputeExecutor {
                 thread::park_timeout(POLL_PARK);
             }
         }
-        flush_trace(&self.shared, caller_slot, &mut local_trace);
-        // No new shard can be claimed once the lane is closing; wait until
-        // every worker that may touch the job has left before dropping it.
-        lane.closed.store(true, Ordering::Release);
-        while lane.readers.load(Ordering::Acquire) > 0 {
-            if died.is_none() && !self.shared.dead.is_empty() {
-                if let Some(worker) = self
-                    .shared
-                    .dead
-                    .iter()
-                    .position(|dead| dead.load(Ordering::Acquire))
-                {
-                    died = Some(worker);
-                }
-            }
-            if spins < CALLER_SPIN {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                thread::park_timeout(POOL_PARK_SLICE);
-            }
+        if !local_trace.is_empty() {
+            flush_trace(&self.shared, caller_slot, &mut local_trace);
         }
-        lane.job_epoch.store(0, Ordering::Release);
-        lane.job.store(std::ptr::null_mut(), Ordering::Release);
-        lane.runner.store(std::ptr::null_mut(), Ordering::Release);
+        let died = close_guard.died;
+        drop(close_guard);
         if lane.aborted.load(Ordering::Acquire) {
             resume_lane_panic(lane);
         }
@@ -925,13 +1192,14 @@ impl ComputeExecutor {
 #[cold]
 #[inline(never)]
 fn record_panic(lane: &Lane, payload: Box<dyn std::any::Any + Send>) {
-    // Abort the rest of the dispatch first: a stage body that panicked must
-    // not let the next stage run on half-written state.
-    lane.aborted.store(true, Ordering::Release);
-    let mut panic_slot = pool_lock(&lane.panic);
-    if panic_slot.is_none() {
-        *panic_slot = Some(payload);
+    // Store the panic payload before publishing `aborted`.
+    {
+        let mut panic_slot = pool_lock(&lane.panic);
+        if panic_slot.is_none() {
+            *panic_slot = Some(payload);
+        }
     }
+    lane.aborted.store(true, Ordering::Release);
 }
 
 #[cold]
@@ -988,10 +1256,12 @@ fn run_shard(
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
+    let _lane_guard = DispatchDepthGuard::enter(lane_index);
     let _ = catch_unwind(AssertUnwindSafe(|| f(shard, stage))).map_err(|payload| {
         panicked = true;
         record_panic(lane, payload);
     });
+    drop(_lane_guard);
     if let (Some(trace), Some(start)) = (job.trace, trace_start) {
         record_compute_span(trace, lane_index, shard, worker, start, local_trace);
     }
@@ -1056,21 +1326,22 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
             if raw.is_null() {
                 continue;
             }
-            // SAFETY: `job_epoch` was observed for this epoch and the caller
-            // keeps the stack job alive until `readers` reaches zero.
-            let job = unsafe { &*(raw as *const PoolJob) };
             let _reader = LaneReader::new(&lane.readers);
-            if lane.closed.load(Ordering::Acquire)
-                || lane.job_epoch.load(Ordering::Acquire) != epoch
+            if lane.closed.load(Ordering::SeqCst) || lane.job_epoch.load(Ordering::SeqCst) != epoch
             {
                 continue;
             }
+            // SAFETY: `_reader` was acquired and `closed`/`job_epoch` rechecked
+            // with SeqCst Dekker ordering before materializing `&PoolJob`.
+            let job = unsafe { &*(raw as *const PoolJob) };
+            let mut claimed_any = false;
             while let Some((shard, stage)) = lane.claim() {
                 if lane.closed.load(Ordering::Acquire)
                     || lane.job_epoch.load(Ordering::Acquire) != epoch
                 {
                     break;
                 }
+                claimed_any = true;
                 run_shard(
                     &sh,
                     job,
@@ -1083,8 +1354,13 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                     &mut local_trace,
                 );
             }
-            flush_trace(&sh, slot, &mut local_trace);
-            worked = true;
+            drop(_reader);
+            if !local_trace.is_empty() {
+                flush_trace(&sh, slot, &mut local_trace);
+            }
+            if claimed_any {
+                worked = true;
+            }
         }
         if sh.stop.load(Ordering::Acquire) {
             return;
@@ -1100,7 +1376,7 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                     .origin
                     .elapsed()
                     .as_nanos()
-                    .saturating_sub(sh.last_publish_nanos.load(Ordering::Relaxed) as u128);
+                    .saturating_sub(sh.last_publish_nanos.0.load(Ordering::Relaxed) as u128);
                 if since_publish < HOT_WINDOW_NANOS {
                     std::hint::spin_loop();
                     continue;
@@ -1109,17 +1385,20 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                 std::hint::spin_loop();
                 continue;
             }
-            // Sleep until a dispatch publishes. The lock is only taken to
-            // make the sleeper registration visible to `wake_pool`, so no
-            // wake can be lost between the check and the wait.
+            let seen_publish = sh.publish_seq.load(Ordering::Acquire);
             let guard = pool_lock(&sh.publish_lock);
-            sh.publish_sleepers.fetch_add(1, Ordering::AcqRel);
-            drop(
-                sh.publish_cv
-                    .wait_timeout(guard, POOL_PARK_SLICE)
-                    .unwrap_or_else(recover_poisoned),
-            );
-            sh.publish_sleepers.fetch_sub(1, Ordering::AcqRel);
+            sh.publish_sleepers.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !sh.stop.load(Ordering::Acquire)
+                && sh.publish_seq.load(Ordering::Acquire) == seen_publish
+            {
+                drop(
+                    sh.publish_cv
+                        .wait_timeout(guard, POOL_PARK_SLICE)
+                        .unwrap_or_else(recover_poisoned),
+                );
+            }
+            sh.publish_sleepers.fetch_sub(1, Ordering::Release);
             spins = 0;
         } else {
             spins = 0;

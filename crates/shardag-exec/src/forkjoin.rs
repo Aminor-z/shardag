@@ -88,6 +88,9 @@ struct Shared {
     /// 本次派发已中止（某个 stage body panic）：所有参与者都跳过剩余 stage，
     /// 只递减 `remaining`。下一次派发开始时清零。
     aborted: Padded<AtomicBool>,
+    /// 该 worker 最近完成的派发 epoch，用来防止「完成当前派发后才死亡的 worker」
+    /// 让 `scan_dead_if_fatal` 误判为已无人执行当前 `job`。
+    done_epoch: Vec<AtomicU64>,
     /// 该 worker 的线程已经退出（正常停止或 panic）；`run` 据此拒绝无限等待。
     dead: Vec<AtomicBool>,
     /// 快速哨兵：只有任一 worker 退出后才扫描 `dead[..]`。
@@ -105,9 +108,10 @@ struct Shared {
     stage_cv: Condvar,
     /// 屏障等待者计数（只在 >0 时才需要 `notify_all`）。
     stage_sleepers: Padded<AtomicUsize>,
-    /// 任务完成标志 + 条件变量：最后一个参与者置位并按需唤醒主线程。
-    /// 只有「最后一个完成者」和「主线程」碰这把锁，不与 worker 数量成比例。
-    done: Mutex<bool>,
+    /// 任务完成快路径标志 + 主线程睡眠位（避免未睡眠时的 `done` 锁与 `notify_one`）。
+    done_flag: Padded<AtomicBool>,
+    main_sleeping: Padded<AtomicBool>,
+    done: Mutex<()>,
     finish: Condvar,
     /// run() 单飞：ForkJoin 是 Sync，但同一时刻只能有一个任务。
     run_lock: Mutex<()>,
@@ -116,10 +120,10 @@ struct Shared {
 }
 
 pub struct ForkJoin {
-    shared: Arc<Shared>,
+    shared: Option<Arc<Shared>>,
     handles: Vec<thread::JoinHandle<()>>,
     /// When set, this is an adapter over a runtime-owned compute executor;
-    /// `shared`/`handles` are unused and no private threads are created.
+    /// `shared`/`handles` are `None`/empty and no private threads are created.
     compute: Option<Arc<ComputeExecutor>>,
 }
 
@@ -162,14 +166,9 @@ impl ForkJoin {
 
     /// 创建池子并把失败作为 [`ForkJoinError`] 返回（不 panic）。
     pub fn try_new(parts: usize, spin_limit: u32) -> Result<Self, ForkJoinError> {
-        if parts == 0 {
+        if parts == 0 || parts > PARTS_MASK as usize {
             return Err(ForkJoinError::InvalidParts);
         }
-        assert!(
-            parts <= PARTS_MASK as usize,
-            "ForkJoin 的 worker 数上限 {}",
-            PARTS_MASK
-        );
         let shared = Arc::new(Shared {
             parts,
             epoch: AtomicU64::new(0),
@@ -178,6 +177,7 @@ impl ForkJoin {
             remaining: Padded(AtomicUsize::new(0)),
             barrier: Padded(AtomicUsize::new(0)),
             aborted: Padded(AtomicBool::new(false)),
+            done_epoch: (0..parts).map(|_| AtomicU64::new(0)).collect(),
             dead: (0..parts).map(|_| AtomicBool::new(false)).collect(),
             any_dead: AtomicBool::new(false),
             fault: (0..parts).map(|_| AtomicBool::new(false)).collect(),
@@ -188,7 +188,9 @@ impl ForkJoin {
             stage: Mutex::new(()),
             stage_cv: Condvar::new(),
             stage_sleepers: Padded(AtomicUsize::new(0)),
-            done: Mutex::new(false),
+            done_flag: Padded(AtomicBool::new(false)),
+            main_sleeping: Padded(AtomicBool::new(false)),
+            done: Mutex::new(()),
             finish: Condvar::new(),
             run_lock: Mutex::new(()),
             cv: Condvar::new(),
@@ -219,7 +221,7 @@ impl ForkJoin {
             }
         }
         Ok(ForkJoin {
-            shared,
+            shared: Some(shared),
             handles,
             compute: None,
         })
@@ -228,33 +230,8 @@ impl ForkJoin {
     /// Build a non-owning adapter over a shared compute executor. The caller
     /// owns the worker lifetime; this object must not outlive it.
     pub fn from_executor(executor: Arc<ComputeExecutor>) -> Self {
-        let parts = executor.parts();
-        let shared = Arc::new(Shared {
-            parts,
-            epoch: AtomicU64::new(0),
-            run_parts: AtomicU64::new(0),
-            job: AtomicPtr::new(std::ptr::null_mut()),
-            remaining: Padded(AtomicUsize::new(0)),
-            barrier: Padded(AtomicUsize::new(0)),
-            aborted: Padded(AtomicBool::new(false)),
-            dead: Vec::new(),
-            any_dead: AtomicBool::new(false),
-            fault: Vec::new(),
-            stop: AtomicBool::new(false),
-            panic: Mutex::new(None),
-            sleepers: Padded(AtomicUsize::new(0)),
-            sleepers_lock: Mutex::new(()),
-            stage: Mutex::new(()),
-            stage_cv: Condvar::new(),
-            stage_sleepers: Padded(AtomicUsize::new(0)),
-            done: Mutex::new(false),
-            finish: Condvar::new(),
-            run_lock: Mutex::new(()),
-            cv: Condvar::new(),
-            spin_limit: 0,
-        });
         Self {
-            shared,
+            shared: None,
             handles: Vec::new(),
             compute: Some(executor),
         }
@@ -262,9 +239,10 @@ impl ForkJoin {
 
     #[inline]
     pub fn parts(&self) -> usize {
-        self.compute
-            .as_ref()
-            .map_or(self.shared.parts, |compute| compute.parts())
+        self.compute.as_ref().map_or_else(
+            || self.shared.as_ref().expect("owned ForkJoin").parts,
+            |compute| compute.parts(),
+        )
     }
 
     /// The shared compute executor backing this fork/join adapter, if any.
@@ -279,6 +257,8 @@ impl ForkJoin {
             return compute.parts();
         }
         self.shared
+            .as_ref()
+            .expect("owned ForkJoin")
             .dead
             .iter()
             .filter(|flag| !flag.load(Ordering::Acquire))
@@ -291,6 +271,8 @@ impl ForkJoin {
             return false;
         }
         self.shared
+            .as_ref()
+            .expect("owned ForkJoin")
             .dead
             .get(worker)
             .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -300,13 +282,16 @@ impl ForkJoin {
     /// `run` 在 worker 死亡时是有界返回而不是 100% CPU 自旋。
     #[doc(hidden)]
     pub fn inject_worker_fault(&self, worker: usize) {
-        if self.compute.is_some() {
+        let Some(shared) = &self.shared else {
             return;
-        }
-        if let Some(flag) = self.shared.fault.get(worker) {
+        };
+        if let Some(flag) = shared.fault.get(worker) {
             flag.store(true, Ordering::Release);
         }
-        self.shared.cv.notify_all();
+        {
+            let _guard = lock(&shared.sleepers_lock);
+            shared.cv.notify_all();
+        }
         for h in &self.handles {
             h.thread().unpark();
         }
@@ -361,11 +346,13 @@ impl ForkJoin {
         }
         // 上一个任务 panic 会让守卫在 unwind 中释放并中毒；池本身仍可用，
         // 所以这里取回 poisoned 内部值而不是再次 panic。
-        let _single_flight = lock(&self.shared.run_lock);
-        assert!(parts <= self.shared.parts);
+        let shared = self.shared.as_ref().expect("owned ForkJoin");
+        let _single_flight = lock(&shared.run_lock);
+        assert!(parts <= shared.parts);
         assert!(parts > 0 && stages > 0);
         // SAFETY: the main thread blocks in `run` until every participant has
-        // finished every stage, so the borrow of `f` outlives all worker uses.
+        // finished every stage (or every non-finished participant has died),
+        // so the borrow of `f` outlives all worker uses.
         let f_ref: &(dyn Fn(usize, usize) + Sync) = &f;
         let f_static: &'static (dyn Fn(usize, usize) + Sync) =
             unsafe { std::mem::transmute(f_ref) };
@@ -373,51 +360,55 @@ impl ForkJoin {
             f: f_static,
             stages,
         };
-        self.shared.job.store(
+        shared.job.store(
             &job as *const Job as *mut (),
             // Release：worker 读到 epoch 之后看到的 `job`/`run_parts` 一定是本次的。
             Ordering::Release,
         );
-        self.shared.remaining.store(parts, Ordering::Relaxed);
-        self.shared.barrier.store(0, Ordering::Relaxed);
-        self.shared.aborted.store(false, Ordering::Relaxed);
-        *lock(&self.shared.done) = false;
+        shared.remaining.store(parts, Ordering::Relaxed);
+        shared.barrier.store(0, Ordering::Relaxed);
+        shared.aborted.store(false, Ordering::Relaxed);
+        shared.done_flag.store(false, Ordering::Relaxed);
+        shared.main_sleeping.store(false, Ordering::Relaxed);
         // 顺序很重要：`run_parts` 必须**先于** epoch 发布落盘，否则 worker 看到
         // 新 epoch 却读到旧分片数会把自己判成旁观者、永不递减 `remaining`
         // （主线程随即永久等待）。`run_lock` 保证单飞，所以 load+store 安全。
-        let mut epoch = self.shared.epoch.load(Ordering::Relaxed) + 1;
+        let mut epoch = shared.epoch.load(Ordering::Relaxed) + 1;
         if epoch >= MAX_EPOCH {
             // `run_parts` 只有高 48 位放 epoch：先发布一次 `epoch=0, parts=0`
             // 的空派发，让所有 worker 的 `seen` 归零（`parts=0` 时没有 worker
             // 会解引用 `job`），再从 1 重新计数。文档化上限见 `MAX_EPOCH`。
-            self.shared.run_parts.store(0, Ordering::Release);
-            self.shared.epoch.store(0, Ordering::Release);
+            shared.run_parts.store(0, Ordering::Release);
+            shared.epoch.store(0, Ordering::Release);
+            for slot in &shared.done_epoch {
+                slot.store(0, Ordering::Release);
+            }
             epoch = 1;
         }
         debug_assert!(epoch < MAX_EPOCH, "ForkJoin epoch 超出 48 位编码上限");
-        self.shared
+        shared
             .run_parts
             .store((epoch << PARTS_BITS) | parts as u64, Ordering::Release);
         // Release 发布：看到本 epoch 的 worker 一定能看到本次的 job / run_parts。
-        self.shared.epoch.store(epoch, Ordering::Release);
+        shared.epoch.store(epoch, Ordering::Release);
         // Dekker 屏障：防止「发布 epoch 与读取 sleepers」和「worker 递增 sleepers
         // 与重读 epoch」同时重排导致丢唤醒。
         fence(Ordering::SeqCst);
         // 一次 futex 唤醒所有睡着的 worker；没人睡就完全不进内核也不拿锁。
-        if self.shared.sleepers.load(Ordering::Acquire) > 0 {
-            let _g = lock(&self.shared.sleepers_lock);
-            self.shared.cv.notify_all();
+        if shared.sleepers.load(Ordering::Acquire) > 0 {
+            let _g = lock(&shared.sleepers_lock);
+            shared.cv.notify_all();
         }
         let mut spins = 0u32;
         let mut died: Option<usize> = None;
         loop {
-            if self.shared.remaining.load(Ordering::Acquire) == 0 {
+            if shared.remaining.load(Ordering::Acquire) == 0 {
                 break;
             }
             // 死亡扫描不便宜（每个参与者一次原子读），先看 `any_dead` 快速位。
-            if self.shared.any_dead.load(Ordering::Relaxed)
+            if shared.any_dead.load(Ordering::Acquire)
                 && (spins % 512 == 0 || spins >= MAIN_SPIN)
-                && let Some(worker) = scan_dead_if_fatal(&self.shared, parts)
+                && let Some(worker) = scan_dead_if_fatal(shared, parts, epoch)
             {
                 died = Some(worker);
                 break;
@@ -427,20 +418,19 @@ impl ForkJoin {
                 std::hint::spin_loop();
                 continue;
             }
-            // 完成信号由「最后一个完成者」置位并 notify_one，所以这里不会
-            // 靠固定超时兜底（超时只用于死亡检测的粒度）。
-            if park_for_finish(&self.shared) {
+            // 完成信号由「最后一个完成者」置位并按需 notify_one，超时只用于死亡检测粒度。
+            if park_for_finish(shared) {
                 break;
             }
         }
         if let Some(worker) = died {
-            if self.shared.aborted.load(Ordering::Acquire) {
-                maybe_resume_panic(&self.shared);
+            if shared.aborted.load(Ordering::Acquire) {
+                maybe_resume_panic(shared);
             }
             return Err(ForkJoinError::WorkerDied { worker, parts });
         }
-        if self.shared.aborted.load(Ordering::Acquire) {
-            maybe_resume_panic(&self.shared);
+        if shared.aborted.load(Ordering::Acquire) {
+            maybe_resume_panic(shared);
         }
         Ok(())
     }
@@ -448,10 +438,12 @@ impl ForkJoin {
 
 impl Drop for ForkJoin {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        {
-            let _g = lock(&self.shared.sleepers_lock);
-            self.shared.cv.notify_all();
+        if let Some(shared) = &self.shared {
+            shared.stop.store(true, Ordering::Release);
+            {
+                let _g = lock(&shared.sleepers_lock);
+                shared.cv.notify_all();
+            }
         }
         for h in self.handles.drain(..) {
             h.thread().unpark();
@@ -474,14 +466,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cold]
 #[inline(never)]
-fn scan_dead_if_fatal(sh: &Shared, parts: usize) -> Option<usize> {
-    let dead = (0..parts)
-        .filter(|w| sh.dead[*w].load(Ordering::Acquire))
-        .count();
-    if dead > 0 && sh.remaining.load(Ordering::Acquire) <= dead {
-        return (0..parts).find(|w| sh.dead[*w].load(Ordering::Acquire));
+fn scan_dead_if_fatal(sh: &Shared, parts: usize, epoch: u64) -> Option<usize> {
+    let mut first_dead = None;
+    for w in 0..parts {
+        if sh.done_epoch[w].load(Ordering::Acquire) == epoch {
+            continue;
+        }
+        if sh.dead[w].load(Ordering::Acquire) {
+            first_dead.get_or_insert(w);
+            continue;
+        }
+        // A living worker has not finished this epoch yet; keep waiting so we
+        // never drop the stack `Job` while it may still execute `f`.
+        return None;
     }
-    None
+    first_dead
 }
 
 #[cold]
@@ -519,21 +518,19 @@ fn record_worker_panic(sh: &Shared, payload: Box<dyn std::any::Any + Send>) {
 #[cold]
 #[inline(never)]
 fn park_for_finish(sh: &Shared) -> bool {
-    let mut done = lock(&sh.done);
-    if !*done {
-        let (guard, _) = sh
-            .finish
-            .wait_timeout(done, PARK_SLICE)
-            .unwrap_or_else(recover_poisoned);
-        done = guard;
+    let guard = lock(&sh.done);
+    sh.main_sleeping.store(true, Ordering::Release);
+    fence(Ordering::SeqCst);
+    if sh.done_flag.load(Ordering::Acquire) {
+        sh.main_sleeping.store(false, Ordering::Release);
+        return sh.remaining.load(Ordering::Acquire) == 0;
     }
-    if *done {
-        drop(done);
-        if sh.remaining.load(Ordering::Acquire) == 0 {
-            return true;
-        }
-    }
-    false
+    let _ = sh
+        .finish
+        .wait_timeout(guard, PARK_SLICE)
+        .unwrap_or_else(recover_poisoned);
+    sh.main_sleeping.store(false, Ordering::Release);
+    sh.remaining.load(Ordering::Acquire) == 0
 }
 
 #[cold]
@@ -596,7 +593,7 @@ fn barrier_wait(sh: &Shared, parts: usize, target: usize) -> bool {
         if sh.barrier.load(Ordering::Acquire) >= target {
             return !sh.aborted.load(Ordering::Acquire);
         }
-        if (sh.any_dead.load(Ordering::Relaxed) || spins % 512 == 0) && any_worker_dead(sh, parts) {
+        if sh.any_dead.load(Ordering::Acquire) && any_worker_dead(sh, parts) {
             return false;
         }
         if spins < BARRIER_SPIN {
@@ -699,14 +696,19 @@ fn worker(w: usize, sh: Arc<Shared>) {
                             // 其他参与者在 stage body 期间中止了本派发。
                             break;
                         }
-                        // stage 完成计数：所有参与者都做完 stage s 之后
-                        // barrier 才达到 (s+1)*parts。
-                        barrier_release(&sh, parts);
+                        // stage 完成计数：最后一个 stage 没有后续等待者，跳过屏障。
+                        if stage + 1 < job.stages {
+                            barrier_release(&sh, parts);
+                        }
                     }
+                    sh.done_epoch[w].store(e, Ordering::Release);
                     if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let mut done = lock(&sh.done);
-                        *done = true;
-                        sh.finish.notify_one();
+                        sh.done_flag.store(true, Ordering::Release);
+                        fence(Ordering::SeqCst);
+                        if sh.main_sleeping.load(Ordering::Acquire) {
+                            let _done = lock(&sh.done);
+                            sh.finish.notify_one();
+                        }
                     }
                 }
             }

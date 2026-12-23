@@ -12,7 +12,7 @@ use crate::shard::{
     DEFAULT_SHARD_TASKS, ShardClaimer, ShardColumns, ShardLayout, ShardPart, ShardParts,
     ShardRange, ShardView, Sharded,
 };
-use crate::stage::StagePolicy;
+use crate::stage::{StageAccess, StagePolicy};
 use crate::task::{
     DEFAULT_OUTPUT, DeviceClass, ExternalOp, ExternalPrepareFn, ExternalSubmitRequest, Output,
     OutputHandle, ResourceLock, ScopeName, SkipPolicy, TaskContext, TaskContinuation, TaskError,
@@ -380,13 +380,12 @@ impl DagRegistry {
         }
     }
 
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     fn qualified(&self, name: &str) -> String {
-        let namespace = self.namespace.trim_end_matches('.');
-        if namespace.is_empty() || name == namespace || name.starts_with(&format!("{namespace}.")) {
-            name.to_string()
-        } else {
-            format!("{namespace}.{name}")
-        }
+        crate::graph::qualify_name(&self.namespace, name)
     }
 
     pub fn register<F>(&mut self, name: &str, f: F) -> Result<TaskId, RegistryError>
@@ -1047,10 +1046,14 @@ impl DagRegistry {
                 body(ctx, view)
             },
             move |ctx, shard| {
-                skip_data
-                    .view(ctx, shard as u32)
-                    .is_empty()
-                    .unwrap_or(true)
+                let view = skip_data.view(ctx, shard as u32);
+                let Ok(shard_count) = view.shard_count() else {
+                    return false;
+                };
+                if shard == 0 && shard_count > slot_cap_u32 {
+                    return false;
+                }
+                view.is_empty().unwrap_or(false)
             },
             Vec::new,
             |_ctx| false,
@@ -1081,7 +1084,11 @@ impl DagRegistry {
         }
         let body = Arc::new(body);
         let skip_data = data_task;
-        let slot_cap = policy.max_tasks.max(1);
+        let slot_cap = if policy.access == StageAccess::Serial {
+            1
+        } else {
+            policy.max_tasks.max(1)
+        };
         let slot_cap_u32 = u32::try_from(slot_cap).unwrap_or(u32::MAX);
         self.register_ordered_group(
             name,
@@ -1102,8 +1109,11 @@ impl DagRegistry {
             },
             move |ctx, shard| {
                 let Ok(source) = ctx.get::<D>(skip_data) else {
-                    return true;
+                    return false;
                 };
+                if shard == 0 && source.shard_count() > slot_cap_u32 {
+                    return false;
+                }
                 source.view(shard as u32).is_none_or(|view| view.is_empty())
             },
             Vec::new,
@@ -1247,6 +1257,11 @@ impl DagRegistry {
             RegistryError::InvalidGraph("task group has too many tasks".to_string())
         })?;
         let spec = ShardLayout::new(task_count, 1);
+        self.check_name(name)?;
+        for range in spec.ranges() {
+            let shard_name = format!("{name}.{}", range.index);
+            self.check_name(&shard_name)?;
+        }
         let body = Arc::new(body);
         let skip_if = Arc::new(skip_if);
         let default_outputs = Arc::new(default_outputs);
@@ -1310,9 +1325,15 @@ impl DagRegistry {
             task_count,
             move |ctx, range| body(ctx, range).map(output),
             move |ctx, tasks| {
-                let mut merged = Vec::new();
+                let mut parts = Vec::with_capacity(tasks.len());
+                let mut total = 0usize;
                 for id in tasks {
                     let part = ctx.get::<Vec<T>>(*id)?;
+                    total += part.len();
+                    parts.push(part);
+                }
+                let mut merged = Vec::with_capacity(total);
+                for part in parts {
                     merged.extend(part.iter().cloned());
                 }
                 Ok(output(merged))
@@ -1344,10 +1365,15 @@ impl DagRegistry {
         MS: Fn(&TaskContext) -> bool + Send + Sync + 'static,
         MD: Fn() -> Vec<T> + Send + Sync + 'static,
     {
+        let max_tasks = if policy.access == StageAccess::Serial {
+            1
+        } else {
+            policy.max_tasks
+        };
         self.register_ordered_group(
             name,
             deps,
-            policy.max_tasks,
+            max_tasks,
             body,
             skip_if,
             default_outputs,
@@ -1443,10 +1469,15 @@ impl DagRegistry {
         MS: Fn(&TaskContext) -> bool + Send + Sync + 'static,
         MD: Fn() -> Vec<T> + Send + Sync + 'static,
     {
+        let max_tasks = if policy.access == StageAccess::Serial {
+            1
+        } else {
+            policy.max_tasks
+        };
         self.register_claim_group(
             name,
             deps,
-            policy.max_tasks,
+            max_tasks,
             body,
             skip_if,
             default_outputs,

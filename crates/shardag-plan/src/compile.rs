@@ -1,7 +1,7 @@
 //! Static DAG compiler producing immutable execution plans and compile-time
 //! diagnostics.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use shardag_graph::{
@@ -563,10 +563,10 @@ impl CompiledPlan {
         let mut max_fan_in = 0u32;
         let mut task_edges = 0u32;
         for (task, task_deps) in deps.iter().enumerate() {
-            let deg = task_deps.len() as u32;
+            let deg = u32::try_from(task_deps.len()).unwrap_or(u32::MAX);
             initial_indegree[task] = deg;
             max_fan_in = max_fan_in.max(deg);
-            task_edges += deg;
+            task_edges = task_edges.saturating_add(deg);
             for &dep in task_deps {
                 dependents[dep.index()].push(TaskId::new(task));
             }
@@ -607,6 +607,15 @@ impl CompiledPlan {
             layout.ensure_named(*task, name);
         }
 
+        for &id in &parts.retained_ids {
+            layout.ensure_id(id);
+        }
+        for ids in &parts.id_deps {
+            for &id in ids {
+                layout.ensure_id(id);
+            }
+        }
+
         let mut default_consumer_counts = vec![0u32; n];
         let mut named_consumer_counts = vec![0u32; layout.named_count()];
         let mut dep_default = vec![Vec::new(); n];
@@ -614,7 +623,7 @@ impl CompiledPlan {
         let mut output_edges = 0u32;
         for (task, reqs) in dep_outputs.iter().enumerate() {
             for (producer, name) in reqs {
-                output_edges += 1;
+                output_edges = output_edges.saturating_add(1);
                 match layout
                     .slot(*producer, name)
                     .expect("layout allocated all declared dependency outputs")
@@ -644,7 +653,7 @@ impl CompiledPlan {
         for &id in &parts.retained_ids {
             let slot = layout
                 .slot_for_id(id)
-                .unwrap_or_else(|| layout.ensure_id(id));
+                .expect("layout allocated all retained ids");
             match slot {
                 OutputSlot::Default(task) => default_retained[task.index()] = true,
                 OutputSlot::Named(slot) => named_retained[slot] = true,
@@ -656,7 +665,7 @@ impl CompiledPlan {
             for &id in ids {
                 let slot = layout
                     .slot_for_id(id)
-                    .unwrap_or_else(|| layout.ensure_id(id));
+                    .expect("layout allocated all dependency ids");
                 match slot {
                     OutputSlot::Default(task) => default_consumer_counts[task.index()] += 1,
                     OutputSlot::Named(slot) => named_consumer_counts[slot] += 1,
@@ -687,7 +696,7 @@ impl CompiledPlan {
         let mut max_ready_width = 0u32;
         while !current.is_empty() {
             current.sort_unstable();
-            max_ready_width = max_ready_width.max(current.len() as u32);
+            max_ready_width = max_ready_width.max(u32::try_from(current.len()).unwrap_or(u32::MAX));
             let mut next = Vec::new();
             for &id in &current {
                 topo_order.push(id);
@@ -720,12 +729,14 @@ impl CompiledPlan {
             }
         }
 
-        let mut all_names: BTreeSet<&str> = BTreeSet::new();
+        let mut all_names: Vec<&str> = Vec::new();
         for resources in &parts.resources {
             for name in resources {
-                all_names.insert(name.as_str());
+                all_names.push(name.as_str());
             }
         }
+        all_names.sort_unstable();
+        all_names.dedup();
         let resource_names: Vec<String> = all_names.into_iter().map(str::to_owned).collect();
         let name_to_resource: HashMap<&str, ResourceId> = resource_names
             .iter()
@@ -757,11 +768,9 @@ impl CompiledPlan {
                     .collect()
             })
             .collect();
-        let event_edges: u32 = parts
-            .event_joins
-            .iter()
-            .map(|joins| joins.len() as u32)
-            .sum();
+        let event_edges: u32 = parts.event_joins.iter().fold(0u32, |acc, joins| {
+            acc.saturating_add(u32::try_from(joins.len()).unwrap_or(u32::MAX))
+        });
         let has_events = event_edges > 0 || event_emits.iter().any(|emits| !emits.is_empty());
 
         let task_phases = parts.task_phases;
@@ -791,15 +800,14 @@ impl CompiledPlan {
             tag_edges: parts
                 .after_task_tags
                 .iter()
-                .map(|tags| tags.len() as u32)
-                .sum::<u32>()
-                + parts
-                    .join_output_tags
-                    .iter()
-                    .map(|tags| tags.len() as u32)
-                    .sum::<u32>(),
+                .fold(0u32, |acc, tags| {
+                    acc.saturating_add(u32::try_from(tags.len()).unwrap_or(u32::MAX))
+                })
+                .saturating_add(parts.join_output_tags.iter().fold(0u32, |acc, tags| {
+                    acc.saturating_add(u32::try_from(tags.len()).unwrap_or(u32::MAX))
+                })),
             phase_counts,
-            external_tasks: external_task_count as u32,
+            external_tasks: u32::try_from(external_task_count).unwrap_or(u32::MAX),
         };
 
         CompiledPlan {

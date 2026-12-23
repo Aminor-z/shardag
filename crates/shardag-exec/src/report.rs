@@ -249,19 +249,29 @@ impl RunReport {
         self.take_slot(slot)
     }
 
+    /// Remove a typed [`Output`] and return it without cloning when the report
+    /// owns the last reference.
+    pub fn take_output<T: Any + Send + Sync + Clone>(&mut self, output: Output<T>) -> Option<T> {
+        self.take_named(output.task(), DEFAULT_OUTPUT)
+    }
+
     /// Moving form of [`Self::get_key`].
     pub fn take_key<T: Any + Send + Sync + Clone>(&mut self, key: OutputKey) -> Option<T> {
         self.take_slot(key.slot())
     }
 
     fn take_slot<T: Any + Send + Sync + Clone>(&mut self, slot: OutputSlot) -> Option<T> {
+        let existing = self.outputs.get(slot)?;
+        if !existing.as_ref().is::<T>() {
+            return None;
+        }
         let output = self.outputs.take(slot)?;
         match output.downcast::<T>() {
             Ok(arc) => match Arc::try_unwrap(arc) {
                 Ok(value) => Some(value),
                 Err(arc) => Some((*arc).clone()),
             },
-            Err(_) => None,
+            Err(_) => unreachable!("verified output type before taking"),
         }
     }
 

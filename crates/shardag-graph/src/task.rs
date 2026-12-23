@@ -784,7 +784,7 @@ impl SkipPolicy {
 /// Storage tier for a compiled output slot.
 ///
 /// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutputSlot {
     /// Default output indexed directly by `TaskId`.
     Default(TaskId),
@@ -836,19 +836,35 @@ impl OutputLayout {
 
     /// Plan plumbing: bind a task's default [`OutputId`] to its default slot.
     pub fn bind_default_id(&mut self, task: TaskId, id: OutputId) {
-        self.id_slots[id.index()] = Some(OutputSlot::Default(task));
-        self.id_producers[id.index()] = Some(task);
+        let index = id.index();
+        assert!(
+            index < self.id_slots.len(),
+            "output id {id} out of bounds for layout ({})",
+            self.id_slots.len()
+        );
+        self.id_slots[index] = Some(OutputSlot::Default(task));
+        self.id_producers[index] = Some(task);
     }
 
     /// Plan plumbing: bind the unique producer for an [`OutputId`].
     pub fn bind_producer(&mut self, task: TaskId, id: OutputId) {
-        if let Some(slot) = self.id_slots.get_mut(id.index()) {
-            if slot.is_none() {
-                *slot = Some(OutputSlot::Named(self.named_count));
-                self.named_count += 1;
-            }
-            self.id_producers[id.index()] = Some(task);
+        let index = id.index();
+        assert!(
+            index < self.id_slots.len(),
+            "output id {id} out of bounds for layout ({})",
+            self.id_slots.len()
+        );
+        if self.id_slots[index].is_none() {
+            self.id_slots[index] = Some(OutputSlot::Named(self.named_count));
+            self.named_count += 1;
         }
+        if let Some(existing) = self.id_producers[index] {
+            assert_eq!(
+                existing, task,
+                "output id {id} already bound to task {existing}, cannot rebind to {task}"
+            );
+        }
+        self.id_producers[index] = Some(task);
     }
 
     /// Exec plumbing: return the unique producer registered for `id`.
@@ -881,7 +897,12 @@ impl OutputLayout {
     /// Plan plumbing: ensure an [`OutputSlot`] exists for `id`.
     pub fn ensure_id(&mut self, id: OutputId) -> OutputSlot {
         let index = id.index();
-        if let Some(slot) = self.id_slots.get(index).copied().flatten() {
+        assert!(
+            index < self.id_slots.len(),
+            "output id {id} out of bounds for layout ({})",
+            self.id_slots.len()
+        );
+        if let Some(slot) = self.id_slots[index] {
             return slot;
         }
         let slot = OutputSlot::Named(self.named_count);
@@ -1019,18 +1040,38 @@ pub fn validate_task_outputs(
             )));
         }
     }
-    for &output_id in declared_id_outputs {
-        if !values.contains_id(output_id) {
-            return Err(TaskError::new(format!(
-                "declared output id {output_id} was not produced"
-            )));
-        }
-    }
     let id_pairs = values.id_pairs();
     let use_set = id_pairs.len() > 8;
+    if !use_set {
+        for &output_id in declared_id_outputs {
+            if !values.contains_id(output_id) {
+                return Err(TaskError::new(format!(
+                    "declared output id {output_id} was not produced"
+                )));
+            }
+        }
+    }
     let mut small = [OutputId::from_u32(0); 8];
     let mut small_len = 0usize;
     let mut large = BTreeSet::new();
+    let mut written_slots: BTreeSet<OutputSlot> = BTreeSet::new();
+    let check_slots = !id_pairs.is_empty() && (values.default.is_some() || values.named.is_some());
+    if check_slots {
+        if values.default.is_some() {
+            written_slots.insert(OutputSlot::Default(task));
+        }
+        if let Some(named) = values.named.as_ref() {
+            for name in named.keys() {
+                if let Some(slot) = layout.slot(task, name)
+                    && !written_slots.insert(slot)
+                {
+                    return Err(TaskError::new(format!(
+                        "task {task} wrote output slot {slot:?} more than once"
+                    )));
+                }
+            }
+        }
+    }
     for (output_id, _) in id_pairs {
         if !layout.knows_id(*output_id) {
             return Err(TaskError::new(format!("unknown output id {output_id}")));
@@ -1057,6 +1098,23 @@ pub fn validate_task_outputs(
                 "task {task} wrote output {output_id} more than once"
             )));
         }
+        if check_slots
+            && let Some(slot) = layout.slot_for_id(*output_id)
+            && !written_slots.insert(slot)
+        {
+            return Err(TaskError::new(format!(
+                "task {task} wrote output {output_id} colliding with another output tier"
+            )));
+        }
+    }
+    if use_set {
+        for &output_id in declared_id_outputs {
+            if !large.contains(&output_id) {
+                return Err(TaskError::new(format!(
+                    "declared output id {output_id} was not produced"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -1082,58 +1140,74 @@ pub fn validate_and_record_outputs(
     if values.is_empty() {
         return Ok(0);
     }
-    let mut released = 0usize;
-    let mut store = match outputs.write() {
-        Ok(store) => store,
-        Err(poisoned) => poisoned.into_inner(),
+    let keep_slot = |slot: OutputSlot| -> bool {
+        if leaf {
+            return true;
+        }
+        match slot {
+            OutputSlot::Default(t) => {
+                default_consumer_counts[t.index()] > 0 || default_retained[t.index()]
+            }
+            OutputSlot::Named(s) => named_consumer_counts[s] > 0 || named_retained[s],
+        }
     };
+    let mut released = 0usize;
     let (default, named, by_id) = values.into_parts();
-    if let Some(value) = default {
-        if default_consumer_counts[task.index()] > 0 || leaf || default_retained[task.index()] {
-            store.defaults[task.index()] = Some(value);
+    let keep_default = default.and_then(|value| {
+        if keep_slot(OutputSlot::Default(task)) {
+            Some(value)
         } else {
             released += 1;
+            drop(value);
+            None
         }
-    }
+    });
+    let mut store_slots: Vec<(OutputSlot, TaskOutput)> = Vec::new();
     for (output_id, value) in by_id {
         match layout.slot_for_id(output_id) {
-            Some(slot) => {
-                let (needed, retained) = match slot {
-                    OutputSlot::Default(t) => (
-                        default_consumer_counts[t.index()],
-                        default_retained[t.index()],
-                    ),
-                    OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
-                };
-                if needed > 0 || leaf || retained {
-                    store.set(slot, value);
-                } else {
-                    released += 1;
-                }
+            Some(slot) if keep_slot(slot) => store_slots.push((slot, value)),
+            _ => {
+                released += 1;
+                drop(value);
             }
-            None => released += 1,
         }
     }
     if let Some(named) = named {
         for (name, value) in named {
-            let Some(slot) = layout.slot(task, &name) else {
-                released += 1;
-                continue;
-            };
-            let (needed, retained) = match slot {
-                OutputSlot::Default(t) => (
-                    default_consumer_counts[t.index()],
-                    default_retained[t.index()],
-                ),
-                OutputSlot::Named(s) => (named_consumer_counts[s], named_retained[s]),
-            };
-            if needed > 0 || leaf || retained {
-                store.set(slot, value);
-            } else {
-                released += 1;
+            match layout.slot(task, &name) {
+                Some(slot) if keep_slot(slot) => store_slots.push((slot, value)),
+                _ => {
+                    released += 1;
+                    drop(value);
+                }
             }
         }
     }
+    if keep_default.is_none() && store_slots.is_empty() {
+        return Ok(released);
+    }
+    let mut replaced: Vec<TaskOutput> = Vec::new();
+    {
+        let mut store = match outputs.write() {
+            Ok(store) => store,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(value) = keep_default
+            && let Some(prev) = store.defaults[task.index()].replace(value)
+        {
+            replaced.push(prev);
+        }
+        for (slot, value) in store_slots {
+            let prev = match slot {
+                OutputSlot::Default(t) => store.defaults[t.index()].replace(value),
+                OutputSlot::Named(s) => store.named[s].replace(value),
+            };
+            if let Some(prev) = prev {
+                replaced.push(prev);
+            }
+        }
+    }
+    drop(replaced);
     Ok(released)
 }
 
@@ -1145,7 +1219,7 @@ struct ContextShared {
     env: Option<Arc<dyn Any + Send + Sync>>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     preempt: Arc<std::sync::atomic::AtomicBool>,
-    event_emits: Vec<Vec<(String, String)>>,
+    event_emits: Arc<Vec<Vec<(String, String)>>>,
 }
 
 /// Execution context passed to tasks; reads only still-live dependency outputs.
@@ -1165,7 +1239,7 @@ impl TaskContext {
         env: Option<Arc<dyn Any + Send + Sync>>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         preempt: Arc<std::sync::atomic::AtomicBool>,
-        event_emits: Vec<Vec<(String, String)>>,
+        event_emits: Arc<Vec<Vec<(String, String)>>>,
     ) -> Self {
         TaskContext {
             shared: Arc::new(ContextShared {
@@ -1310,11 +1384,11 @@ impl TaskContext {
         slot: OutputSlot,
         label: impl Fn() -> String,
     ) -> Result<Arc<T>, TaskError> {
-        let guard = self.outputs()?;
-        guard
-            .get(slot)
-            .cloned()
-            .ok_or_else(|| TaskError::new(format!("{} has not been produced", label())))?
+        let raw = {
+            let guard = self.outputs()?;
+            guard.get(slot).cloned()
+        };
+        raw.ok_or_else(|| TaskError::new(format!("{} has not been produced", label())))?
             .downcast::<T>()
             .map_err(|_| TaskError::new(format!("{} type mismatch", label())))
     }
@@ -1324,14 +1398,29 @@ impl TaskContext {
         slot: OutputSlot,
         label: impl Fn() -> String,
     ) -> Result<T, TaskError> {
-        let mut guard = self
-            .shared
-            .outputs
-            .write()
-            .map_err(|_| TaskError::new("output store lock poisoned"))?;
-        let value = guard
-            .take(slot)
-            .ok_or_else(|| TaskError::new(format!("{} has not been produced", label())))?;
+        let value = {
+            let mut guard = self
+                .shared
+                .outputs
+                .write()
+                .map_err(|_| TaskError::new("output store lock poisoned"))?;
+            let Some(existing) = guard.get(slot) else {
+                drop(guard);
+                return Err(TaskError::new(format!("{} has not been produced", label())));
+            };
+            if !existing.as_ref().is::<T>() {
+                drop(guard);
+                return Err(TaskError::new(format!("{} type mismatch", label())));
+            }
+            if Arc::strong_count(existing) != 1 {
+                drop(guard);
+                return Err(TaskError::new(format!(
+                    "{} still has other readers, cannot take ownership",
+                    label()
+                )));
+            }
+            guard.take(slot).expect("verified present under write lock")
+        };
         let value = value
             .downcast::<T>()
             .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
@@ -1404,12 +1493,13 @@ impl TaskContext {
                 self.task
             )));
         }
+        let payload: TaskOutput = Arc::new(value);
         let mut store = self
             .shared
             .events
             .lock()
             .map_err(|_| TaskError::new("event store lock poisoned"))?;
-        store.insert(event, key, self.task, Arc::new(value));
+        store.insert(event, key, self.task, payload);
         Ok(())
     }
 
@@ -1429,20 +1519,26 @@ impl TaskContext {
         event: &str,
         key: &str,
     ) -> Result<Vec<(TaskId, Arc<T>)>, TaskError> {
-        let store = self
-            .shared
-            .events
-            .lock()
-            .map_err(|_| TaskError::new("event store lock poisoned"))?;
-        let Some(values) = store.get(event, key) else {
-            return Ok(Vec::new());
+        let raw: Vec<(TaskId, TaskOutput)> = {
+            let store = self
+                .shared
+                .events
+                .lock()
+                .map_err(|_| TaskError::new("event store lock poisoned"))?;
+            let Some(values) = store.get(event, key) else {
+                return Ok(Vec::new());
+            };
+            values
+                .iter()
+                .map(|(&producer, value)| (producer, Arc::clone(value)))
+                .collect()
         };
-        let mut out = Vec::with_capacity(values.len());
-        for (producer, value) in values {
-            let typed = Arc::clone(value)
+        let mut out = Vec::with_capacity(raw.len());
+        for (producer, value) in raw {
+            let typed = value
                 .downcast::<T>()
                 .map_err(|_| TaskError::new(format!("event {event:?}/{key:?} type mismatch")))?;
-            out.push((*producer, typed));
+            out.push((producer, typed));
         }
         Ok(out)
     }

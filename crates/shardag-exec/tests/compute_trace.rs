@@ -138,3 +138,53 @@ fn external_workers_can_help_compute_lanes() {
             > 0
     );
 }
+
+#[test]
+fn multiple_registered_wake_hooks_all_fire_and_unregister() {
+    let executor = ComputeExecutor::try_new_external(2).expect("lane-only executor");
+    let a = Arc::new(AtomicUsize::new(0));
+    let b = Arc::new(AtomicUsize::new(0));
+    let a_hook = Arc::clone(&a);
+    let b_hook = Arc::clone(&b);
+    let id_a = executor.register_wake_hook(Arc::new(move || {
+        a_hook.fetch_add(1, Ordering::Relaxed);
+    }));
+    let _id_b = executor.register_wake_hook(Arc::new(move || {
+        b_hook.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    executor.run(4, |_| std::thread::sleep(Duration::from_millis(1)));
+    assert!(a.load(Ordering::Relaxed) > 0, "hook A must fire");
+    assert!(b.load(Ordering::Relaxed) > 0, "hook B must fire");
+
+    executor.unregister_wake_hook(id_a);
+    let a_before = a.load(Ordering::Relaxed);
+    let b_before = b.load(Ordering::Relaxed);
+    executor.run(4, |_| std::thread::sleep(Duration::from_millis(1)));
+    assert_eq!(
+        a.load(Ordering::Relaxed),
+        a_before,
+        "unregistered hook A must not fire"
+    );
+    assert!(
+        b.load(Ordering::Relaxed) > b_before,
+        "hook B must continue firing"
+    );
+}
+
+#[test]
+fn reentrant_same_lane_dispatch_runs_inline_without_deadlock() {
+    let executor = Arc::new(ComputeExecutor::try_new(2).expect("compute executor"));
+    let total = Arc::new(AtomicUsize::new(0));
+    let inner_exec = Arc::clone(&executor);
+    let inner_total = Arc::clone(&total);
+    executor.run(4, move |outer| {
+        assert!(shardag_exec::local_dispatch_active());
+        inner_exec.run(3, |inner| {
+            inner_total.fetch_add(outer * 10 + inner + 1, Ordering::Relaxed);
+        });
+    });
+    assert!(!shardag_exec::local_dispatch_active());
+    // sum_{outer=0..4} sum_{inner=0..3} (outer*10 + inner + 1) = 4*(6) + 3*(60) = 204
+    assert_eq!(total.load(Ordering::Relaxed), 204);
+}

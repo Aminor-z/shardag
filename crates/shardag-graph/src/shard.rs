@@ -171,36 +171,42 @@ impl ShardRange {
 }
 
 /// A disjoint mutable range over a single slice.
-pub struct RangeSlice<T> {
+pub struct RangeSlice<'a, T> {
     ptr: std::ptr::NonNull<T>,
     len: usize,
     range: ShardRange,
+    _marker: std::marker::PhantomData<&'a mut [T]>,
 }
 
 // SAFETY: `RangeSlice::split` yields distinct non-overlapping subranges of the
-// same allocation.
-unsafe impl<T: Send> Send for RangeSlice<T> {}
-unsafe impl<T: Sync> Sync for RangeSlice<T> {}
+// same allocation, and `_marker` ties their lifetime to the borrowed slice.
+unsafe impl<T: Send> Send for RangeSlice<'_, T> {}
+unsafe impl<T: Sync> Sync for RangeSlice<'_, T> {}
 
-impl<T> RangeSlice<T> {
+impl<'a, T> RangeSlice<'a, T> {
     /// Split `slice` according to `layout`. Empty ranges are omitted.
-    pub fn split(slice: &mut [T], layout: ShardLayout) -> Vec<Self> {
+    pub fn split(slice: &'a mut [T], layout: ShardLayout) -> Vec<Self> {
         let total = (layout.total() as usize).min(slice.len());
         let base = slice.as_mut_ptr();
         layout
             .ranges()
-            .filter(|range| range.start < total as u32)
+            .take_while(|range| range.start < total as u32)
             .map(|range| {
                 let start = range.start as usize;
                 let end = (range.end as usize).min(total);
+                let clamped = ShardRange {
+                    index: range.index,
+                    start: range.start,
+                    end: end as u32,
+                };
                 Self {
                     // SAFETY: non-empty subrange inside `slice`, disjoint by construction.
                     ptr: unsafe { std::ptr::NonNull::new_unchecked(base.add(start)) },
                     len: end.saturating_sub(start),
-                    range,
+                    range: clamped,
+                    _marker: std::marker::PhantomData,
                 }
             })
-            .filter(|range| range.len > 0)
             .collect()
     }
 
@@ -232,7 +238,7 @@ impl<T> RangeSlice<T> {
     }
 }
 
-impl<T> std::fmt::Debug for RangeSlice<T> {
+impl<T> std::fmt::Debug for RangeSlice<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RangeSlice")
             .field("range", &self.range)
@@ -402,31 +408,63 @@ impl<T> ShardColumns<T> {
         if shard_count == 0 {
             return Err(ShardLayoutError::Empty);
         }
-        let mut records = entries
-            .into_iter()
-            .map(|(slot, ordinal, value)| {
-                let index = if slot >= layout.total() {
-                    shard_count - 1
-                } else {
-                    slot / layout.shard_len()
-                };
-                (index, ordinal, value)
-            })
-            .collect::<Vec<_>>();
-        records.sort_by_key(|(index, ordinal, _)| (*index, *ordinal));
+        let shard_len = layout.shard_len();
+        let total = layout.total();
+        let last_shard = shard_count - 1;
+        let iter = entries.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut counts = vec![0u32; shard_count as usize];
+        let mut records = Vec::with_capacity(lower);
+        let mut is_sorted = true;
+        let mut prev_key: Option<(u32, u32)> = None;
+        for (slot, ordinal, value) in iter {
+            let index = if slot >= total {
+                last_shard
+            } else {
+                slot / shard_len
+            };
+            let key = (index, ordinal);
+            if is_sorted && prev_key.is_some_and(|prev| key < prev) {
+                is_sorted = false;
+            }
+            prev_key = Some(key);
+            counts[index as usize] += 1;
+            records.push((index, ordinal, value));
+        }
+        if u32::try_from(records.len()).is_err() {
+            return Err(ShardLayoutError::Overflow);
+        }
 
         let mut offsets = vec![0u32; shard_count as usize + 1];
-        for &(index, _, _) in &records {
-            offsets[index as usize + 1] += 1;
+        for (i, &count) in counts.iter().enumerate() {
+            offsets[i + 1] = offsets[i] + count;
         }
-        for i in 1..offsets.len() {
-            offsets[i] += offsets[i - 1];
-        }
-        let mut ordinals = Vec::with_capacity(records.len());
-        let mut values = Vec::with_capacity(records.len());
-        for (_, ordinal, value) in records {
-            ordinals.push(ordinal);
-            values.push(value);
+        let len = records.len();
+        let mut ordinals = Vec::with_capacity(len);
+        let mut values = Vec::with_capacity(len);
+        if is_sorted {
+            for (_, ordinal, value) in records {
+                ordinals.push(ordinal);
+                values.push(value);
+            }
+        } else {
+            // Bucket into shard slices in O(N + S), then sort only unordered shards.
+            let mut buckets: Vec<Vec<(u32, T)>> = counts
+                .iter()
+                .map(|&count| Vec::with_capacity(count as usize))
+                .collect();
+            for (index, ordinal, value) in records {
+                buckets[index as usize].push((ordinal, value));
+            }
+            for mut bucket in buckets {
+                if bucket.len() > 1 && !bucket.is_sorted_by_key(|(ordinal, _)| *ordinal) {
+                    bucket.sort_by_key(|(ordinal, _)| *ordinal);
+                }
+                for (ordinal, value) in bucket {
+                    ordinals.push(ordinal);
+                    values.push(value);
+                }
+            }
         }
         Ok(Self {
             layout,
@@ -565,12 +603,20 @@ impl<T> ShardParts<T> {
     pub fn insert(&mut self, shard: ShardPart<T>) -> Result<(), ShardLayoutError> {
         let (range, value) = shard;
         let slot = range.index as usize;
-        let Some(dest) = self.shards.get_mut(slot) else {
+        let Some(expected) = self.spec.range(range.index) else {
             return Err(ShardLayoutError::OutOfRange {
                 shard: range.index,
                 total: self.spec.shard_count(),
             });
         };
+        if expected != range {
+            return Err(ShardLayoutError::InvalidRange {
+                shard: range.index,
+                start: range.start,
+                end: range.end,
+            });
+        }
+        let dest = &mut self.shards[slot];
         if dest.is_some() {
             return Err(ShardLayoutError::Duplicate { shard: range.index });
         }
@@ -599,6 +645,8 @@ pub enum ShardLayoutError {
     Missing { shard: u32 },
     Duplicate { shard: u32 },
     OutOfRange { shard: u32, total: u32 },
+    InvalidRange { shard: u32, start: u32, end: u32 },
+    Overflow,
 }
 
 impl std::fmt::Display for ShardLayoutError {
@@ -610,6 +658,13 @@ impl std::fmt::Display for ShardLayoutError {
             Self::OutOfRange { shard, total } => {
                 write!(f, "shard {shard} is outside total {total}")
             }
+            Self::InvalidRange { shard, start, end } => {
+                write!(
+                    f,
+                    "shard {shard} range [{start}..{end}) does not match layout"
+                )
+            }
+            Self::Overflow => write!(f, "shard columns exceeded u32::MAX entries"),
         }
     }
 }

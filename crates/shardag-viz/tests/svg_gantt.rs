@@ -478,3 +478,67 @@ fn worker_compute_phase_avoids_duplicate_borrowed_rects() {
     assert!(!svg.contains("borrowed by compute"));
     assert!(svg.contains("worker 0 compute"));
 }
+
+#[test]
+fn svg_hint_suffix_escapes_task_names_and_handles_large_mean_counts() {
+    use shardag_viz::profile::DagGroupStats;
+
+    let mean_stats = DagGroupStats {
+        name: "grp".to_string(),
+        tasks: 1,
+        runs: 1u64 << 32,
+        skipped: 0,
+        failed: 0,
+        critical_hits: 0,
+        total: Duration::from_secs(1u64 << 32),
+        max: Duration::from_secs(1),
+        max_wait: Duration::ZERO,
+    };
+    assert_eq!(mean_stats.mean(), Duration::from_secs(1));
+
+    let timings = vec![shardag_exec::TaskTiming {
+        id: TaskId::new(0),
+        worker: 0,
+        started_at: Duration::ZERO,
+        duration: Duration::from_millis(10),
+        wait: Duration::ZERO,
+    }];
+    let mut timeline =
+        DagTimeline::from_timings(&timings, Duration::from_millis(10)).expect("timeline");
+    timeline.tasks[0].name = Some("map<T>&eval".to_string());
+    let compute_spans = vec![
+        ComputeSpan {
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_millis(1),
+            end: Duration::from_millis(2),
+        },
+        ComputeSpan {
+            parent: Some(0),
+            lane: 0,
+            shard: 1,
+            worker: Some(1),
+            start: Duration::from_millis(1),
+            end: Duration::from_millis(6),
+        },
+    ];
+    let svg = render_timeline_svg(
+        &timeline,
+        &SvgOptions::new()
+            .with_stats(
+                DagParallelStats::from_timings(&timings, &[], Duration::from_millis(10), 2, 1)
+                    .expect("stats"),
+            )
+            .with_compute_spans(compute_spans),
+    );
+    assert!(
+        svg.contains("map&lt;T&gt;&amp;eval"),
+        "expected XML-escaped hint label"
+    );
+    assert!(
+        !svg.contains("map<T>&eval"),
+        "raw XML chars must not appear"
+    );
+}

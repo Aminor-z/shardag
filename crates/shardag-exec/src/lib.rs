@@ -8,7 +8,9 @@ pub mod report;
 pub mod runner;
 
 pub use compiled_graph::{CompiledGraph, GraphEnv};
-pub use compute::{ComputeExecutor, ComputeSpan, TaskTraceGuard, compute_pool};
+pub use compute::{
+    ComputeExecutor, ComputeSpan, HelpOutcome, TaskTraceGuard, compute_pool, local_dispatch_active,
+};
 pub use forkjoin::ForkJoin;
 pub use hetero::{
     CompletionSink, ExternalBackend, ExternalQueue, ExternalResult, ExternalRouter,

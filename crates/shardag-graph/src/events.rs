@@ -86,7 +86,7 @@ impl<T> std::hash::Hash for EventTopic<T> {
 /// Exposed as `pub` for `shardag-exec` plumbing.
 #[derive(Default)]
 pub struct EventStore {
-    values: BTreeMap<String, BTreeMap<String, BTreeMap<TaskId, TaskOutput>>>,
+    values: HashMap<String, HashMap<String, BTreeMap<TaskId, TaskOutput>>>,
 }
 
 impl EventStore {
@@ -107,7 +107,7 @@ impl EventStore {
         } else {
             let mut by_producer = BTreeMap::new();
             by_producer.insert(producer, value);
-            let mut by_key = BTreeMap::new();
+            let mut by_key = HashMap::new();
             by_key.insert(key.to_string(), by_producer);
             self.values.insert(event.to_string(), by_key);
         }
@@ -217,6 +217,8 @@ pub enum EventBusError {
     StaleSymbol { id: u32, generation: u32 },
     /// Handle id does not exist in the interner table.
     UnknownSymbol { id: u32 },
+    /// Payload stored under `id` does not match the requested type.
+    TypeMismatch { id: u32 },
 }
 
 impl std::fmt::Display for EventBusError {
@@ -231,6 +233,9 @@ impl std::fmt::Display for EventBusError {
                 write!(f, "dynamic key {id} generation {generation} is stale")
             }
             EventBusError::UnknownSymbol { id } => write!(f, "unknown dynamic key id {id}"),
+            EventBusError::TypeMismatch { id } => {
+                write!(f, "dynamic key {id} payload type mismatch")
+            }
         }
     }
 }
@@ -238,7 +243,7 @@ impl std::fmt::Display for EventBusError {
 impl std::error::Error for EventBusError {}
 
 struct KeyEntry {
-    name: Arc<str>,
+    name: Option<Arc<str>>,
     generation: u32,
     last_used_step: u64,
     live: bool,
@@ -260,7 +265,8 @@ pub struct EventBus {
     new_this_step: usize,
     deferred: usize,
     reaped: u64,
-    payloads: BTreeMap<(u32, u32), BTreeMap<TaskId, Arc<dyn Any + Send + Sync>>>,
+    payloads: Vec<BTreeMap<TaskId, Arc<dyn Any + Send + Sync>>>,
+    dirty: Vec<u32>,
 }
 
 impl EventBus {
@@ -287,7 +293,8 @@ impl EventBus {
             new_this_step: 0,
             deferred: 0,
             reaped: 0,
-            payloads: BTreeMap::new(),
+            payloads: Vec::new(),
+            dirty: Vec::new(),
         })
     }
 
@@ -335,13 +342,27 @@ impl EventBus {
         self.step
     }
 
+    fn clear_payloads(&mut self) {
+        for id in self.dirty.drain(..) {
+            if let Some(bucket) = self.payloads.get_mut(id as usize) {
+                bucket.clear();
+            }
+        }
+    }
+
     /// Advance to `step`, clear previous payloads, and reap expired keys in
     /// deterministic id order.
     pub fn begin_step(&mut self, step: u64) {
         self.step = step;
         self.new_this_step = 0;
-        self.payloads.clear();
+        self.clear_payloads();
+        if self.live_keys() == 0 {
+            return;
+        }
         let ttl = self.ttl_steps;
+        if ttl == u64::MAX {
+            return;
+        }
         for id in 0..self.keys.len() {
             let entry = &mut self.keys[id];
             if !entry.live {
@@ -350,7 +371,9 @@ impl EventBus {
             if step.saturating_sub(entry.last_used_step) > ttl {
                 entry.live = false;
                 entry.generation = entry.generation.wrapping_add(1).max(1);
-                self.symbols.remove(&entry.name);
+                if let Some(name) = entry.name.take() {
+                    self.symbols.remove(&name);
+                }
                 self.free.push(id as u32);
                 self.reaped += 1;
             }
@@ -366,14 +389,14 @@ impl EventBus {
         if self.new_this_step >= self.max_new_keys_per_step {
             return Err(self.defer_quota());
         }
-        if self.live_keys() >= self.capacity && self.free.is_empty() {
+        if self.live_keys() >= self.capacity {
             return Err(self.defer_capacity());
         }
         let name: Arc<str> = Arc::from(key);
         let (id, generation) = if let Some(id) = self.free.pop() {
             let entry = &mut self.keys[id as usize];
             let generation = entry.generation.max(1);
-            entry.name = Arc::clone(&name);
+            entry.name = Some(Arc::clone(&name));
             entry.generation = generation;
             entry.last_used_step = self.step;
             entry.live = true;
@@ -381,11 +404,12 @@ impl EventBus {
         } else {
             let id = self.keys.len() as u32;
             self.keys.push(KeyEntry {
-                name: Arc::clone(&name),
+                name: Some(Arc::clone(&name)),
                 generation: 1,
                 last_used_step: self.step,
                 live: true,
             });
+            self.payloads.push(BTreeMap::new());
             (id, 1)
         };
         let handle = SymbolHandle { id, generation };
@@ -397,13 +421,22 @@ impl EventBus {
     /// Resolve a live handle back to its string key.
     pub fn name(&self, handle: SymbolHandle) -> Result<&str, EventBusError> {
         self.check(handle)?;
-        Ok(&self.keys[handle.id as usize].name)
+        self.keys[handle.id as usize]
+            .name
+            .as_deref()
+            .ok_or_else(|| Self::stale_symbol(handle))
     }
 
     #[cold]
     #[inline(never)]
     fn unknown_symbol(id: u32) -> EventBusError {
         EventBusError::UnknownSymbol { id }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn type_mismatch(id: u32) -> EventBusError {
+        EventBusError::TypeMismatch { id }
     }
 
     #[cold]
@@ -450,11 +483,13 @@ impl EventBus {
         value: T,
     ) -> Result<(), EventBusError> {
         self.check(handle)?;
-        self.keys[handle.id as usize].last_used_step = self.step;
-        self.payloads
-            .entry((handle.id, handle.generation))
-            .or_default()
-            .insert(producer, Arc::new(value));
+        let idx = handle.id as usize;
+        self.keys[idx].last_used_step = self.step;
+        let bucket = &mut self.payloads[idx];
+        if bucket.is_empty() {
+            self.dirty.push(handle.id);
+        }
+        bucket.insert(producer, Arc::new(value));
         Ok(())
     }
 
@@ -464,14 +499,15 @@ impl EventBus {
         handle: SymbolHandle,
     ) -> Result<Vec<(TaskId, Arc<T>)>, EventBusError> {
         self.check(handle)?;
-        let Some(values) = self.payloads.get(&(handle.id, handle.generation)) else {
+        let values = &self.payloads[handle.id as usize];
+        if values.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         let mut out = Vec::with_capacity(values.len());
         for (producer, value) in values {
             let typed = Arc::clone(value)
                 .downcast::<T>()
-                .map_err(|_| Self::unknown_symbol(handle.id))?;
+                .map_err(|_| Self::type_mismatch(handle.id))?;
             out.push((*producer, typed));
         }
         Ok(out)
@@ -506,12 +542,12 @@ impl EventBus {
     /// Number of distinct symbol keys with payloads published in the current step.
     #[inline]
     pub fn published_count(&self) -> usize {
-        self.payloads.len()
+        self.dirty.len()
     }
 
     /// End the current step and discard all transient payloads.
     #[inline]
     pub fn end_step(&mut self) {
-        self.payloads.clear();
+        self.clear_payloads();
     }
 }

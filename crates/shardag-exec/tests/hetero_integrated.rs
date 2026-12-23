@@ -748,3 +748,134 @@ fn compiled_graph_run_with_env_and_run_output_with_env() {
         .unwrap();
     assert_eq!(value, 53);
 }
+
+#[test]
+fn shared_threaded_backend_across_multiple_runners_never_collides() {
+    use shardag_exec::ThreadedExternalBackend;
+
+    let backend = Arc::new(
+        ThreadedExternalBackend::new(2, 64, |req| {
+            let v = *req.payload.downcast_ref::<u64>().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(output(v * 2))
+        })
+        .unwrap(),
+    );
+    let router = Arc::new(ExternalRouter::new().with_backend(DeviceClass::Gpu, backend));
+
+    let mut b = DagBuilder::new();
+    let ext = b.add_external(
+        "ext",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|ctx: &shardag_graph::TaskContext| {
+            let v = *ctx.env::<u64>().expect("env");
+            Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, v))
+        }),
+    );
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+
+    let mut threads = Vec::new();
+    for runner_idx in 0..4u64 {
+        let compiled = Arc::clone(&compiled);
+        let router = Arc::clone(&router);
+        threads.push(std::thread::spawn(move || {
+            let runner = DagRunner::new(2).unwrap();
+            runner.attach_external_router(router);
+            for iter in 0..8u64 {
+                let input = runner_idx * 100 + iter;
+                let report = runner
+                    .run_compiled_with_env(&compiled, Arc::new(input))
+                    .expect("shared backend run must not collide or timeout");
+                assert_eq!(*report.get::<u64>(ext).unwrap(), input * 2);
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    router.shutdown();
+}
+
+#[test]
+fn multiple_runners_sharing_compute_executor_keep_preempt_and_wake_isolated() {
+    use shardag_exec::ComputeExecutor;
+    use shardag_graph::TaskId;
+
+    let executor = Arc::new(ComputeExecutor::try_new_external(2).unwrap());
+    let runner_a = DagRunner::new(2).unwrap();
+    let runner_b = DagRunner::new(2).unwrap();
+    runner_a.attach_compute_executor(Arc::clone(&executor));
+    runner_b.attach_compute_executor(Arc::clone(&executor));
+
+    let mut b = DagBuilder::new();
+    let seen = Arc::new(Mutex::new(false));
+    let seen_ref = Arc::clone(&seen);
+    let exec_ref = Arc::clone(&executor);
+    b.add("check", move |ctx| {
+        let saw_preempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_preempt);
+        exec_ref.run(4, move |_| {
+            let _ = flag.load(Ordering::Relaxed);
+        });
+        assert!(!ctx.preempt_requested());
+        *seen_ref.lock().unwrap() = true;
+        Ok(output(7u32))
+    });
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let _ = runner_a.run_compiled(&compiled).unwrap();
+    drop(runner_a);
+    let report = runner_b.run_compiled(&compiled).unwrap();
+    assert!(*seen.lock().unwrap());
+    assert_eq!(*report.get::<u32>(TaskId::new(0)).unwrap(), 7);
+}
+
+#[test]
+fn external_output_drop_panic_fails_promptly_instead_of_timing_out() {
+    struct PanicOnDrop(#[allow(dead_code)] u32);
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("intentional drop panic");
+        }
+    }
+
+    let backend = Arc::new(ManualExternalBackend::new());
+    let router =
+        Arc::new(ExternalRouter::new().with_backend(DeviceClass::Gpu, Arc::clone(&backend) as _));
+    let mut b = DagBuilder::new();
+    let ext = b.add_external(
+        "ext",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, 1u32))),
+    );
+    // Downstream node makes `ext` non-leaf so its unconsumed default output is
+    // dropped immediately inside `validate_and_write_outputs` on the callback thread.
+    let _after = b.add_with_deps("after", &[ext], |_| Ok(output(1u32)));
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    runner.attach_external_router(router);
+
+    let r = Arc::clone(&runner);
+    let c = Arc::clone(&compiled);
+    let handle = std::thread::spawn(move || {
+        r.run_compiled_with_timeout(&c, RunOptions::default(), Duration::from_secs(5))
+    });
+
+    let reqs = backend.wait_for_submissions(1, Duration::from_secs(2));
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].task, ext);
+    // Unconsumed external output is dropped inside `complete_external_request`.
+    let callback = std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.complete(reqs[0].request_id, Ok(output(PanicOnDrop(9))));
+        }));
+    });
+    callback.join().unwrap();
+
+    let result = handle.join().unwrap();
+    assert!(
+        matches!(result, Err(shardag_exec::RunError::TaskFailed { .. })),
+        "expected prompt TaskFailed instead of timeout, got {result:?}"
+    );
+}

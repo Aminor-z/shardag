@@ -212,6 +212,9 @@ pub enum GraphError {
     MissingTask {
         task: TaskId,
     },
+    MissingOutputId {
+        id: OutputId,
+    },
 }
 
 impl std::fmt::Display for GraphError {
@@ -297,6 +300,7 @@ impl std::fmt::Display for GraphError {
                 write!(f, "DAG output id space exhausted (u32::MAX outputs)")
             }
             GraphError::MissingTask { task } => write!(f, "task {task} does not exist"),
+            GraphError::MissingOutputId { id } => write!(f, "output id {id} does not exist"),
         }
     }
 }
@@ -304,6 +308,7 @@ impl std::fmt::Display for GraphError {
 impl std::error::Error for GraphError {}
 
 /// Validated DAG ready to be compiled by `shardag-plan` (`CompiledDag::compile`).
+#[derive(Clone)]
 pub struct Dag {
     tasks: Vec<Arc<dyn DagTask>>,
     deps: Vec<Vec<TaskId>>,
@@ -347,46 +352,6 @@ impl std::fmt::Debug for Dag {
             .field("deps", &self.deps)
             .field("task_keys", &self.task_keys)
             .finish()
-    }
-}
-
-impl Clone for Dag {
-    fn clone(&self) -> Self {
-        Dag {
-            tasks: self.tasks.clone(),
-            deps: self.deps.clone(),
-            dep_outputs: self.dep_outputs.clone(),
-            resources: self.resources.clone(),
-            resource_inputs: self.resource_inputs.clone(),
-            declared_outputs: self.declared_outputs.clone(),
-            output_names: self.output_names.clone(),
-            retained_outputs: self.retained_outputs.clone(),
-            id_names: self.id_names.clone(),
-            id_defaults: self.id_defaults.clone(),
-            id_outputs: self.id_outputs.clone(),
-            id_deps: self.id_deps.clone(),
-            retained_ids: self.retained_ids.clone(),
-            task_keys: self.task_keys.clone(),
-            task_phases: self.task_phases.clone(),
-            phase_barriers: self.phase_barriers,
-            conflict_phase_barriers: self.conflict_phase_barriers,
-            writes: self.writes.clone(),
-            reads: self.reads.clone(),
-            range_writes: self.range_writes.clone(),
-            range_reads: self.range_reads.clone(),
-            priorities: self.priorities.clone(),
-            priority_explicit: self.priority_explicit.clone(),
-            auto_priority: self.auto_priority,
-            skip: self.skip.clone(),
-            task_tags: self.task_tags.clone(),
-            output_tags: self.output_tags.clone(),
-            after_task_tags: self.after_task_tags.clone(),
-            join_output_tags: self.join_output_tags.clone(),
-            event_emits: self.event_emits.clone(),
-            event_joins: self.event_joins.clone(),
-            event_modes: self.event_modes.clone(),
-            pipe_resources: self.pipe_resources,
-        }
     }
 }
 
@@ -724,17 +689,7 @@ impl DagBuilder {
     }
 
     fn qualify(&self, name: &str) -> String {
-        let namespace = self.namespace.trim_end_matches('.');
-        if namespace.is_empty()
-            || name == namespace
-            || name
-                .strip_prefix(namespace)
-                .is_some_and(|rest| rest.starts_with('.'))
-        {
-            name.to_string()
-        } else {
-            format!("{namespace}.{name}")
-        }
+        qualify_name(&self.namespace, name)
     }
 
     pub fn task_key(&self, task: TaskId) -> Option<&str> {
@@ -946,15 +901,29 @@ impl DagBuilder {
         let default_id = self.alloc_output(&format!("{name}.{DEFAULT_OUTPUT}"));
         let mut dep_ids = Vec::new();
         let mut requirements: Vec<(TaskId, String)> = Vec::new();
-        for &(dep, output) in deps {
-            if !dep_ids.contains(&dep) {
-                dep_ids.push(dep);
+        if deps.len() > 8 {
+            let mut dep_seen = HashSet::with_capacity(deps.len());
+            let mut req_seen: HashSet<(TaskId, &str)> = HashSet::with_capacity(deps.len());
+            for &(dep, output) in deps {
+                if dep_seen.insert(dep) {
+                    dep_ids.push(dep);
+                }
+                if req_seen.insert((dep, output)) {
+                    requirements.push((dep, output.to_string()));
+                } else {
+                    self.duplicate = Some((id, dep));
+                }
             }
-            let req = (dep, output.to_string());
-            if requirements.contains(&req) {
-                self.duplicate = Some((id, dep));
-            } else {
-                requirements.push(req);
+        } else {
+            for &(dep, output) in deps {
+                if !dep_ids.contains(&dep) {
+                    dep_ids.push(dep);
+                }
+                if requirements.iter().any(|(d, o)| *d == dep && o == output) {
+                    self.duplicate = Some((id, dep));
+                } else {
+                    requirements.push((dep, output.to_string()));
+                }
             }
         }
         self.tasks.push(task);
@@ -1036,12 +1005,25 @@ impl DagBuilder {
 
         let mut dep_ids = Vec::new();
         let mut id_deps = Vec::new();
-        for handle in inputs {
-            if !dep_ids.contains(&handle.producer()) {
-                dep_ids.push(handle.producer());
+        if inputs.len() > 8 {
+            let mut dep_seen = HashSet::with_capacity(inputs.len());
+            let mut id_seen = HashSet::with_capacity(inputs.len());
+            for handle in inputs {
+                if dep_seen.insert(handle.producer()) {
+                    dep_ids.push(handle.producer());
+                }
+                if id_seen.insert(handle.id()) {
+                    id_deps.push(handle.id());
+                }
             }
-            if !id_deps.contains(&handle.id()) {
-                id_deps.push(handle.id());
+        } else {
+            for handle in inputs {
+                if !dep_ids.contains(&handle.producer()) {
+                    dep_ids.push(handle.producer());
+                }
+                if !id_deps.contains(&handle.id()) {
+                    id_deps.push(handle.id());
+                }
             }
         }
 
@@ -1440,6 +1422,41 @@ impl DagBuilder {
         } = self;
 
         let n = tasks.len();
+        // Validate task and output ID bounds before any lowering pass indexes by them.
+        for (task_idx, task_deps) in deps.iter().enumerate() {
+            let task = TaskId::new(task_idx);
+            for &dep in task_deps {
+                if dep.index() >= n {
+                    return Err(GraphError::MissingDependency {
+                        task,
+                        dependency: dep,
+                    });
+                }
+            }
+        }
+        for (task_idx, reqs) in dep_outputs.iter().enumerate() {
+            let task = TaskId::new(task_idx);
+            for (producer, _) in reqs {
+                if producer.index() >= n {
+                    return Err(GraphError::MissingDependency {
+                        task,
+                        dependency: *producer,
+                    });
+                }
+            }
+        }
+        for &id in &retained_ids {
+            if id.index() >= id_names.len() {
+                return Err(GraphError::MissingOutputId { id });
+            }
+        }
+        for ids in &id_deps {
+            for &id in ids {
+                if id.index() >= id_names.len() {
+                    return Err(GraphError::MissingOutputId { id });
+                }
+            }
+        }
         let mut dep_stamp = vec![0u32; n];
         let mut dep_gen = 0u32;
 
@@ -1550,6 +1567,20 @@ impl DagBuilder {
             }
             let task = TaskId::new(task_idx);
             let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
+            let total_members: usize = tags
+                .iter()
+                .filter_map(|t| output_tag_members.get(t.as_str()).map(Vec::len))
+                .sum();
+            let use_out_set = dep_outputs[task_idx].len() + total_members > 8;
+            let mut out_seen: HashSet<(TaskId, &str)> = if use_out_set {
+                dep_outputs[task_idx]
+                    .iter()
+                    .map(|(p, o)| (*p, o.as_str()))
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let mut extra_outputs: Vec<(TaskId, &str)> = Vec::new();
             for tag in tags {
                 let members = output_tag_members.get(tag.as_str()).ok_or_else(|| {
                     GraphError::UnknownOutputTag {
@@ -1557,16 +1588,6 @@ impl DagBuilder {
                         tag: tag.clone(),
                     }
                 })?;
-                let use_out_set = dep_outputs[task_idx].len() + members.len() > 8;
-                let mut out_seen: HashSet<(TaskId, &str)> = if use_out_set {
-                    dep_outputs[task_idx]
-                        .iter()
-                        .map(|(p, o)| (*p, o.as_str()))
-                        .collect()
-                } else {
-                    HashSet::new()
-                };
-                let mut extra_outputs: Vec<(TaskId, &str)> = Vec::new();
                 for &(producer, output) in members {
                     if producer == task {
                         continue;
@@ -1587,10 +1608,10 @@ impl DagBuilder {
                         extra_outputs.push((producer, output));
                     }
                 }
-                drop(out_seen);
-                for (producer, output) in extra_outputs {
-                    dep_outputs[task_idx].push((producer, output.to_string()));
-                }
+            }
+            drop(out_seen);
+            for (producer, output) in extra_outputs {
+                dep_outputs[task_idx].push((producer, output.to_string()));
             }
         }
 
@@ -1650,7 +1671,7 @@ impl DagBuilder {
                 });
                 for pair in users.windows(2) {
                     let (before, after) = (pair[0], pair[1]);
-                    if !deps[after.index()].contains(&before) {
+                    if before != after && !deps[after.index()].contains(&before) {
                         deps[after.index()].push(before);
                     }
                 }
@@ -1743,16 +1764,20 @@ impl DagBuilder {
                                 .push((rank, task));
                         }
                         for rw in &range_writes[task.index()] {
-                            ranged_writers
-                                .entry(rw.key())
-                                .or_default()
-                                .push((rank, task, rw));
+                            if !rw.is_empty() {
+                                ranged_writers
+                                    .entry(rw.key())
+                                    .or_default()
+                                    .push((rank, task, rw));
+                            }
                         }
                         for rr in &range_reads[task.index()] {
-                            ranged_readers
-                                .entry(rr.key())
-                                .or_default()
-                                .push((rank, task, rr));
+                            if !rr.is_empty() {
+                                ranged_readers
+                                    .entry(rr.key())
+                                    .or_default()
+                                    .push((rank, task, rr));
+                            }
                         }
                     }
                 }
@@ -1819,6 +1844,9 @@ impl DagBuilder {
                         }
                     }
                     for range in &range_writes[task_idx] {
+                        if range.is_empty() {
+                            continue;
+                        }
                         let key = range.key();
                         if let Some(list) = plain_writers.get(key) {
                             for &(r, d) in list {
@@ -1858,6 +1886,9 @@ impl DagBuilder {
                         }
                     }
                     for range in &range_reads[task_idx] {
+                        if range.is_empty() {
+                            continue;
+                        }
                         let key = range.key();
                         if let Some(list) = plain_writers.get(key) {
                             for &(r, d) in list {
@@ -1908,15 +1939,14 @@ impl DagBuilder {
         }
 
         let has_plain_writes = writes.iter().any(|w| !w.is_empty());
-        let has_ranged =
-            range_writes.iter().any(|s| !s.is_empty()) || range_reads.iter().any(|s| !s.is_empty());
+        let has_ranged_writes = range_writes.iter().any(|s| !s.is_empty());
 
-        if has_plain_writes || has_ranged {
+        if has_plain_writes || has_ranged_writes {
             let mut topo_pos = vec![0usize; n];
             for (pos, &task) in topo_order.iter().enumerate() {
                 topo_pos[task.index()] = pos;
             }
-            let mut reach = Reachability::new(n);
+            let mut reach = Reachability::new(n, &topo_order);
 
             // Build writer_by_scope once for both plain and ranged conflict checks.
             let mut writer_by_scope: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
@@ -1924,14 +1954,14 @@ impl DagBuilder {
                 for (task_idx, task_writes) in writes.iter().enumerate() {
                     let task = TaskId::new(task_idx);
                     let phase = task_phases[task_idx].ok_or(GraphError::MissingPhase { task })?;
-                    if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate) {
-                        if let Some(scope) = task_writes.first() {
-                            return Err(GraphError::ReadOnlyPhaseWrite {
-                                task,
-                                phase,
-                                scope: scope.key().to_string(),
-                            });
-                        }
+                    if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate)
+                        && let Some(scope) = task_writes.first()
+                    {
+                        return Err(GraphError::ReadOnlyPhaseWrite {
+                            task,
+                            phase,
+                            scope: scope.key().to_string(),
+                        });
                     }
                     for scope in task_writes {
                         writer_by_scope.entry(scope.key()).or_default().push(task);
@@ -1976,7 +2006,7 @@ impl DagBuilder {
                 }
             }
 
-            if has_ranged {
+            if has_ranged_writes {
                 for (task_idx, ranges) in range_writes.iter().enumerate() {
                     if ranges.is_empty() {
                         continue;
@@ -1989,27 +2019,28 @@ impl DagBuilder {
                     }
                 }
 
+                // Collect non-empty ranged writes sorted by `start` for sweep-line overlap checks.
                 let mut ranged_writers_by_key: HashMap<&str, Vec<(TaskId, &RangedScope)>> =
                     HashMap::new();
                 for (task_idx, ranges) in range_writes.iter().enumerate() {
                     let task = TaskId::new(task_idx);
                     for range in ranges {
-                        ranged_writers_by_key
-                            .entry(range.key())
-                            .or_default()
-                            .push((task, range));
+                        if !range.is_empty() {
+                            ranged_writers_by_key
+                                .entry(range.key())
+                                .or_default()
+                                .push((task, range));
+                        }
                     }
                 }
+                for writers in ranged_writers_by_key.values_mut() {
+                    writers.sort_unstable_by_key(|&(task, range)| (range.start(), task));
+                }
 
-                // Ranged write vs plain write and ranged write vs ranged write.
-                for (task_idx, ranges) in range_writes.iter().enumerate() {
-                    if ranges.is_empty() {
-                        continue;
-                    }
-                    let task = TaskId::new(task_idx);
-                    for range in ranges {
-                        let key = range.key();
-                        if let Some(plain_writers) = writer_by_scope.get(key) {
+                // Ranged write vs plain write.
+                for (&key, writers) in &ranged_writers_by_key {
+                    if let Some(plain_writers) = writer_by_scope.get(key) {
+                        for &(task, range) in writers {
                             for &other in plain_writers {
                                 if other == task {
                                     continue;
@@ -2028,20 +2059,29 @@ impl DagBuilder {
                                 }
                             }
                         }
-                        if let Some(other_ranged) = ranged_writers_by_key.get(key) {
-                            for &(other, other_range) in other_ranged {
-                                if other <= task {
-                                    continue;
-                                }
-                                if range.overlaps(other_range)
-                                    && !reach.ordered(task, other, &deps, &topo_pos)
-                                {
-                                    return Err(GraphError::WriteConflict {
-                                        first: task,
-                                        second: other,
-                                        scope: range.label(),
-                                    });
-                                }
+                    }
+                    // Ranged write vs ranged write sweep-line (`start`-sorted).
+                    for i in 0..writers.len() {
+                        let (task, range) = writers[i];
+                        let end = range.end();
+                        for &(other, other_range) in &writers[(i + 1)..] {
+                            if other_range.start() >= end {
+                                break;
+                            }
+                            if other == task {
+                                continue;
+                            }
+                            let (first, second) = if task < other {
+                                (task, other)
+                            } else {
+                                (other, task)
+                            };
+                            if !reach.ordered(first, second, &deps, &topo_pos) {
+                                return Err(GraphError::WriteConflict {
+                                    first,
+                                    second,
+                                    scope: range.label(),
+                                });
                             }
                         }
                     }
@@ -2054,6 +2094,9 @@ impl DagBuilder {
                     }
                     let reader = TaskId::new(reader_idx);
                     for range in ranges {
+                        if range.is_empty() {
+                            continue;
+                        }
                         let key = range.key();
                         if let Some(plain_writers) = writer_by_scope.get(key) {
                             for &writer in plain_writers {
@@ -2069,11 +2112,16 @@ impl DagBuilder {
                             }
                         }
                         if let Some(other_ranged) = ranged_writers_by_key.get(key) {
+                            let start = range.start();
+                            let end = range.end();
                             for &(writer, other_range) in other_ranged {
-                                if writer != reader
-                                    && range.overlaps(other_range)
-                                    && !reach.ordered(reader, writer, &deps, &topo_pos)
-                                {
+                                if other_range.start() >= end {
+                                    break;
+                                }
+                                if other_range.end() <= start || writer == reader {
+                                    continue;
+                                }
+                                if !reach.ordered(reader, writer, &deps, &topo_pos) {
                                     return Err(GraphError::ReadWriteConflict {
                                         reader,
                                         writer,
@@ -2171,30 +2219,85 @@ fn stamp_existing(existing: &[TaskId], stamp: &mut [u32], generation: &mut u32) 
     mark
 }
 
-struct Reachability {
+pub(crate) fn qualify_name(namespace: &str, name: &str) -> String {
+    let namespace = namespace.trim_end_matches('.');
+    if namespace.is_empty()
+        || name == namespace
+        || name
+            .strip_prefix(namespace)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        name.to_string()
+    } else {
+        format!("{namespace}.{name}")
+    }
+}
+
+struct Reachability<'a> {
     seen: Vec<u32>,
     generation: u32,
     stack: Vec<TaskId>,
+    topo_order: &'a [TaskId],
+    queries: usize,
+    ancestors: Option<Vec<u64>>,
+    words: usize,
 }
 
-impl Reachability {
-    fn new(n: usize) -> Self {
+impl<'a> Reachability<'a> {
+    fn new(n: usize, topo_order: &'a [TaskId]) -> Self {
         Self {
             seen: vec![0; n],
             generation: 0,
             stack: Vec::new(),
+            topo_order,
+            queries: 0,
+            ancestors: None,
+            words: n.div_ceil(64),
         }
+    }
+
+    fn ensure_bitset(&mut self, deps: &[Vec<TaskId>]) {
+        let n = self.topo_order.len();
+        if self.ancestors.is_some() || n < 32 || n > 4096 || self.queries < 32 {
+            return;
+        }
+        let words = self.words;
+        let mut bits = vec![0u64; n * words];
+        for &task in self.topo_order {
+            let t = task.index();
+            let base = t * words;
+            bits[base + (t / 64)] |= 1u64 << (t % 64);
+            for &dep in &deps[t] {
+                let d_base = dep.index() * words;
+                for w in 0..words {
+                    bits[base + w] |= bits[d_base + w];
+                }
+            }
+        }
+        self.ancestors = Some(bits);
     }
 
     #[inline]
     fn ordered(&mut self, a: TaskId, b: TaskId, deps: &[Vec<TaskId>], topo_pos: &[usize]) -> bool {
-        if topo_pos[b.index()] < topo_pos[a.index()] {
-            self.has_path(a, b, deps, topo_pos)
-        } else if topo_pos[a.index()] < topo_pos[b.index()] {
-            self.has_path(b, a, deps, topo_pos)
-        } else {
-            a == b
+        if a == b {
+            return true;
         }
+        let (hi, lo) = if topo_pos[b.index()] < topo_pos[a.index()] {
+            (a, b)
+        } else if topo_pos[a.index()] < topo_pos[b.index()] {
+            (b, a)
+        } else {
+            return false;
+        };
+        if self.ancestors.is_none() {
+            self.queries += 1;
+            self.ensure_bitset(deps);
+        }
+        if let Some(bits) = &self.ancestors {
+            let word = hi.index() * self.words + (lo.index() / 64);
+            return (bits[word] & (1u64 << (lo.index() % 64))) != 0;
+        }
+        self.has_path(hi, lo, deps, topo_pos)
     }
 
     fn has_path(

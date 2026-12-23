@@ -198,18 +198,23 @@ impl ExternalRouter {
     }
 
     #[inline]
-    pub fn route(&self, class: DeviceClass) -> Option<Arc<dyn ExternalBackend>> {
+    fn route_ref(&self, class: DeviceClass) -> Option<&Arc<dyn ExternalBackend>> {
         let found = match class {
             DeviceClass::Gpu => self.fixed[0].as_ref(),
             DeviceClass::DiskIo => self.fixed[1].as_ref(),
             DeviceClass::NetIo => self.fixed[2].as_ref(),
             DeviceClass::Custom(id) => self.custom.get(&id),
         };
-        found.cloned().or_else(|| self.default_backend.clone())
+        found.or(self.default_backend.as_ref())
+    }
+
+    #[inline]
+    pub fn route(&self, class: DeviceClass) -> Option<Arc<dyn ExternalBackend>> {
+        self.route_ref(class).cloned()
     }
 
     pub fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
-        let Some(backend) = self.route(req.class) else {
+        let Some(backend) = self.route_ref(req.class) else {
             return Err(no_external_backend_error(req.class));
         };
         backend.submit(req, sink)
@@ -218,35 +223,40 @@ impl ExternalRouter {
     /// Best-effort cancel routed directly to the backend serving `class`.
     #[cold]
     pub fn cancel_class(&self, class: DeviceClass, request_id: u64) {
-        if let Some(backend) = self.route(class) {
+        if let Some(backend) = self.route_ref(class) {
             backend.cancel(request_id);
         }
     }
 
-    /// Best-effort cancel broadcast to all registered backends and default.
+    fn unique_backends(&self) -> Vec<&Arc<dyn ExternalBackend>> {
+        let mut seen: Vec<&Arc<dyn ExternalBackend>> =
+            Vec::with_capacity(self.fixed.len() + self.custom.len() + 1);
+        for backend in self
+            .fixed
+            .iter()
+            .flatten()
+            .chain(self.custom.values())
+            .chain(self.default_backend.iter())
+        {
+            if !seen.iter().any(|existing| Arc::ptr_eq(existing, backend)) {
+                seen.push(backend);
+            }
+        }
+        seen
+    }
+
+    /// Best-effort cancel broadcast to all unique registered backends and default.
     #[cold]
     pub fn cancel(&self, request_id: u64) {
-        for backend in self.fixed.iter().flatten() {
+        for backend in self.unique_backends() {
             backend.cancel(request_id);
-        }
-        for backend in self.custom.values() {
-            backend.cancel(request_id);
-        }
-        if let Some(default) = &self.default_backend {
-            default.cancel(request_id);
         }
     }
 
     #[cold]
     pub fn shutdown(&self) {
-        for backend in self.fixed.iter().flatten() {
+        for backend in self.unique_backends() {
             backend.shutdown();
-        }
-        for backend in self.custom.values() {
-            backend.shutdown();
-        }
-        if let Some(default) = &self.default_backend {
-            default.shutdown();
         }
     }
 }
@@ -281,8 +291,13 @@ enum ReqStatus {
 }
 
 struct ThreadedExternalState {
-    queue: VecDeque<(ExternalSubmission, CompletionSink)>,
+    next_seq: u64,
+    queue: VecDeque<(u64, ExternalSubmission, CompletionSink)>,
+    /// Keyed by monotonic internal `seq` so colliding caller `request_id`s
+    /// never overwrite active entries or leak `queued_count`.
     statuses: HashMap<u64, ReqStatus>,
+    /// Maps live `request_id` to its internal `seq` for rejection & cancellation.
+    live_ids: HashMap<u64, u64>,
     queued_count: usize,
     active_count: usize,
     queue_capacity: usize,
@@ -309,8 +324,10 @@ impl ThreadedExternalBackend {
         }
         let state = Arc::new((
             Mutex::new(ThreadedExternalState {
+                next_seq: 1,
                 queue: VecDeque::with_capacity(queue_capacity.min(1024)),
                 statuses: HashMap::new(),
+                live_ids: HashMap::new(),
                 queued_count: 0,
                 active_count: 0,
                 queue_capacity,
@@ -385,19 +402,19 @@ where
     F: Fn(&ExternalSubmission) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
 {
     loop {
-        let (req, sink) = {
+        let (seq, req, sink) = {
             let mut guard = lock(&state.0);
             loop {
-                if let Some((req, sink)) = guard.queue.pop_front() {
-                    match guard.statuses.get(&req.request_id).copied() {
+                if let Some((seq, req, sink)) = guard.queue.pop_front() {
+                    match guard.statuses.get(&seq).copied() {
                         Some(ReqStatus::Queued) => {
                             guard.queued_count -= 1;
                             guard.active_count += 1;
-                            guard.statuses.insert(req.request_id, ReqStatus::Active);
-                            break (req, sink);
+                            guard.statuses.insert(seq, ReqStatus::Active);
+                            break (seq, req, sink);
                         }
                         Some(ReqStatus::Cancelled) | None => {
-                            guard.statuses.remove(&req.request_id);
+                            guard.statuses.remove(&seq);
                             continue;
                         }
                         Some(ReqStatus::Active) => {
@@ -420,10 +437,10 @@ where
         let was_cancelled = {
             let mut guard = lock(&state.0);
             guard.active_count -= 1;
-            matches!(
-                guard.statuses.remove(&req.request_id),
-                Some(ReqStatus::Cancelled)
-            )
+            if guard.live_ids.get(&req.request_id).copied() == Some(seq) {
+                guard.live_ids.remove(&req.request_id);
+            }
+            matches!(guard.statuses.remove(&seq), Some(ReqStatus::Cancelled))
         };
 
         if !was_cancelled {
@@ -452,9 +469,18 @@ impl ExternalBackend for ThreadedExternalBackend {
             compact_cancelled_tombstones(&mut guard);
         }
         let id = req.request_id;
-        guard.statuses.insert(id, ReqStatus::Queued);
+        if guard.live_ids.contains_key(&id) {
+            return Err(
+                TaskError::new(format!("external request id {id} is already live"))
+                    .with_code("external_duplicate_request_id"),
+            );
+        }
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
+        guard.statuses.insert(seq, ReqStatus::Queued);
+        guard.live_ids.insert(id, seq);
         guard.queued_count += 1;
-        guard.queue.push_back((req, sink));
+        guard.queue.push_back((seq, req, sink));
         drop(guard);
         self.state.1.notify_one();
         Ok(())
@@ -463,7 +489,9 @@ impl ExternalBackend for ThreadedExternalBackend {
     #[cold]
     fn cancel(&self, request_id: u64) {
         let mut guard = lock(&self.state.0);
-        if let Some(status) = guard.statuses.get_mut(&request_id) {
+        if let Some(seq) = guard.live_ids.remove(&request_id)
+            && let Some(status) = guard.statuses.get_mut(&seq)
+        {
             match *status {
                 ReqStatus::Queued => {
                     *status = ReqStatus::Cancelled;
@@ -484,8 +512,10 @@ impl ExternalBackend for ThreadedExternalBackend {
             guard.shutdown = true;
         }
         self.state.1.notify_all();
-        let handles = std::mem::take(&mut *lock(&self.handles));
-        for handle in handles {
+        // Hold `handles` mutex across join so concurrent callers wait until
+        // every worker thread has actually exited.
+        let mut handles = lock(&self.handles);
+        for handle in handles.drain(..) {
             let _ = handle.join();
         }
     }
@@ -501,7 +531,7 @@ impl Drop for ThreadedExternalBackend {
 struct ManualExternalState {
     submitted: Vec<ExternalSubmission>,
     pending: VecDeque<(ExternalSubmission, CompletionSink)>,
-    sink_history: HashMap<u64, (u32, CompletionSink)>,
+    sink_history: HashMap<u64, CompletionSink>,
     cancelled: Vec<u64>,
     reject_submit: Option<String>,
     shutdown: bool,
@@ -608,10 +638,7 @@ impl ManualExternalBackend {
                 let (_, sink) = guard.pending.remove(pos).expect("position in bounds");
                 Some(sink)
             } else {
-                guard
-                    .sink_history
-                    .get(&result.request_id)
-                    .map(|(_, sink)| sink.clone())
+                guard.sink_history.get(&result.request_id).cloned()
             }
         };
         let Some(sink) = sink else {
@@ -648,9 +675,7 @@ impl ExternalBackend for ManualExternalBackend {
         if let Some(msg) = guard.reject_submit.clone() {
             return Err(TaskError::new(msg).with_code("external_submit_rejected"));
         }
-        guard
-            .sink_history
-            .insert(req.request_id, (req.generation, sink.clone()));
+        guard.sink_history.insert(req.request_id, sink.clone());
         guard.submitted.push(req.clone());
         guard.pending.push_back((req, sink));
         self.cv.notify_all();
@@ -743,6 +768,9 @@ impl<Req, Resp> ExternalQueue<Req, Resp> {
 
     pub fn poll(&self, max: usize) -> Vec<PipelinedCompletion<Resp>> {
         let mut raw = self.backend.poll(max);
+        if raw.is_empty() {
+            return raw;
+        }
         let mut tracked = lock(&self.tracked);
         let mut stale_count = 0u64;
         raw.retain(|completion| {
@@ -966,8 +994,10 @@ impl<Req, Resp> ThreadedPipelinedBackend<Req, Resp> {
             guard.shutdown = true;
         }
         self.state.1.notify_all();
-        let handles = std::mem::take(&mut *lock(&self.handles));
-        for handle in handles {
+        // Hold `handles` mutex across join so concurrent callers wait until
+        // every worker thread has actually exited.
+        let mut handles = lock(&self.handles);
+        for handle in handles.drain(..) {
             let _ = handle.join();
         }
     }
@@ -1001,14 +1031,11 @@ fn err_external_queue_full() -> TaskError {
 #[cold]
 #[inline(never)]
 fn compact_cancelled_tombstones(state: &mut ThreadedExternalState) {
-    state.queue.retain(|(queued_req, _)| {
-        if matches!(
-            state.statuses.get(&queued_req.request_id),
-            Some(ReqStatus::Queued)
-        ) {
+    state.queue.retain(|(seq, _, _)| {
+        if matches!(state.statuses.get(seq), Some(ReqStatus::Queued)) {
             true
         } else {
-            state.statuses.remove(&queued_req.request_id);
+            state.statuses.remove(seq);
             false
         }
     });

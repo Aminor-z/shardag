@@ -13,7 +13,7 @@ use shardag_exec::{CompiledGraph, DagRunner, GraphEnv, RunReport};
 use shardag_graph::{
     DagRegistry, DagTaskGroup, DataHandle, DataInput, DeviceClass, ExternalOp,
     ExternalSubmitRequest, Output, OutputHandle, ShardColumns, Sharded, TaskContext, TaskError,
-    TaskId, TaskOutputs, TaskRegistration,
+    TaskId, TaskOutputs, TaskRegistration, TypedOutput,
 };
 use shardag_plan::{CompiledDag, compile_registry};
 
@@ -305,6 +305,23 @@ where
             .map_err(DagError::Registry)
     }
 
+    /// Pin a task's output so reference-count reclamation keeps it readable in [`RunReport`].
+    pub fn retain_output<T>(&mut self, output: Output<T>) {
+        self.registry
+            .retain_output(output.task(), shardag_graph::DEFAULT_OUTPUT);
+    }
+
+    /// Pin a task's default output so it remains readable in [`RunReport`].
+    pub fn retain_default_output(&mut self, task: TaskId) {
+        self.registry
+            .retain_output(task, shardag_graph::DEFAULT_OUTPUT);
+    }
+
+    /// Pin a strongly-typed output handle so it remains readable in [`RunReport`].
+    pub fn retain_typed_output<T>(&mut self, output: TypedOutput<T>) {
+        self.registry.retain_typed_output(output);
+    }
+
     /// Compile the registry into an immutable [`CompiledDag`] without spawning a runner.
     pub fn compile(self) -> Result<CompiledDag, DagError> {
         compile_registry(self.registry).map_err(DagError::Registry)
@@ -313,14 +330,14 @@ where
     /// Compile with a graph-owned worker pool.
     pub fn compile_with_workers(self, workers: usize) -> Result<CompiledGraph<I, E>, DagError> {
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
-        let runner = DagRunner::new(workers.max(1)).map_err(DagError::Runner)?;
+        let runner = DagRunner::new(workers).map_err(DagError::Runner)?;
         Ok(CompiledGraph::new(dag, runner))
     }
 
     /// Compile with a graph-owned profiled worker pool.
     pub fn compile_profiled(self, workers: usize) -> Result<CompiledGraph<I, E>, DagError> {
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
-        let runner = DagRunner::profiled(workers.max(1)).map_err(DagError::Runner)?;
+        let runner = DagRunner::profiled(workers).map_err(DagError::Runner)?;
         Ok(CompiledGraph::new(dag, runner))
     }
 
@@ -345,6 +362,13 @@ where
         O: Any + Clone + Send + Sync + 'static,
     {
         let graph = self.compile_with_workers(workers)?;
+        if output.task().index() >= graph.dag().len() {
+            return Err(DagError::Registry(shardag_graph::RegistryError::Graph(
+                shardag_graph::GraphError::MissingTask {
+                    task: output.task(),
+                },
+            )));
+        }
         Ok(GraphRun { graph, output })
     }
 
@@ -593,10 +617,19 @@ where
         self.run(input.to_vec())
     }
 
-    /// Run from shared input, cloning the vector at the boundary.
+    /// Run from shared input without cloning the underlying vector.
     #[inline]
     pub fn run_shared(&self, input: Arc<Vec<T>>) -> Result<O, DagError> {
-        self.run((*input).clone())
+        let mut report = self
+            .graph
+            .runner()
+            .run_compiled_with_env(self.graph.dag(), input)
+            .map_err(DagError::Run)?;
+        report.take_output(self.output).ok_or({
+            DagError::Run(shardag_exec::RunError::MissingOutput {
+                task: self.output.task(),
+            })
+        })
     }
 }
 

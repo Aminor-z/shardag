@@ -21,7 +21,7 @@ fn make_ctx(
         env,
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
-        event_emits,
+        Arc::new(event_emits),
     );
     (ctx, store)
 }
@@ -139,7 +139,7 @@ fn local_dispatch_active_suppresses_self_preemption() {
         None,
         Arc::new(AtomicBool::new(false)),
         preempt,
-        vec![vec![]],
+        Arc::new(vec![vec![]]),
     )
     .for_task(TaskId::new(0));
 
@@ -772,4 +772,55 @@ fn register_external_op_binds_class_deadline_and_typed_req() {
     assert_eq!(req.class, DeviceClass::Gpu);
     assert_eq!(req.deadline, Some(Duration::from_millis(25)));
     assert_eq!(*req.payload.downcast_ref::<(u32, u32)>().unwrap(), (16, 16));
+}
+
+#[test]
+fn audit_regressions_take_slot_event_mismatch_module_of_and_oob_dep() {
+    // 1. `take` preserves output on type mismatch and when other readers exist.
+    let layout = Arc::new(OutputLayout::new(1, 0));
+    let liveness = Arc::new(OutputLiveness::new(vec![true], vec![]));
+    let (root, store) = make_ctx(1, layout, liveness, None, vec![vec![]]);
+    store
+        .write()
+        .unwrap()
+        .set(OutputSlot::Default(TaskId::new(0)), Arc::new(42u32));
+    let ctx = root.for_task(TaskId::new(0));
+    assert!(ctx.take::<String>(TaskId::new(0)).is_err());
+    let held = ctx.get::<u32>(TaskId::new(0)).unwrap();
+    assert!(ctx.take::<u32>(TaskId::new(0)).is_err());
+    drop(held);
+    assert_eq!(ctx.take::<u32>(TaskId::new(0)).unwrap(), 42u32);
+
+    // 2. `EventBus::read` distinguishes TypeMismatch from UnknownSymbol.
+    let mut bus = EventBus::new(4, 4, 1).unwrap();
+    let sym = bus.intern("k").unwrap();
+    bus.publish(sym, TaskId::new(0), 7u32).unwrap();
+    assert_eq!(
+        bus.read::<String>(sym),
+        Err(EventBusError::TypeMismatch { id: sym.id() })
+    );
+
+    // 3. `module_of` strips registry namespace prefix.
+    let mut reg = DagRegistry::new("app");
+    let mut mods = DagModules::new();
+    mods.define::<RegistryError, _>(&mut reg, "physics", |m| {
+        let step = m.register("step", |_| Ok(output(1u32)))?;
+        assert_eq!(step, TaskId::new(0));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(reg.module_of(TaskId::new(0)), Some("physics"));
+
+    // 4. Invalid TaskId returns MissingDependency instead of panicking in build().
+    let mut b = DagBuilder::new();
+    let bad = TaskId::new(99);
+    let t = b.add_with_resources("t", &[bad], &[], |_| Ok(output(1u32)));
+    b.tag_task(t, &["x"]);
+    assert_eq!(
+        b.build().unwrap_err(),
+        GraphError::MissingDependency {
+            task: t,
+            dependency: bad,
+        }
+    );
 }

@@ -111,19 +111,34 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
 .timeline .legend-meta{fill:var(--muted);font-size:9px}
 </style>"#;
 
+/// Escape XML special characters directly into `out` with a bulk fast path.
+pub(crate) fn write_xml_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&text[last..i]);
+        }
+        out.push_str(escaped);
+        last = i + 1;
+    }
+    if last < text.len() {
+        out.push_str(&text[last..]);
+    }
+}
+
 /// Escape XML special characters for safe embedding inside SVG text and attributes.
 pub(crate) fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
+    write_xml_escaped(&mut out, text);
     out
 }
 
@@ -134,20 +149,50 @@ pub(crate) fn short_label(name: &str, max_chars: usize) -> String {
         return String::new();
     }
     let leaf = name.rsplit('/').next().unwrap_or(name);
-    if leaf.chars().count() > max_chars {
-        let mut out: String = leaf.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    } else {
-        leaf.to_string()
+    let mut iter = leaf.char_indices();
+    if let Some((cut_idx, _)) = iter.nth(max_chars.saturating_sub(1)) {
+        if iter.next().is_some() {
+            let mut out = String::with_capacity(cut_idx + '…'.len_utf8());
+            out.push_str(&leaf[..cut_idx]);
+            out.push('…');
+            return out;
+        }
     }
+    leaf.to_string()
 }
 
 /// Format a duration for SVG labels and tooltips across `ns`, `µs`, `ms`, `s`, and `m s`.
+/// Handles rounding rollovers so e.g. `999_999_999ns` renders as `1.000s` rather than `1000.000ms`.
 pub(crate) fn svg_time(duration: Duration) -> String {
     if duration.is_zero() {
-        "0ms".to_string()
-    } else if duration.as_secs() >= 60 {
+        return "0ms".to_string();
+    }
+    let nanos = duration.as_nanos();
+    if nanos < 1_000 {
+        format!("{nanos}ns")
+    } else if nanos < 999_999_500 {
+        if nanos < 999_500 {
+            let us = (nanos as f64) / 1_000.0;
+            if us < 999.9995 {
+                return format!("{us:.3}µs");
+            }
+            "1.000ms".to_string()
+        } else {
+            let ms = (nanos as f64) / 1_000_000.0;
+            if ms < 999.9995 {
+                format!("{ms:.3}ms")
+            } else {
+                "1.000s".to_string()
+            }
+        }
+    } else if nanos < 59_999_500_000 {
+        let s = (nanos as f64) / 1_000_000_000.0;
+        if s < 59.9995 {
+            format!("{s:.3}s")
+        } else {
+            "1m 0s".to_string()
+        }
+    } else {
         let total_secs = duration.as_secs();
         let mins = total_secs / 60;
         let secs = total_secs % 60;
@@ -157,14 +202,6 @@ pub(crate) fn svg_time(duration: Duration) -> String {
         } else {
             format!("{mins}m {secs}.{frac_ms:03}s")
         }
-    } else if duration.as_secs() >= 1 {
-        format!("{:.3}s", duration.as_secs_f64())
-    } else if duration.as_millis() >= 1 {
-        format!("{:.3}ms", duration.as_secs_f64() * 1000.0)
-    } else if duration.as_micros() >= 1 {
-        format!("{:.3}µs", duration.as_secs_f64() * 1_000_000.0)
-    } else {
-        format!("{}ns", duration.as_nanos())
     }
 }
 
@@ -191,7 +228,12 @@ pub(crate) fn nice_tick_step(total: Duration, target_ticks: usize) -> Duration {
         10.0
     };
     let step_ns = (nice * base).round().max(1.0);
-    Duration::from_nanos(step_ns.min(u64::MAX as f64) as u64)
+    if step_ns <= u64::MAX as f64 {
+        Duration::from_nanos(step_ns as u64)
+    } else {
+        let step_secs = (step_ns / 1_000_000_000.0).ceil().min(u64::MAX as f64) as u64;
+        Duration::from_secs(step_secs.max(1))
+    }
 }
 
 /// A single swatch + label entry in an SVG legend row.
@@ -237,50 +279,28 @@ pub(crate) fn write_legend_row(
             cursor_y += ROW_HEIGHT;
         }
         let rect_y = cursor_y - 8.0;
-        let escaped = xml_escape(item.label);
-        if let Some(class) = item.class {
-            match item.stroke {
-                Some(stroke) => {
-                    writeln!(
-                        svg,
-                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" stroke="{stroke}" class="legend-swatch {class}"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
-                        item.color,
-                        cursor_x + LABEL_OFFSET,
-                    )
-                    .expect("string write");
-                }
-                None => {
-                    writeln!(
-                        svg,
-                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" class="legend-swatch {class}"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
-                        item.color,
-                        cursor_x + LABEL_OFFSET,
-                    )
-                    .expect("string write");
-                }
-            }
-        } else {
-            match item.stroke {
-                Some(stroke) => {
-                    writeln!(
-                        svg,
-                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" stroke="{stroke}" class="legend-swatch"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
-                        item.color,
-                        cursor_x + LABEL_OFFSET,
-                    )
-                    .expect("string write");
-                }
-                None => {
-                    writeln!(
-                        svg,
-                        r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}" class="legend-swatch"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">{escaped}</text>"#,
-                        item.color,
-                        cursor_x + LABEL_OFFSET,
-                    )
-                    .expect("string write");
-                }
-            }
+        write!(
+            svg,
+            r#"<rect x="{cursor_x:.1}" y="{rect_y:.1}" width="{SWATCH_W:.0}" height="{SWATCH_H:.0}" rx="2" fill="{}""#,
+            item.color,
+        )
+        .expect("string write");
+        if let Some(stroke) = item.stroke {
+            write!(svg, r#" stroke="{stroke}""#).expect("string write");
         }
+        if let Some(class) = item.class {
+            write!(svg, r#" class="legend-swatch {class}""#).expect("string write");
+        } else {
+            svg.push_str(r#" class="legend-swatch""#);
+        }
+        write!(
+            svg,
+            r#"/><text x="{:.1}" y="{cursor_y:.1}" class="legend-text">"#,
+            cursor_x + LABEL_OFFSET,
+        )
+        .expect("string write");
+        write_xml_escaped(svg, item.label);
+        svg.push_str("</text>\n");
         cursor_x += item_width;
     }
     cursor_y + 3.0
@@ -288,30 +308,66 @@ pub(crate) fn write_legend_row(
 
 /// Return `(fill, stroke)` hex colors for a worker/compute/scheduler phase name.
 pub(crate) fn phase_color(name: &str) -> (&'static str, &'static str) {
-    match name.to_ascii_lowercase().as_str() {
-        "busy" | "task" => ("#bfdbfe", "#93c5fd"),
-        "critical" => ("#ef4444", "#dc2626"),
-        "bar" => ("#3b82f6", "#2563eb"),
-        "borrowed" | "compute" => ("#fde68a", "#f59e0b"),
-        "compute-0" | "compute0" => ("#0ea5e9", "#0284c7"),
-        "compute-1" | "compute1" => ("#f59e0b", "#d97706"),
-        "caller" => ("#22c55e", "#16a34a"),
-        "parked" => ("#e2e8f0", "#cbd5e1"),
-        "jobwait" | "job_wait" => ("#ede9fe", "#8b5cf6"),
-        "skipped" | "skip" => ("#ddd6fe", "#c4b5fd"),
-        "skipcheck" | "skip_check" => ("#fde68a", "#d97706"),
-        "computeprobe" | "compute_probe" => ("#dbeafe", "#3b82f6"),
-        "scheduledout" | "scheduled_out" | "offcpu" => ("#e2e8f0", "#94a3b8"),
-        "unaccounted" => ("#fee2e2", "#ef4444"),
-        "readyscan" | "ready_scan" | "scan" => ("#fef3c7", "#f59e0b"),
-        "claim" => ("#99f6e4", "#14b8a6"),
-        "dispatch" => ("#bae6fd", "#0ea5e9"),
-        "finalize" => ("#fbcfe8", "#ec4899"),
-        "lease" => ("#e9d5ff", "#a855f7"),
-        "lockwait" | "lock_wait" | "lock" => ("#fecaca", "#f87171"),
-        "jobhandoff" | "job_handoff" | "handoff" => ("#c7d2fe", "#6366f1"),
-        "wake" => ("#fde047", "#eab308"),
-        _ => ("#e2e8f0", "#94a3b8"),
+    if name.eq_ignore_ascii_case("busy") || name.eq_ignore_ascii_case("task") {
+        ("#bfdbfe", "#93c5fd")
+    } else if name.eq_ignore_ascii_case("critical") {
+        ("#ef4444", "#dc2626")
+    } else if name.eq_ignore_ascii_case("bar") {
+        ("#3b82f6", "#2563eb")
+    } else if name.eq_ignore_ascii_case("borrowed") || name.eq_ignore_ascii_case("compute") {
+        ("#fde68a", "#f59e0b")
+    } else if name.eq_ignore_ascii_case("compute-0") || name.eq_ignore_ascii_case("compute0") {
+        ("#0ea5e9", "#0284c7")
+    } else if name.eq_ignore_ascii_case("compute-1") || name.eq_ignore_ascii_case("compute1") {
+        ("#f59e0b", "#d97706")
+    } else if name.eq_ignore_ascii_case("caller") {
+        ("#22c55e", "#16a34a")
+    } else if name.eq_ignore_ascii_case("parked") {
+        ("#e2e8f0", "#cbd5e1")
+    } else if name.eq_ignore_ascii_case("jobwait") || name.eq_ignore_ascii_case("job_wait") {
+        ("#ede9fe", "#8b5cf6")
+    } else if name.eq_ignore_ascii_case("skipped") || name.eq_ignore_ascii_case("skip") {
+        ("#ddd6fe", "#c4b5fd")
+    } else if name.eq_ignore_ascii_case("skipcheck") || name.eq_ignore_ascii_case("skip_check") {
+        ("#fde68a", "#d97706")
+    } else if name.eq_ignore_ascii_case("computeprobe")
+        || name.eq_ignore_ascii_case("compute_probe")
+    {
+        ("#dbeafe", "#3b82f6")
+    } else if name.eq_ignore_ascii_case("scheduledout")
+        || name.eq_ignore_ascii_case("scheduled_out")
+        || name.eq_ignore_ascii_case("offcpu")
+    {
+        ("#e2e8f0", "#94a3b8")
+    } else if name.eq_ignore_ascii_case("unaccounted") {
+        ("#fee2e2", "#ef4444")
+    } else if name.eq_ignore_ascii_case("readyscan")
+        || name.eq_ignore_ascii_case("ready_scan")
+        || name.eq_ignore_ascii_case("scan")
+    {
+        ("#fef3c7", "#f59e0b")
+    } else if name.eq_ignore_ascii_case("claim") {
+        ("#99f6e4", "#14b8a6")
+    } else if name.eq_ignore_ascii_case("dispatch") {
+        ("#bae6fd", "#0ea5e9")
+    } else if name.eq_ignore_ascii_case("finalize") {
+        ("#fbcfe8", "#ec4899")
+    } else if name.eq_ignore_ascii_case("lease") {
+        ("#e9d5ff", "#a855f7")
+    } else if name.eq_ignore_ascii_case("lockwait")
+        || name.eq_ignore_ascii_case("lock_wait")
+        || name.eq_ignore_ascii_case("lock")
+    {
+        ("#fecaca", "#f87171")
+    } else if name.eq_ignore_ascii_case("jobhandoff")
+        || name.eq_ignore_ascii_case("job_handoff")
+        || name.eq_ignore_ascii_case("handoff")
+    {
+        ("#c7d2fe", "#6366f1")
+    } else if name.eq_ignore_ascii_case("wake") {
+        ("#fde047", "#eab308")
+    } else {
+        ("#e2e8f0", "#94a3b8")
     }
 }
 

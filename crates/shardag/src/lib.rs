@@ -46,7 +46,7 @@ pub use shardag_graph::{
     Output, OutputHandle, OutputId, OutputKey, PruneReason, RegistryError, ResourceId,
     ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess,
     StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskResult,
-    TypedOutput, TypedSymbol, named_output, output,
+    TypedOutput, TypedSymbol, local_dispatch_active, named_output, output,
 };
 
 // Layer 2: shardag-plan

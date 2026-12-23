@@ -13,7 +13,7 @@ pub use crate::{
     ShardColumns, ShardLayout, Sharded, SkipPolicy, SymbolHandle, TaskContext, TaskError, TaskId,
     TaskOutputs, TaskResult, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
     ThreadedPipelinedBackend, TypedOutput, TypedSymbol, WorkerPhase, WorkerSpan, compile_registry,
-    named_output, output,
+    local_dispatch_active, named_output, output,
 };
 
 #[cfg(feature = "viz")]

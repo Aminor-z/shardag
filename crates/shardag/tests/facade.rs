@@ -393,3 +393,24 @@ fn typed_events_symbols_locks_and_scopes() {
         .expect("run");
     assert_eq!(report.get::<u64>(consumer).as_deref(), Some(&42u64));
 }
+
+#[test]
+fn facade_exports_local_dispatch_active_and_retain_output() {
+    assert!(!shardag::local_dispatch_active());
+
+    let mut graph = DagGraph::<()>::new("pin");
+    let seed = graph
+        .register("seed", |_| Ok(TaskOutputs::single(123u64)))
+        .unwrap();
+    graph.retain_default_output(seed);
+    let leaf = graph
+        .register_with_deps("leaf", &[seed], move |ctx| {
+            let v = *ctx.get::<u64>(seed)?;
+            Ok(TaskOutputs::single(v + 1))
+        })
+        .unwrap();
+    let compiled = graph.compile_default().unwrap();
+    let report = compiled.run(()).unwrap();
+    assert_eq!(report.get::<u64>(seed).as_deref(), Some(&123u64));
+    assert_eq!(report.get::<u64>(leaf).as_deref(), Some(&124u64));
+}

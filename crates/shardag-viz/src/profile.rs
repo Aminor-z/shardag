@@ -65,7 +65,11 @@ impl DagGroupStats {
         if self.runs == 0 {
             Duration::ZERO
         } else {
-            self.total / self.runs as u32
+            let nanos = self.total.as_nanos() / self.runs as u128;
+            Duration::new(
+                (nanos / 1_000_000_000) as u64,
+                (nanos % 1_000_000_000) as u32,
+            )
         }
     }
 }
@@ -84,14 +88,18 @@ impl DagProfileSnapshot {
     /// intentionally node-sum based; use it for shard load diagnostics, not as
     /// wall-clock latency.
     pub fn group(&self, name: &str) -> Option<DagGroupStats> {
-        let prefix = format!("{name}.");
         let mut stats = DagGroupStats {
             name: name.to_string(),
             ..DagGroupStats::default()
         };
         let mut matched = false;
         for node in &self.nodes {
-            if node.name != name && !node.name.starts_with(&prefix) {
+            if node.name != name
+                && !node
+                    .name
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            {
                 continue;
             }
             matched = true;

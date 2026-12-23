@@ -20,3 +20,5 @@ shardag-viz = { workspace = true, optional = true }
 [[example]]
 name = "hetero_gantt"
 required-features = ["viz"]
+
+[lints]

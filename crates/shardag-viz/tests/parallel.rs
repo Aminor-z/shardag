@@ -482,7 +482,8 @@ fn timeline_task_binary_search_and_sparse_ids_work() {
         2,
     )
     .expect("stats");
-    assert_eq!(stats.critical_path, Duration::from_millis(14));
+    // Both attempts of task 100_000 (5ms + 4ms) plus task 200_000 (10ms) sum to 19ms.
+    assert_eq!(stats.critical_path, Duration::from_millis(19));
 }
 
 #[test]

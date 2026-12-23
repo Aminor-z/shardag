@@ -73,19 +73,16 @@ where
         runner.run_compiled_with_env(&self.dag, Arc::new(input))
     }
 
-    /// Execute one run and return a typed output directly.
+    /// Execute one run and return a typed output directly (zero-copy when uniquely owned).
     #[inline]
     pub fn run_output<T>(&self, input: I, output: Output<T>) -> Result<T, RunError>
     where
         T: Any + Clone + Send + Sync + 'static,
     {
-        let report = self.run(input)?;
-        report
-            .get_output(output)
-            .map(|value| value.as_ref().clone())
-            .ok_or(RunError::MissingOutput {
-                task: output.task(),
-            })
+        let mut report = self.run(input)?;
+        report.take_output(output).ok_or(RunError::MissingOutput {
+            task: output.task(),
+        })
     }
 }
 
@@ -104,7 +101,8 @@ where
         self.runner.run_compiled_with_env(&self.dag, combined)
     }
 
-    /// Execute one run with [`GraphEnv`] and return a typed output directly.
+    /// Execute one run with [`GraphEnv`] and return a typed output directly
+    /// (zero-copy when uniquely owned).
     #[inline]
     pub fn run_output_with_env<T>(
         &self,
@@ -115,12 +113,9 @@ where
     where
         T: Any + Clone + Send + Sync + 'static,
     {
-        let report = self.run_with_env(input, env)?;
-        report
-            .get_output(output)
-            .map(|value| value.as_ref().clone())
-            .ok_or(RunError::MissingOutput {
-                task: output.task(),
-            })
+        let mut report = self.run_with_env(input, env)?;
+        report.take_output(output).ok_or(RunError::MissingOutput {
+            task: output.task(),
+        })
     }
 }

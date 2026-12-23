@@ -243,6 +243,12 @@ impl DagModules {
         F: FnOnce(&mut ModuleRegistry<'_>) -> Result<(), E>,
         E: From<RegistryError>,
     {
+        if name.is_empty() || name.contains('/') {
+            return Err(RegistryError::InvalidGraph(format!(
+                "invalid module name {name:?}: must be non-empty and not contain '/'"
+            ))
+            .into());
+        }
         let before = registry.task_count();
         let mut scope = ModuleRegistry {
             registry,
@@ -275,9 +281,18 @@ impl DagModules {
 }
 
 impl DagRegistry {
-    /// Return the module prefix of `task` if its key contains a `'/'` separator.
+    /// Return the module prefix of `task` if its key contains a `'/'` separator
+    /// (after stripping the registry's namespace prefix, if any).
     pub fn module_of(&self, task: TaskId) -> Option<&str> {
-        self.task_key(task)
-            .and_then(|key| key.split_once('/').map(|(module, _)| module))
+        let key = self.task_key(task)?;
+        let ns = self.namespace().trim_end_matches('.');
+        let local = if !ns.is_empty() {
+            key.strip_prefix(ns)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .unwrap_or(key)
+        } else {
+            key
+        };
+        local.split_once('/').map(|(module, _)| module)
     }
 }

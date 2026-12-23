@@ -125,7 +125,9 @@ impl ParallelPlan {
             (workers as u64).saturating_mul(u64::from(policy.serial_below_items_per_worker.max(1)));
         let cost_is_tiny = load.cost == ItemCost::Tiny;
         let too_small_for_parallel = u64::from(load.items) < serial_threshold
-            || (cost_is_tiny && workers > 1 && u64::from(load.items) < (workers as u64) * 16);
+            || (cost_is_tiny
+                && workers > 1
+                && u64::from(load.items) < (workers as u64).saturating_mul(16));
         if too_small_for_parallel {
             return Self {
                 layout: ShardLayout::new(load.items, load.items),

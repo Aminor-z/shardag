@@ -66,7 +66,7 @@ pub fn summarize_compute_trace(spans: &[ComputeSpan]) -> Vec<ComputeParentStats>
             let mean = if acc.spans == 0 {
                 Duration::ZERO
             } else {
-                acc.busy / acc.spans as u32
+                div_duration_u64(acc.busy, acc.spans as u64)
             };
             ComputeParentStats {
                 parent,
@@ -78,7 +78,7 @@ pub fn summarize_compute_trace(spans: &[ComputeSpan]) -> Vec<ComputeParentStats>
             }
         })
         .collect();
-    stats.sort_by(|a, b| b.busy.cmp(&a.busy).then(a.parent.cmp(&b.parent)));
+    stats.sort_unstable_by(|a, b| b.busy.cmp(&a.busy).then(a.parent.cmp(&b.parent)));
     stats
 }
 
@@ -238,10 +238,10 @@ impl DagParallelStats {
             return None;
         }
         let workers = workers.max(1);
+        let mut elapsed = elapsed;
         let mut busy = Duration::ZERO;
         let mut total_wait = Duration::ZERO;
         let mut max_wait = Duration::ZERO;
-        let mut worker_busy = vec![Duration::ZERO; workers];
         let mut worker_tasks = vec![0u64; workers];
         let mut worker_intervals: Vec<Vec<(Duration, Duration)>> = vec![Vec::new(); workers];
 
@@ -252,31 +252,33 @@ impl DagParallelStats {
             // Keep the aggregation total even if a hand-built test record has a
             // worker index out of range, rather than panicking in diagnostics.
             let worker = timing.worker.min(workers - 1);
-            worker_busy[worker] = worker_busy[worker].saturating_add(timing.duration);
             worker_tasks[worker] += 1;
             let end = timing.started_at.saturating_add(timing.duration);
+            elapsed = elapsed.max(end);
             if end > timing.started_at {
                 worker_intervals[worker].push((timing.started_at, end));
             }
         }
 
-        let active_workers = worker_busy
-            .iter()
-            .filter(|busy| **busy > Duration::ZERO)
-            .count();
-        let per_worker = worker_busy
+        // Compute per-worker busy from merged intervals so overlapping external
+        // spans attributed to a submit worker never push utilization above 100%.
+        let mut active_workers = 0usize;
+        let per_worker: Vec<DagWorkerStat> = worker_tasks
             .into_iter()
-            .zip(worker_tasks)
             .zip(worker_intervals)
             .enumerate()
-            .map(|(worker, ((busy, tasks), mut intervals))| {
+            .map(|(worker, (tasks, mut intervals))| {
                 let (idle, longest_idle, idle_segments) = idle_gaps(&mut intervals, elapsed);
+                let w_busy = elapsed.saturating_sub(idle);
+                if w_busy > Duration::ZERO {
+                    active_workers += 1;
+                }
                 DagWorkerStat {
                     worker,
                     tasks,
-                    busy,
+                    busy: w_busy,
                     idle,
-                    utilization: ratio(busy, elapsed),
+                    utilization: ratio(w_busy, elapsed).clamp(0.0, 1.0),
                     longest_idle,
                     idle_segments,
                 }
@@ -513,18 +515,33 @@ impl DagTimeline {
     /// wider gaps are classified from the surrounding phase and only genuinely
     /// unexplained scheduler holes remain `Unaccounted`.
     pub fn with_worker_spans(mut self, worker_spans: &[WorkerSpan]) -> Self {
-        let mut spans = Vec::with_capacity(worker_spans.len() + self.tasks.len());
-        spans.extend_from_slice(worker_spans);
-        for task in &self.tasks {
-            if task.end <= task.start {
-                continue;
+        let has_explicit_tasks = worker_spans
+            .iter()
+            .any(|span| span.phase == WorkerPhase::Task && span.end > span.start);
+        let mut spans = Vec::with_capacity(
+            worker_spans.len()
+                + if has_explicit_tasks {
+                    0
+                } else {
+                    self.tasks.len()
+                },
+        );
+        for span in worker_spans {
+            self.elapsed = self.elapsed.max(span.end);
+            spans.push(span.clone());
+        }
+        if !has_explicit_tasks {
+            for task in &self.tasks {
+                if task.end <= task.start {
+                    continue;
+                }
+                spans.push(WorkerSpan {
+                    worker: task.worker,
+                    phase: WorkerPhase::Task,
+                    start: task.start,
+                    end: task.end,
+                });
             }
-            spans.push(WorkerSpan {
-                worker: task.worker,
-                phase: WorkerPhase::Task,
-                start: task.start,
-                end: task.end,
-            });
         }
         if spans.is_empty() {
             self.worker_spans.clear();
@@ -558,14 +575,12 @@ impl DagTimeline {
                         Some(WorkerPhase::Parked) => WorkerPhase::Parked,
                         _ => WorkerPhase::Unaccounted,
                     };
-                    if gap > Duration::ZERO {
-                        gaps.push(WorkerSpan {
-                            worker,
-                            phase,
-                            start: cursor,
-                            end: span.start,
-                        });
-                    }
+                    gaps.push(WorkerSpan {
+                        worker,
+                        phase,
+                        start: cursor,
+                        end: span.start,
+                    });
                 }
                 if span.end > cursor {
                     last_phase = Some(span.phase);
@@ -586,33 +601,40 @@ impl DagTimeline {
                     Some(WorkerPhase::JobWait) => WorkerPhase::JobWait,
                     _ => WorkerPhase::JobHandoff,
                 };
-                if tail > Duration::ZERO {
-                    gaps.push(WorkerSpan {
-                        worker,
-                        phase,
-                        start: cursor,
-                        end: self.elapsed,
-                    });
-                }
+                gaps.push(WorkerSpan {
+                    worker,
+                    phase,
+                    start: cursor,
+                    end: self.elapsed,
+                });
             }
             group_start = group_end;
         }
         let mut covered = Vec::with_capacity(spans.len() + gaps.len());
-        let mut i = 0;
-        let mut j = 0;
-        while i < spans.len() && j < gaps.len() {
-            let a = (spans[i].worker, spans[i].start, spans[i].end);
-            let b = (gaps[j].worker, gaps[j].start, gaps[j].end);
-            if a <= b {
-                covered.push(spans[i].clone());
-                i += 1;
-            } else {
-                covered.push(gaps[j].clone());
-                j += 1;
+        let mut si = spans.into_iter().peekable();
+        let mut gi = gaps.into_iter().peekable();
+        loop {
+            match (si.peek(), gi.peek()) {
+                (Some(s), Some(g)) => {
+                    let a = (s.worker, s.start, s.end);
+                    let b = (g.worker, g.start, g.end);
+                    if a <= b {
+                        covered.push(si.next().expect("peeked"));
+                    } else {
+                        covered.push(gi.next().expect("peeked"));
+                    }
+                }
+                (Some(_), None) => {
+                    covered.extend(si);
+                    break;
+                }
+                (None, Some(_)) => {
+                    covered.extend(gi);
+                    break;
+                }
+                (None, None) => break,
             }
         }
-        covered.extend(spans.into_iter().skip(i));
-        covered.extend(gaps.into_iter().skip(j));
         self.worker_spans = covered;
         self
     }
@@ -909,7 +931,7 @@ impl DagTimeline {
                 stat.unaccounted.as_secs_f64() / elapsed.as_secs_f64()
             };
         }
-        let capacity = elapsed.mul_f64(workers as f64);
+        let capacity = mul_duration(elapsed, workers);
         WorkerTraceStats {
             elapsed: self.elapsed,
             workers,
@@ -975,18 +997,22 @@ fn push_segment(
     if end <= start {
         return;
     }
-    let active_ids: Vec<TaskId> = active.iter().map(|index| tasks[*index].id).collect();
-    let mut active_workers: Vec<usize> = active.iter().map(|index| tasks[*index].worker).collect();
-    active_workers.sort_unstable();
-    active_workers.dedup();
     if let Some(last) = segments.last_mut()
         && last.end == start
-        && last.active == active_ids
-        && last.active_workers == active_workers
+        && last.active.len() == active.len()
+        && last
+            .active
+            .iter()
+            .zip(active.iter())
+            .all(|(id, idx)| *id == tasks[*idx].id)
     {
         last.end = end;
         return;
     }
+    let active_ids: Vec<TaskId> = active.iter().map(|index| tasks[*index].id).collect();
+    let mut active_workers: Vec<usize> = active.iter().map(|index| tasks[*index].worker).collect();
+    active_workers.sort_unstable();
+    active_workers.dedup();
     segments.push(DagTimelineSegment {
         start,
         end,
@@ -1129,9 +1155,11 @@ impl DagParallelProfile {
             self.total_histogram[*level] = self.total_histogram[*level].saturating_add(*duration);
         }
         for worker in &stats.per_worker {
-            self.worker_busy[worker.worker] =
-                self.worker_busy[worker.worker].saturating_add(worker.busy);
-            self.worker_tasks[worker.worker] += worker.tasks;
+            if worker.worker < self.worker_busy.len() {
+                self.worker_busy[worker.worker] =
+                    self.worker_busy[worker.worker].saturating_add(worker.busy);
+                self.worker_tasks[worker.worker] += worker.tasks;
+            }
         }
         self.samples.push_back(DagParallelSample::from(stats));
         while self.samples.len() > self.sample_capacity {
@@ -1187,7 +1215,8 @@ impl DagParallelProfile {
                 utilization: ratio(
                     self.worker_busy.get(worker).copied().unwrap_or_default(),
                     self.total_elapsed,
-                ),
+                )
+                .clamp(0.0, 1.0),
                 longest_idle: Duration::ZERO,
                 idle_segments: 0,
             })
@@ -1356,7 +1385,8 @@ fn concurrency_sweep(
 fn critical_path_duration_sparse(timings: &[TaskTiming], critical_path: &[TaskId]) -> Duration {
     let mut durations = HashMap::with_capacity(timings.len());
     for timing in timings {
-        durations.insert(timing.id, timing.duration);
+        let entry = durations.entry(timing.id).or_insert(Duration::ZERO);
+        *entry = entry.saturating_add(timing.duration);
     }
     critical_path
         .iter()
@@ -1381,7 +1411,8 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
     } else {
         let mut durations = vec![Duration::ZERO; max_id + 1];
         for timing in timings {
-            durations[timing.id.index()] = timing.duration;
+            durations[timing.id.index()] =
+                durations[timing.id.index()].saturating_add(timing.duration);
         }
         critical_path
             .iter()
@@ -1413,12 +1444,30 @@ fn serial_fraction(workers: usize, elapsed: Duration, busy: Duration) -> f32 {
 }
 
 #[inline]
-fn mul_duration(value: Duration, factor: usize) -> Duration {
+pub(crate) fn div_duration_u64(value: Duration, divisor: u64) -> Duration {
+    if divisor == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = value.as_nanos() / divisor as u128;
+    Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    )
+}
+
+#[inline]
+pub(crate) fn mul_duration(value: Duration, factor: usize) -> Duration {
     if factor == 0 {
         return Duration::ZERO;
     }
     let nanos = value.as_nanos().saturating_mul(factor as u128);
-    Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+    let secs = (nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+    let subsec = if secs == u64::MAX {
+        999_999_999
+    } else {
+        (nanos % 1_000_000_000) as u32
+    };
+    Duration::new(secs, subsec)
 }
 
 #[inline]
