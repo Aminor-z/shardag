@@ -102,13 +102,12 @@ fn output_validation_liveness_and_store_roundtrip() {
     )
     .unwrap();
     assert_eq!(released, 1);
-    assert_eq!(
+    assert!(
         store
             .read()
             .unwrap()
             .get(OutputSlot::Named(named_slot))
-            .is_none(),
-        true
+            .is_none()
     );
 
     let ctx1 = root.for_task(t1);

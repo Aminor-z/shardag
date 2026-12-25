@@ -608,17 +608,18 @@ impl DagRegistry {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
         })?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
-        self.register_data_task_with_deps(name, deps, move |_ctx| {
-            if items.is_empty() {
-                return Ok(ShardColumns::new(layout));
-            }
+        let columns = if items.is_empty() {
+            ShardColumns::new(layout)
+        } else {
             let entries = items
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(ordinal, item)| (ordinal as u32, ordinal as u32, item.clone()));
+                .map(|(ordinal, item)| (ordinal as u32, ordinal as u32, item));
             ShardColumns::partition(layout, entries)
-                .map_err(|error| TaskError::new(error.to_string()))
-        })
+                .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
+        };
+        let columns = Arc::new(columns);
+        self.register_data_task_with_deps(name, deps, move |_ctx| Ok((*columns).clone()))
     }
 
     pub fn register_data_with_key<T, K, I>(
@@ -652,17 +653,18 @@ impl DagRegistry {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
         })?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
-        self.register_data_task_with_deps(name, deps, move |_ctx| {
-            if items.is_empty() {
-                return Ok(ShardColumns::new(layout));
-            }
+        let columns = if items.is_empty() {
+            ShardColumns::new(layout)
+        } else {
             let entries = items
-                .iter()
+                .into_iter()
                 .enumerate()
-                .map(|(ordinal, item)| (slot_of(item), ordinal as u32, item.clone()));
+                .map(|(ordinal, item)| (slot_of(&item), ordinal as u32, item));
             ShardColumns::partition(layout, entries)
-                .map_err(|error| TaskError::new(error.to_string()))
-        })
+                .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
+        };
+        let columns = Arc::new(columns);
+        self.register_data_task_with_deps(name, deps, move |_ctx| Ok((*columns).clone()))
     }
 
     pub fn register_input<T>(

@@ -1233,10 +1233,12 @@ pub fn validate_task_outputs(
     let mut small = [OutputId::from_u32(0); 8];
     let mut small_len = 0usize;
     let mut large = BTreeSet::new();
+    let has_named = values.named.is_some();
+    let has_default = values.default.is_some();
+    let check_slots = !id_pairs.is_empty() && has_named;
     let mut written_slots: BTreeSet<OutputSlot> = BTreeSet::new();
-    let check_slots = !id_pairs.is_empty() && (values.default.is_some() || values.named.is_some());
     if check_slots {
-        if values.default.is_some() {
+        if has_default {
             written_slots.insert(OutputSlot::Default(task));
         }
         if let Some(named) = values.named.as_ref() {
@@ -1251,6 +1253,7 @@ pub fn validate_task_outputs(
             }
         }
     }
+    let check_default_collision = !id_pairs.is_empty() && has_default && !check_slots;
     for (output_id, _) in id_pairs {
         if !layout.knows_id(*output_id) {
             return Err(TaskError::new(format!("unknown output id {output_id}")));
@@ -1288,6 +1291,13 @@ pub fn validate_task_outputs(
         {
             return Err(TaskError::new(format!(
                 "task {task} wrote output {output_id} colliding with another output tier"
+            )));
+        }
+        if check_default_collision
+            && layout.slot_for_id(*output_id) == Some(OutputSlot::Default(task))
+        {
+            return Err(TaskError::new(format!(
+                "task {task} wrote output {output_id} colliding with default output"
             )));
         }
     }
@@ -1716,26 +1726,27 @@ impl TaskContext {
         event: &str,
         key: &str,
     ) -> Result<Vec<(TaskId, Arc<T>)>, TaskError> {
-        let raw: Vec<(TaskId, TaskOutput)> = {
-            let store = self
-                .shared
-                .events
-                .lock()
-                .map_err(|_| TaskError::new("event store lock poisoned"))?;
-            let Some(values) = store.get(event, key) else {
-                return Ok(Vec::new());
-            };
-            values
-                .iter()
-                .map(|(&producer, value)| (producer, Arc::clone(value)))
-                .collect()
+        let store = self
+            .shared
+            .events
+            .lock()
+            .map_err(|_| TaskError::new("event store lock poisoned"))?;
+        let Some(values) = store.get(event, key) else {
+            return Ok(Vec::new());
         };
-        let mut out = Vec::with_capacity(raw.len());
-        for (producer, value) in raw {
-            let typed = value
-                .downcast::<T>()
-                .map_err(|_| TaskError::new(format!("event {event:?}/{key:?} type mismatch")))?;
-            out.push((producer, typed));
+        let mut out = Vec::with_capacity(values.len());
+        for (&producer, value) in values {
+            match Arc::clone(value).downcast::<T>() {
+                Ok(typed) => out.push((producer, typed)),
+                Err(raw) => {
+                    drop(store);
+                    drop(raw);
+                    drop(out);
+                    return Err(TaskError::new(format!(
+                        "event {event:?}/{key:?} type mismatch"
+                    )));
+                }
+            }
         }
         Ok(out)
     }

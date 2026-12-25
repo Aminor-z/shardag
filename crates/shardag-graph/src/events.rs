@@ -10,7 +10,9 @@
 //!   TTL reaping, and generation-checked [`SymbolHandle`]s.
 
 use std::any::Any;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -80,13 +82,57 @@ impl<T> std::hash::Hash for EventTopic<T> {
     }
 }
 
+trait EventKeyRef {
+    fn key_pair(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn EventKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_pair() == other.key_pair()
+    }
+}
+
+impl Eq for dyn EventKeyRef + '_ {}
+
+impl Hash for dyn EventKeyRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_pair().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct EventStoreKey(String, String);
+
+impl EventKeyRef for EventStoreKey {
+    #[inline]
+    fn key_pair(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl EventKeyRef for (&str, &str) {
+    #[inline]
+    fn key_pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn EventKeyRef + 'a> for EventStoreKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn EventKeyRef + 'a) {
+        self
+    }
+}
+
 /// Static event storage: `(event, key) -> TaskId -> payload`.
 ///
 /// One instance is created per DAG run and discarded when the step completes.
 /// Exposed as `pub` for `shardag-exec` plumbing.
 #[derive(Default)]
 pub struct EventStore {
-    values: HashMap<String, HashMap<String, BTreeMap<TaskId, TaskOutput>>>,
+    values: HashMap<EventStoreKey, BTreeMap<TaskId, TaskOutput>>,
 }
 
 impl EventStore {
@@ -96,26 +142,23 @@ impl EventStore {
     }
 
     pub fn insert(&mut self, event: &str, key: &str, producer: TaskId, value: TaskOutput) {
-        if let Some(by_key) = self.values.get_mut(event) {
-            if let Some(by_producer) = by_key.get_mut(key) {
-                by_producer.insert(producer, value);
-            } else {
-                let mut by_producer = BTreeMap::new();
-                by_producer.insert(producer, value);
-                by_key.insert(key.to_string(), by_producer);
-            }
+        let lookup: &dyn EventKeyRef = &(event, key);
+        if let Some(by_producer) = self.values.get_mut(lookup) {
+            by_producer.insert(producer, value);
         } else {
             let mut by_producer = BTreeMap::new();
             by_producer.insert(producer, value);
-            let mut by_key = HashMap::new();
-            by_key.insert(key.to_string(), by_producer);
-            self.values.insert(event.to_string(), by_key);
+            self.values.insert(
+                EventStoreKey(event.to_string(), key.to_string()),
+                by_producer,
+            );
         }
     }
 
     #[inline]
     pub fn get(&self, event: &str, key: &str) -> Option<&BTreeMap<TaskId, TaskOutput>> {
-        self.values.get(event)?.get(key)
+        let lookup: &dyn EventKeyRef = &(event, key);
+        self.values.get(lookup)
     }
 
     /// Clear all stored events so a reused `EventStore` does not grow unboundedly.
@@ -125,18 +168,12 @@ impl EventStore {
 
     /// Total number of `(event, key, producer)` entries currently stored.
     pub fn len(&self) -> usize {
-        self.values
-            .values()
-            .flat_map(HashMap::values)
-            .map(BTreeMap::len)
-            .sum()
+        self.values.values().map(BTreeMap::len).sum()
     }
 
     /// Returns `true` when no event payloads are stored.
     pub fn is_empty(&self) -> bool {
-        self.values
-            .values()
-            .all(|by_key| by_key.values().all(BTreeMap::is_empty))
+        self.values.values().all(BTreeMap::is_empty)
     }
 }
 

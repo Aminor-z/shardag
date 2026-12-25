@@ -361,7 +361,7 @@ impl DagParallelStats {
 /// Return `(idle_time, longest_idle, idle_segments)` for one worker lane,
 /// treating intervals as half-open and merging overlaps first.
 fn idle_gaps(
-    intervals: &mut Vec<(Duration, Duration)>,
+    intervals: &mut [(Duration, Duration)],
     elapsed: Duration,
 ) -> (Duration, Duration, usize) {
     if elapsed.is_zero() {

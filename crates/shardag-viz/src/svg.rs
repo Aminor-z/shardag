@@ -638,13 +638,24 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     let logical_task_count = task_attempts.len();
     let attempt_span_count = timeline.tasks.len();
 
+    for attempts in tasks_by_id.values_mut() {
+        if attempts.len() > 1 {
+            attempts.sort_unstable_by_key(|t| (t.start, t.end));
+        }
+    }
     let resolve_parent_task =
         |parent_id: TaskId, span_start: Duration| -> Option<&DagTimelineTask> {
             let attempts = tasks_by_id.get(&parent_id)?;
+            let idx = attempts.partition_point(|t| t.start <= span_start);
+            if idx > 0 {
+                let candidate = attempts[idx - 1];
+                if candidate.start <= span_start && span_start <= candidate.end {
+                    return Some(candidate);
+                }
+            }
             attempts
-                .iter()
+                .first()
                 .copied()
-                .find(|t| t.start <= span_start && span_start <= t.end)
                 .or_else(|| task_attempts.get(&parent_id).map(|(first, _)| *first))
         };
 
@@ -955,7 +966,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         top - 12.0
     )
     .expect("string write");
-    for worker in 0..workers {
+    for (worker, &(gaps, gap_time)) in unaccounted_by_worker.iter().enumerate().take(workers) {
         let y = top + worker as f64 * LANE;
         writeln!(
             svg,
@@ -968,7 +979,6 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             y + 16.0
         )
         .expect("string write");
-        let (gaps, gap_time) = unaccounted_by_worker[worker];
         if gaps > 0 {
             writeln!(
                 svg,

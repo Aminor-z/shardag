@@ -2300,7 +2300,7 @@ impl<'a> Reachability<'a> {
 
     fn ensure_bitset(&mut self, deps: &[Vec<TaskId>]) {
         let n = self.topo_order.len();
-        if self.ancestors.is_some() || n < 32 || n > 4096 || self.queries < 32 {
+        if self.ancestors.is_some() || !(32..=8192).contains(&n) || self.queries < 32 {
             return;
         }
         let words = self.words;

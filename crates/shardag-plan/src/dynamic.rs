@@ -119,8 +119,9 @@ pub struct DynamicGraphs {
     budget_step: Option<u64>,
     step_budget_remaining: usize,
     /// Pending entries with `activation_step <= self.step` already counted as
-    /// deferred for the current step (prevents double counting AND O(K^2) scans).
+    /// deferred for the current step (prevents double counting AND O(due^2) scans).
     deferred_counted_keys: HashSet<(u64, GraphKey)>,
+    deferred_checked_step: Option<u64>,
 }
 
 impl DynamicGraphs {
@@ -152,6 +153,7 @@ impl DynamicGraphs {
             budget_step: None,
             step_budget_remaining: max_registrations_per_step,
             deferred_counted_keys: HashSet::new(),
+            deferred_checked_step: None,
         })
     }
 
@@ -188,6 +190,7 @@ impl DynamicGraphs {
         assert!(step >= self.step, "step must be monotonic");
         if step > self.step {
             self.deferred_counted_keys.clear();
+            self.deferred_checked_step = None;
         }
         self.step = step;
         self.at_boundary = true;
@@ -236,6 +239,14 @@ impl DynamicGraphs {
             });
         }
         self.pending_keys.insert(key.clone());
+        if self.deferred_checked_step == Some(self.step)
+            && activation_step <= self.step
+            && self
+                .deferred_counted_keys
+                .insert((activation_step, key.clone()))
+        {
+            self.deferred += 1;
+        }
         self.pending.insert((activation_step, key), compiled);
         Ok(None)
     }
@@ -271,12 +282,15 @@ impl DynamicGraphs {
                 break;
             }
             if self.step_budget_remaining == 0 {
-                for key in self.pending.keys() {
-                    if key.0 > self.step {
-                        break;
-                    }
-                    if self.deferred_counted_keys.insert(key.clone()) {
-                        self.deferred += 1;
+                if self.deferred_checked_step != Some(self.step) {
+                    self.deferred_checked_step = Some(self.step);
+                    for key in self.pending.keys() {
+                        if key.0 > self.step {
+                            break;
+                        }
+                        if self.deferred_counted_keys.insert(key.clone()) {
+                            self.deferred += 1;
+                        }
                     }
                 }
                 break;
