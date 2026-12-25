@@ -1096,7 +1096,13 @@ impl OutputLayout {
         if name == DEFAULT_OUTPUT {
             unreachable!("default output does not belong in the named layer");
         }
-        let map = self.named[task.index()].get_or_insert_with(HashMap::new);
+        let index = task.index();
+        assert!(
+            index < self.named.len(),
+            "task {task} out of bounds for output layout ({})",
+            self.named.len()
+        );
+        let map = self.named[index].get_or_insert_with(HashMap::new);
         if let Some(&slot) = map.get(name) {
             return slot;
         }
@@ -1553,10 +1559,47 @@ pub enum PreemptReason {
     Shutdown,
 }
 
+impl std::fmt::Display for PreemptReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            PreemptReason::Compute => "preempted by waiting compute dispatch",
+            PreemptReason::HigherPriority => "preempted by higher-priority job",
+            PreemptReason::Cancelled => "job cancelled",
+            PreemptReason::TimedOut => "job timed out",
+            PreemptReason::Shutdown => "runner shutting down",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for PreemptReason {}
+
+impl From<PreemptReason> for TaskError {
+    fn from(reason: PreemptReason) -> Self {
+        let code = match reason {
+            PreemptReason::Compute => "preempt_compute",
+            PreemptReason::HigherPriority => "preempt_higher_priority",
+            PreemptReason::Cancelled => "preempt_cancelled",
+            PreemptReason::TimedOut => "preempt_timed_out",
+            PreemptReason::Shutdown => "preempt_shutdown",
+        };
+        TaskError::new(reason.to_string()).with_code(code)
+    }
+}
+
+/// Bitmask flag for [`PreemptReason::Compute`] (lowest precedence).
+/// Suppressed while [`local_dispatch_active()`] is `true`.
 pub const PREEMPT_BIT_COMPUTE: u8 = 1 << 0;
+/// Bitmask flag for [`PreemptReason::HigherPriority`].
+/// `DagRunner` prefers live `top_score` comparison via
+/// [`TaskContext::with_priority_preempt`]; this bit remains supported for
+/// direct bitmask callers.
 pub const PREEMPT_BIT_HIGHER_PRIORITY: u8 = 1 << 1;
+/// Bitmask flag for [`PreemptReason::Cancelled`].
 pub const PREEMPT_BIT_CANCELLED: u8 = 1 << 2;
+/// Bitmask flag for [`PreemptReason::TimedOut`].
 pub const PREEMPT_BIT_TIMED_OUT: u8 = 1 << 3;
+/// Bitmask flag for [`PreemptReason::Shutdown`] (highest precedence).
 pub const PREEMPT_BIT_SHUTDOWN: u8 = 1 << 4;
 
 struct ContextShared {
@@ -1567,7 +1610,8 @@ struct ContextShared {
     env: Option<Arc<dyn Any + Send + Sync>>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     preempt: Arc<std::sync::atomic::AtomicBool>,
-    preempt_flags: Arc<std::sync::atomic::AtomicU8>,
+    preempt_flags: Option<Arc<std::sync::atomic::AtomicU8>>,
+    priority_preempt: Option<(Arc<std::sync::atomic::AtomicU32>, u8)>,
     event_emits: Arc<Vec<Vec<(String, String)>>>,
 }
 
@@ -1575,6 +1619,7 @@ struct ContextShared {
 pub struct TaskContext {
     shared: Arc<ContextShared>,
     task: TaskId,
+    task_prio: u8,
 }
 
 impl TaskContext {
@@ -1599,27 +1644,51 @@ impl TaskContext {
                 env,
                 cancelled,
                 preempt,
-                preempt_flags: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                preempt_flags: None,
+                priority_preempt: None,
                 event_emits,
             }),
             task: TaskId::MAX,
+            task_prio: u8::MAX,
         }
+    }
+
+    fn shared_mut(&mut self) -> &mut ContextShared {
+        if Arc::strong_count(&self.shared) != 1 {
+            let prev = &*self.shared;
+            self.shared = Arc::new(ContextShared {
+                outputs: Arc::clone(&prev.outputs),
+                events: Arc::clone(&prev.events),
+                layout: Arc::clone(&prev.layout),
+                liveness: Arc::clone(&prev.liveness),
+                env: prev.env.clone(),
+                cancelled: Arc::clone(&prev.cancelled),
+                preempt: Arc::clone(&prev.preempt),
+                preempt_flags: prev.preempt_flags.clone(),
+                priority_preempt: prev.priority_preempt.clone(),
+                event_emits: Arc::clone(&prev.event_emits),
+            });
+        }
+        Arc::get_mut(&mut self.shared).expect("unique ContextShared")
     }
 
     /// Attach a shared preemption-reason bitmask (populated by `DagRunner`).
     pub fn with_preempt_flags(mut self, preempt_flags: Arc<std::sync::atomic::AtomicU8>) -> Self {
-        let prev = &*self.shared;
-        self.shared = Arc::new(ContextShared {
-            outputs: Arc::clone(&prev.outputs),
-            events: Arc::clone(&prev.events),
-            layout: Arc::clone(&prev.layout),
-            liveness: Arc::clone(&prev.liveness),
-            env: prev.env.clone(),
-            cancelled: Arc::clone(&prev.cancelled),
-            preempt: Arc::clone(&prev.preempt),
-            preempt_flags,
-            event_emits: Arc::clone(&prev.event_emits),
-        });
+        self.shared_mut().preempt_flags = Some(preempt_flags);
+        self
+    }
+
+    /// Attach a live pool `top_score` atomic and job tier so
+    /// [`Self::preempt_reason`] reports [`PreemptReason::HigherPriority`]
+    /// accurately without latching a stale job-wide bit.
+    ///
+    /// Score layout matches `DagRunner`: `(1 << 16) | (tier << 8) | prio`.
+    pub fn with_priority_preempt(
+        mut self,
+        top_score: Arc<std::sync::atomic::AtomicU32>,
+        job_tier: u8,
+    ) -> Self {
+        self.shared_mut().priority_preempt = Some((top_score, job_tier));
         self
     }
 
@@ -1629,30 +1698,50 @@ impl TaskContext {
         let bits = self
             .shared
             .preempt_flags
-            .load(std::sync::atomic::Ordering::Acquire);
+            .as_ref()
+            .map_or(0, |flags| flags.load(std::sync::atomic::Ordering::Acquire));
         if (bits & PREEMPT_BIT_SHUTDOWN) != 0 {
             return Some(PreemptReason::Shutdown);
         }
         if (bits & PREEMPT_BIT_TIMED_OUT) != 0 {
             return Some(PreemptReason::TimedOut);
         }
-        if (bits & PREEMPT_BIT_CANCELLED) != 0
-            || self
-                .shared
-                .cancelled
-                .load(std::sync::atomic::Ordering::Acquire)
+        if (bits & PREEMPT_BIT_CANCELLED) != 0 {
+            return Some(PreemptReason::Cancelled);
+        }
+        if self
+            .shared
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
         {
+            // Re-read `preempt_flags` once so writers setting reason bits
+            // before `cancelled = true` cannot transiently surface as `Cancelled`.
+            if let Some(flags) = &self.shared.preempt_flags {
+                let recheck = flags.load(std::sync::atomic::Ordering::Acquire);
+                if (recheck & PREEMPT_BIT_SHUTDOWN) != 0 {
+                    return Some(PreemptReason::Shutdown);
+                }
+                if (recheck & PREEMPT_BIT_TIMED_OUT) != 0 {
+                    return Some(PreemptReason::TimedOut);
+                }
+            }
             return Some(PreemptReason::Cancelled);
         }
         if (bits & PREEMPT_BIT_HIGHER_PRIORITY) != 0 {
             return Some(PreemptReason::HigherPriority);
         }
-        if !local_dispatch_active()
-            && ((bits & PREEMPT_BIT_COMPUTE) != 0
-                || self
-                    .shared
-                    .preempt
-                    .load(std::sync::atomic::Ordering::Acquire))
+        if let Some((top_score, job_tier)) = &self.shared.priority_preempt {
+            let my_score = (1u32 << 16) | ((*job_tier as u32) << 8) | (self.task_prio as u32);
+            if top_score.load(std::sync::atomic::Ordering::Acquire) > my_score {
+                return Some(PreemptReason::HigherPriority);
+            }
+        }
+        if ((bits & PREEMPT_BIT_COMPUTE) != 0
+            || self
+                .shared
+                .preempt
+                .load(std::sync::atomic::Ordering::Acquire))
+            && !local_dispatch_active()
         {
             return Some(PreemptReason::Compute);
         }
@@ -1668,8 +1757,12 @@ impl TaskContext {
         }
     }
 
-    /// Shared cancellation flag for passing into [`ComputeExecutor::run_preemptible`]
+    /// Shared cancellation flag for passing into `ComputeExecutor::run_preemptible`
     /// or external libraries.
+    ///
+    /// Reflects the underlying `AtomicBool` signaled by `DagRunner` on explicit
+    /// cancellation, wait timeout, `AbortRun` external deadline expiration, or
+    /// runner drop/shutdown.
     #[inline]
     pub fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.shared.cancelled)
@@ -1682,20 +1775,34 @@ impl TaskContext {
         self.preempt_reason().is_some()
     }
 
-    /// True once the owning runner is being dropped or retired.
+    /// True once this job has been cancelled, timed out (wait timeout or
+    /// `AbortRun` external deadline expiration), or the owning runner is being
+    /// dropped/shut down.
     #[inline]
     pub fn cancelled(&self) -> bool {
+        const STOP_BITS: u8 = PREEMPT_BIT_CANCELLED | PREEMPT_BIT_TIMED_OUT | PREEMPT_BIT_SHUTDOWN;
         self.shared
             .cancelled
             .load(std::sync::atomic::Ordering::Acquire)
+            || self.shared.preempt_flags.as_ref().is_some_and(|flags| {
+                (flags.load(std::sync::atomic::Ordering::Acquire) & STOP_BITS) != 0
+            })
     }
 
     /// Executor plumbing: derive a task-scoped context with a single `Arc::clone`.
     #[inline]
     pub fn for_task(&self, task: TaskId) -> TaskContext {
+        self.for_task_with_priority(task, u8::MAX)
+    }
+
+    /// Executor plumbing: derive a task-scoped context carrying the task's
+    /// scheduling priority for live [`PreemptReason::HigherPriority`] checks.
+    #[inline]
+    pub fn for_task_with_priority(&self, task: TaskId, priority: u8) -> TaskContext {
         TaskContext {
             shared: Arc::clone(&self.shared),
             task,
+            task_prio: priority,
         }
     }
 

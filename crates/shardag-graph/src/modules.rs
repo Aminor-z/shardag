@@ -276,6 +276,7 @@ impl DagModules {
             scope.registry.rollback(checkpoint);
             return Err(err);
         }
+        scope.registry.commit_checkpoint(checkpoint);
         let tasks = registry.task_count() - before;
         let info = self.modules.entry(name.to_string()).or_default();
         info.tasks += tasks;

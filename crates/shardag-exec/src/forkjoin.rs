@@ -350,6 +350,11 @@ impl ForkJoin {
         let _single_flight = lock(&shared.run_lock);
         assert!(parts <= shared.parts);
         assert!(parts > 0 && stages > 0);
+        if shared.any_dead.load(Ordering::Acquire)
+            && let Some(worker) = (0..parts).position(|w| shared.dead[w].load(Ordering::Acquire))
+        {
+            return Err(ForkJoinError::WorkerDied { worker, parts });
+        }
         // SAFETY: the main thread blocks in `run` until every participant has
         // finished every stage (or every non-finished participant has died),
         // so the borrow of `f` outlives all worker uses.

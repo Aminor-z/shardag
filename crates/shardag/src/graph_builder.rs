@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use shardag_exec::{CompiledGraph, DagRunner, GraphEnv, RunReport};
 use shardag_graph::{
-    DagRegistry, DagTaskGroup, DataHandle, DataInput, DeviceClass, ExternalOp,
+    DagRegistry, DagTaskGroup, DataHandle, DataInput, DeviceClass, EnvKey, ExternalOp,
     ExternalSubmitRequest, Output, OutputHandle, ShardColumns, Sharded, TaskContext, TaskError,
     TaskId, TaskOutputs, TaskRegistration, TypedOutput,
 };
@@ -192,13 +192,7 @@ where
         let id = self
             .registry
             .register(name, |ctx| {
-                let graph_env = ctx.env::<GraphEnv<I, E>>().ok_or_else(|| {
-                    TaskError::new(format!(
-                        "missing GraphEnv<{}, {}> in run environment (call run_with_env)",
-                        std::any::type_name::<I>(),
-                        std::any::type_name::<E>()
-                    ))
-                })?;
+                let graph_env = ctx.env_key::<GraphEnv<I, E>>(EnvKey::new())?;
                 Ok(TaskOutputs::single(graph_env.input.as_ref().clone()))
             })
             .map_err(DagError::Registry)?;
@@ -219,13 +213,7 @@ where
         let id = self
             .registry
             .register_with_deps(name, deps, move |ctx| {
-                let graph_env = ctx.env::<GraphEnv<I, E>>().ok_or_else(|| {
-                    TaskError::new(format!(
-                        "missing GraphEnv<{}, {}> in run environment (call run_with_env)",
-                        std::any::type_name::<I>(),
-                        std::any::type_name::<E>()
-                    ))
-                })?;
+                let graph_env = ctx.env_key::<GraphEnv<I, E>>(EnvKey::new())?;
                 let value = f(ctx, graph_env.env.as_ref())?;
                 Ok(TaskOutputs::single(value))
             })
@@ -735,11 +723,24 @@ where
     T: Any + Clone + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
 {
-    /// Run from a borrowed slice; only the shard input is cloned internally.
+    /// Run from a borrowed slice; copies `input` into a `Vec<T>`, and
+    /// `DagGraph::input` / `input_with_deps` clones again when partitioning into
+    /// `ShardColumns`.
     #[inline]
     pub fn run_slice(&self, input: &[T]) -> Result<O, DagError> {
         self.run(input.to_vec())
     }
+}
+
+fn take_required_output<O: Any + Clone + Send + Sync + 'static>(
+    report: &mut RunReport,
+    output: Output<O>,
+) -> Result<O, DagError> {
+    report
+        .take_output(output)
+        .ok_or(DagError::Run(shardag_exec::RunError::MissingOutput {
+            task: output.task(),
+        }))
 }
 
 impl<T, O, E> GraphRun<Vec<T>, O, E>
@@ -755,11 +756,7 @@ where
             .runner()
             .run_compiled_with_env(self.graph.dag(), input)
             .map_err(DagError::Run)?;
-        report.take_output(self.output).ok_or({
-            DagError::Run(shardag_exec::RunError::MissingOutput {
-                task: self.output.task(),
-            })
-        })
+        take_required_output(&mut report, self.output)
     }
 }
 
@@ -779,11 +776,7 @@ where
             .runner()
             .run_compiled_with_env(self.graph.dag(), combined)
             .map_err(DagError::Run)?;
-        report.take_output(self.output).ok_or({
-            DagError::Run(shardag_exec::RunError::MissingOutput {
-                task: self.output.task(),
-            })
-        })
+        take_required_output(&mut report, self.output)
     }
 }
 
@@ -794,12 +787,14 @@ where
 {
     /// Register the graph's whole `Vec<T>` input without a projection closure.
     ///
-    /// Reads `Vec<T>` directly when called via `run`/`run_slice`/`run_shared`,
-    /// or `GraphEnv<Vec<T>, E>::input` when called via `run_with_env`/`run_shared_with_env`.
+    /// Reads `Vec<T>` directly when called via `run`/`run_owned`/`try_run_owned`/
+    /// `run_report`/`run_slice`/`run_shared`, or `GraphEnv<Vec<T>, E>::input`
+    /// when called via `run_with_env`/`run_shared_with_env`.
     pub fn input(&mut self, name: &str) -> Result<DataHandle<ShardColumns<T>>, DagError> {
         self.input_with_deps(name, &[])
     }
 
+    /// Like [`Self::input`], ordering this input node after `deps`.
     pub fn input_with_deps(
         &mut self,
         name: &str,

@@ -9,15 +9,24 @@ use std::time::{Duration, Instant};
 use shardag_exec::{
     CompletionSink, DagRunner, ExternalBackend, ExternalSubmission, SubprocessBackend,
     SubprocessConfig, SubprocessRequest, SubprocessResponse, run_subprocess_worker_loop,
+    run_subprocess_worker_loop_with_limit,
 };
 use shardag_graph::{DagBuilder, DeviceClass, ExternalSubmitRequest, TaskId};
 use shardag_plan::CompiledDag;
 
 fn worker_main() {
-    run_subprocess_worker_loop(|req| match req {
+    let handler = |req: &[u8]| match req {
         b"spin" => loop {
             std::hint::spin_loop();
         },
+        b"spin_ready" => {
+            if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
+                let _ = std::fs::write(path, b"ready");
+            }
+            loop {
+                std::hint::spin_loop();
+            }
+        }
         b"grandchild" => {
             // Spawn a grandchild inheriting stdout so only process-group killpg releases EOF.
             let _ = std::process::Command::new("sleep")
@@ -29,10 +38,19 @@ fn worker_main() {
             }
         }
         b"err" => Err("child rejected input".to_string()),
+        b"big_err" => Err("E".repeat(64)),
+        b"panic" => panic!("boom in child handler with a message longer than sixteen bytes"),
         b"crash" => std::process::exit(2),
         other => Ok(other.to_vec()),
-    })
-    .expect("subprocess worker loop");
+    };
+    let res = match std::env::var("SHARDAG_SUBPROC_MAX_FRAME")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(limit) => run_subprocess_worker_loop_with_limit(limit, handler),
+        None => run_subprocess_worker_loop(handler),
+    };
+    res.expect("subprocess worker loop");
 }
 
 fn backend(workers: usize, queue_capacity: usize) -> SubprocessBackend {
@@ -314,6 +332,137 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
     }
 }
 
+fn test_small_max_frame_bytes_and_expired_queue_eviction() {
+    let exe = std::env::current_exe().unwrap();
+    // 1. Small max_frame_bytes (16): oversized error/panic response is truncated
+    //    to <= 16 bytes without killing the healthy child worker.
+    let small = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MAX_FRAME", "16")
+            .with_workers(1)
+            .with_max_frame_bytes(16),
+    )
+    .expect("small frame backend");
+    let big_err = small
+        .call_bytes(b"big_err".to_vec(), Duration::from_secs(5))
+        .expect_err("oversized err");
+    assert_eq!(big_err.code(), Some("external_subprocess_error"));
+    assert!(big_err.message.len() <= 16);
+
+    let panic_err = small
+        .call_bytes(b"panic".to_vec(), Duration::from_secs(5))
+        .expect_err("oversized panic");
+    assert_eq!(panic_err.code(), Some("external_subprocess_error"));
+    assert!(panic_err.message.len() <= 16);
+
+    let ok = small
+        .call_bytes(b"ok".to_vec(), Duration::from_secs(5))
+        .expect("child stayed healthy");
+    assert_eq!(ok, b"ok");
+    small.shutdown();
+
+    // 2. Reject max_frame_bytes > u32::MAX on 64-bit targets.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let too_big = SubprocessConfig::new(std::env::current_exe().unwrap())
+            .with_max_frame_bytes((u32::MAX as usize) + 1);
+        assert!(SubprocessBackend::new(too_big).is_err());
+    }
+
+    // 3. Expired queued request is evicted when queue_capacity == 1 and worker is busy.
+    let ready_file = std::env::temp_dir().join(format!(
+        "shardag-subproc-ready-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&ready_file);
+    let exe = std::env::current_exe().unwrap();
+    let be = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_file.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_queue_capacity(1),
+    )
+    .expect("ready-file backend");
+    be.submit(
+        ExternalSubmission {
+            request_id: 700,
+            generation: 1,
+            task: TaskId::new(0),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"spin_ready".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(|_| {}),
+    )
+    .unwrap();
+    // Deterministic barrier: wait until child is actively running 700 (queue is empty).
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() && Instant::now() < wait_end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready_file.exists(), "child did not reach spin_ready");
+    let _ = std::fs::remove_file(&ready_file);
+    let (tx_exp, rx_exp) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 701,
+            generation: 1,
+            task: TaskId::new(1),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"q1".to_vec())),
+            deadline: Some(Instant::now() + Duration::from_millis(40)),
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_exp.send(r);
+        }),
+    )
+    .unwrap();
+    let exp_res = rx_exp
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reaper must expire queued request while worker is blocked");
+    assert_eq!(
+        exp_res.outcome.expect_err("expired").code(),
+        Some("external_timeout")
+    );
+    assert!(
+        exp_res.started_at.is_none(),
+        "expired queued request must report started_at == None"
+    );
+    let (tx_next, rx_next) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 702,
+            generation: 1,
+            task: TaskId::new(2),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"q2".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_next.send(r);
+        }),
+    )
+    .expect("fresh submit succeeds after expired queued eviction");
+    be.cancel(700);
+    assert!(
+        rx_next
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
+    be.shutdown();
+}
+
 fn main() {
     if std::env::var_os("SHARDAG_SUBPROC_WORKER").is_some() {
         worker_main();
@@ -324,5 +473,6 @@ fn main() {
     test_error_and_crash_and_respawn();
     test_hard_cancel_and_shutdown_drain();
     test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg();
-    println!("subprocess_preempt: all 5 tests passed");
+    test_small_max_frame_bytes_and_expired_queue_eviction();
+    println!("subprocess_preempt: all 6 tests passed");
 }

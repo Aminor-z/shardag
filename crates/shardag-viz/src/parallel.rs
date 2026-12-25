@@ -451,7 +451,7 @@ const TRACE_GAP_EPSILON: Duration = Duration::from_micros(20);
 ///
 /// `unaccounted` is intentionally a first-class phase: it is the part of a
 /// worker lane that current instrumentation cannot explain, not idle time.
-/// Gaps shorter than [`TRACE_GAP_EPSILON`] are ignored by the coverage pass.
+/// Gaps shorter than `TRACE_GAP_EPSILON` are ignored by the coverage pass.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkerTraceWorkerStat {
     pub worker: usize,
@@ -546,7 +546,7 @@ impl DagTimeline {
 
     /// Add scheduler phase spans and fill every worker lane from `0..elapsed`.
     ///
-    /// Sub-[`TRACE_GAP_EPSILON`] holes are timestamp slop and are left blank;
+    /// Sub-`TRACE_GAP_EPSILON` holes are timestamp slop and are left blank;
     /// wider gaps are classified from the surrounding phase and only genuinely
     /// unexplained scheduler holes remain `Unaccounted`.
     pub fn with_worker_spans(mut self, worker_spans: &[WorkerSpan]) -> Self {
@@ -656,6 +656,9 @@ impl DagTimeline {
                             WorkerPhase::JobHandoff
                         }
                         Some(WorkerPhase::Parked) => WorkerPhase::Parked,
+                        // Interior gaps after `JobWait` mean a wake transition wasn't
+                        // traced (classified `Unaccounted`); tail gaps below stay `JobWait`
+                        // because the worker may still be waiting when the run ends.
                         _ => WorkerPhase::Unaccounted,
                     };
                     gaps.push(WorkerSpan {
@@ -882,13 +885,21 @@ impl DagTimeline {
 
         let span = tasks.iter().fold(elapsed, |span, task| span.max(task.end));
         let mut active = BTreeSet::new();
+        let mut scratch_workers = Vec::new();
         let mut segments = Vec::new();
         let mut previous = Duration::ZERO;
         let mut index = 0;
         while index < events.len() {
             let at = events[index].at;
             if at > previous {
-                push_segment(&mut segments, previous, at, &active, &tasks);
+                push_segment(
+                    &mut segments,
+                    previous,
+                    at,
+                    &active,
+                    &tasks,
+                    &mut scratch_workers,
+                );
             }
             let mut next = index;
             while next < events.len() && events[next].at == at {
@@ -909,7 +920,14 @@ impl DagTimeline {
             index = next;
         }
         if previous < span {
-            push_segment(&mut segments, previous, span, &active, &tasks);
+            push_segment(
+                &mut segments,
+                previous,
+                span,
+                &active,
+                &tasks,
+                &mut scratch_workers,
+            );
         }
 
         Some(Self {
@@ -1116,13 +1134,15 @@ fn push_segment(
     end: Duration,
     active: &BTreeSet<usize>,
     tasks: &[DagTimelineTask],
+    scratch_workers: &mut Vec<usize>,
 ) {
     if end <= start {
         return;
     }
-    let mut active_workers: Vec<usize> = active.iter().map(|index| tasks[*index].worker).collect();
-    active_workers.sort_unstable();
-    active_workers.dedup();
+    scratch_workers.clear();
+    scratch_workers.extend(active.iter().map(|index| tasks[*index].worker));
+    scratch_workers.sort_unstable();
+    scratch_workers.dedup();
     if let Some(last) = segments.last_mut()
         && last.end == start
         && last.active.len() == active.len()
@@ -1131,7 +1151,7 @@ fn push_segment(
             .iter()
             .zip(active.iter())
             .all(|(id, idx)| *id == tasks[*idx].id)
-        && last.active_workers == active_workers
+        && last.active_workers == *scratch_workers
     {
         last.end = end;
         return;
@@ -1141,7 +1161,7 @@ fn push_segment(
         start,
         end,
         active: active_ids,
-        active_workers,
+        active_workers: scratch_workers.clone(),
     });
 }
 
@@ -1196,6 +1216,10 @@ pub struct DagParallelProfile {
 }
 
 impl DagParallelProfile {
+    /// Create a cross-run parallel stats aggregator.
+    ///
+    /// Unlike [`crate::DagProfile::new`], `sample_capacity == 0` is clamped to `1`
+    /// so percentile utilization samples always remain non-empty.
     pub fn new(sample_capacity: usize) -> Self {
         Self {
             sample_capacity: sample_capacity.max(1),
@@ -1337,10 +1361,10 @@ impl DagParallelProfile {
         }
         worker_utilization.sort_unstable_by(f32::total_cmp);
         critical_utilization.sort_unstable_by(f32::total_cmp);
-        let p50_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.50);
-        let p99_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.99);
-        let p50_critical_path_utilization = sorted_percentile_f32(&critical_utilization, 0.50);
-        let p99_critical_path_utilization = sorted_percentile_f32(&critical_utilization, 0.99);
+        let p50_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.50_f64);
+        let p99_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.99_f64);
+        let p50_critical_path_utilization = sorted_percentile_f32(&critical_utilization, 0.50_f64);
+        let p99_critical_path_utilization = sorted_percentile_f32(&critical_utilization, 0.99_f64);
         let per_worker = (0..self.workers)
             .map(|worker| DagWorkerStat {
                 worker,
@@ -1354,6 +1378,7 @@ impl DagParallelProfile {
                     self.total_elapsed,
                 )
                 .clamp(0.0, 1.0),
+                // Single-run metrics only; not aggregated across runs.
                 longest_idle: Duration::ZERO,
                 idle_segments: 0,
             })
@@ -1634,12 +1659,11 @@ fn worker_phase_sort_rank(phase: WorkerPhase) -> u8 {
 }
 
 #[inline]
-fn sorted_percentile_f32(values: &[f32], percentile: f32) -> f32 {
+fn sorted_percentile_f32(values: &[f32], percentile: f64) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
-    let index =
-        (((values.len() - 1) as f64 * percentile as f64).round() as usize).min(values.len() - 1);
+    let index = (((values.len() - 1) as f64 * percentile).round() as usize).min(values.len() - 1);
     values[index]
 }
 

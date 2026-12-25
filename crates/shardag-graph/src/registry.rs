@@ -413,8 +413,12 @@ impl DagRegistry {
         &self.namespace
     }
 
-    pub(crate) fn checkpoint(&self) -> crate::graph::BuilderCheckpoint {
+    pub(crate) fn checkpoint(&mut self) -> crate::graph::BuilderCheckpoint {
         self.builder.checkpoint()
+    }
+
+    pub(crate) fn commit_checkpoint(&mut self, cp: crate::graph::BuilderCheckpoint) {
+        self.builder.commit_checkpoint(cp);
     }
 
     pub(crate) fn rollback(&mut self, cp: crate::graph::BuilderCheckpoint) {
@@ -657,12 +661,8 @@ impl DagRegistry {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
         })?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
-        let columns = if items.is_empty() {
-            ShardColumns::new(layout)
-        } else {
-            ShardColumns::from_sequential(layout, items)
-                .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
-        };
+        let columns = ShardColumns::from_sequential(layout, items)
+            .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?;
         let columns: crate::task::TaskOutput = Arc::new(columns);
         let task = self.register_with_deps_unchecked(full_name.clone(), name, deps, move |_ctx| {
             Ok(TaskOutputs::single_raw(Arc::clone(&columns)))
@@ -889,10 +889,7 @@ impl DagRegistry {
     }
 
     /// Partition an owned vector using the registry's default shard layout without cloning.
-    pub fn partition_input<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError>
-    where
-        T: Any + Send + Sync + 'static,
-    {
+    pub fn partition_input<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError> {
         Self::input_columns(items)
     }
 
@@ -900,7 +897,7 @@ impl DagRegistry {
     /// (`Arc::strong_count == 1`) and cloning otherwise.
     pub fn partition_input_arc<T>(items: Arc<Vec<T>>) -> Result<ShardColumns<T>, TaskError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Clone,
     {
         match Arc::try_unwrap(items) {
             Ok(vec) => Self::input_columns(vec),
@@ -923,23 +920,14 @@ impl DagRegistry {
         let total = u32::try_from(items.len())
             .map_err(|_| TaskError::new("dynamic input has more than u32::MAX items"))?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
-        if items.is_empty() {
-            return Ok(ShardColumns::new(layout));
-        }
         ShardColumns::from_sequential(layout, items.to_vec())
             .map_err(|error| TaskError::new(error.to_string()))
     }
 
-    fn input_columns<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError>
-    where
-        T: Any + Send + Sync + 'static,
-    {
+    fn input_columns<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError> {
         let total = u32::try_from(items.len())
             .map_err(|_| TaskError::new("dynamic input has more than u32::MAX items"))?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
-        if items.is_empty() {
-            return Ok(ShardColumns::new(layout));
-        }
         ShardColumns::from_sequential(layout, items)
             .map_err(|error| TaskError::new(error.to_string()))
     }
@@ -1210,8 +1198,9 @@ impl DagRegistry {
                 let view = data.view(ctx, range.index);
                 let shard_count = view.shard_count()?;
                 if shard_count > slot_cap_u32 {
+                    let noun = if slot_cap_u32 == 1 { "slot" } else { "slots" };
                     return Err(TaskError::new(format!(
-                        "data bundle task has {shard_count} data shards but only {slot_cap_u32} slots"
+                        "data bundle task has {shard_count} data shards but only {slot_cap_u32} {noun}"
                     )));
                 }
                 body(ctx, view)
@@ -1269,8 +1258,9 @@ impl DagRegistry {
                 let source = ctx.get::<D>(data_task)?;
                 let shard_count = source.shard_count();
                 if shard_count > slot_cap_u32 {
+                    let noun = if slot_cap_u32 == 1 { "slot" } else { "slots" };
                     return Err(TaskError::new(format!(
-                        "sharded task has {shard_count} data shards but only {slot_cap_u32} slots"
+                        "sharded task has {shard_count} data shards but only {slot_cap_u32} {noun}"
                     )));
                 }
                 let view = source

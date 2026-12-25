@@ -830,7 +830,8 @@ impl CompiledPlan {
         let task_phases = parts.task_phases;
         let mut phase_counts = [0u32; 5];
         for phase in task_phases.iter().flatten() {
-            phase_counts[phase.rank() as usize] += 1;
+            phase_counts[phase.rank() as usize] =
+                phase_counts[phase.rank() as usize].saturating_add(1);
         }
 
         let external_task_count = tasks.iter().filter(|t| t.is_external()).count();

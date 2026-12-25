@@ -20,8 +20,9 @@ use shardag_graph::{DeviceClass, TaskId};
 use shardag_plan::CompiledDag;
 
 use crate::parallel::{
-    DagParallelStats, DagTimeline, DagTimelineTask, ExternalClassStats, div_duration_u64,
-    external_span_durations, mul_duration, normalize_external_span, summarize_compute_trace,
+    DagParallelStats, DagTimeline, DagTimelineTask, ExternalClassStats, WorkerTraceStats,
+    div_duration_u64, external_span_durations, mul_duration, normalize_external_span,
+    summarize_compute_trace,
 };
 use crate::svg_helpers::{
     LegendItem, SVG_DEFS, TIMELINE_STYLE_CSS, nice_tick_step, phase_color, short_label, svg_time,
@@ -221,6 +222,11 @@ pub fn render_run_svg(
     render_run_svg_with_workers(report, dag, workers, compute_spans, title)
 }
 
+#[inline]
+fn parent_task_id(parent: usize) -> Option<TaskId> {
+    u32::try_from(parent).ok().map(TaskId::from_u32)
+}
+
 /// Like [`render_run_svg`], using an explicit worker pool size so idle workers
 /// are included in utilization metrics.
 pub fn render_run_svg_with_workers(
@@ -232,16 +238,12 @@ pub fn render_run_svg_with_workers(
 ) -> Option<String> {
     let timeline = DagTimeline::from_report_for_dag(report, dag)?;
     let job_id = report.job_id();
-    let has_tagged = compute_spans.iter().any(|span| span.job_id.is_some());
+    let has_tagged = compute_spans
+        .iter()
+        .any(|span| span.end > span.start && span.job_id.is_some());
     let filtered_compute: Vec<ComputeSpan> = compute_spans
         .into_iter()
-        .filter(|span| {
-            if has_tagged {
-                span.job_id == Some(job_id)
-            } else {
-                true
-            }
-        })
+        .filter(|span| span.end > span.start && (!has_tagged || span.job_id == Some(job_id)))
         .collect();
     let mut options = SvgOptions::from_run_with_workers(dag, report, workers)
         .with_compute_spans(filtered_compute);
@@ -633,6 +635,7 @@ fn render_timeline_svg_with_min_workers(
         ("readyscan", "scan", "readyscan"),
         ("skipcheck", "skip?", "skipcheck"),
         ("computeprobe", "probe", "computeprobe"),
+        ("scheduler", "sched", "scheduler"),
         ("claim", "claim", "claim"),
         ("dispatch", "dispatch", "dispatch"),
         ("lockwait", "lock", "lockwait"),
@@ -696,7 +699,11 @@ fn render_timeline_svg_with_min_workers(
         cursor
     };
 
-    let trace_stats = timeline.worker_trace_stats();
+    let trace_stats = if has_valid_worker_spans {
+        timeline.worker_trace_stats()
+    } else {
+        WorkerTraceStats::default()
+    };
 
     // Pre-wrap Worker phase totals so height is exact and nothing overflows horizontally.
     let max_summary_chars = ((width - 32.0) / 6.2).floor().max(40.0) as usize;
@@ -718,6 +725,7 @@ fn render_timeline_svg_with_min_workers(
                 ("jobwait", worker.job_wait),
                 ("compute", worker.compute),
                 ("probe", worker.compute_probe),
+                ("sched", worker.scheduler),
                 ("offcpu", worker.scheduled_out),
                 ("task", worker.task),
                 ("skip", worker.skip),
@@ -893,7 +901,8 @@ fn render_timeline_svg_with_min_workers(
             }
             let worker = span.worker.or_else(|| {
                 span.parent
-                    .and_then(|id| resolve_parent_task(TaskId::new(id), span.start))
+                    .and_then(parent_task_id)
+                    .and_then(|id| resolve_parent_task(id, span.start))
                     .map(|task| task.worker)
             });
             let Some(worker) = worker else {
@@ -1058,8 +1067,8 @@ fn render_timeline_svg_with_min_workers(
                     .filter(|entry| entry.spans > 1 && entry.imbalance > 1.25)
                     .max_by(|a, b| a.imbalance.total_cmp(&b.imbalance))
                 {
-                    let parent_label = task_attempts
-                        .get(&TaskId::new(top_imb.parent))
+                    let parent_label = parent_task_id(top_imb.parent)
+                        .and_then(|id| task_attempts.get(&id))
                         .and_then(|(t, _)| t.name.as_deref())
                         .map(|n| short_label(n, 16))
                         .unwrap_or_else(|| format!("task#{}", top_imb.parent));
@@ -1091,6 +1100,8 @@ fn render_timeline_svg_with_min_workers(
                 hints.push(format!("{} queue>svc", device_class_label(ext.class)));
             }
         }
+        // `stats.idle_time` is measured over the task-timing window `stats.elapsed`
+        // (distinct from `max_elapsed` above when external/worker spans outlive tasks).
         let idle_pct = format_pct(stats.idle_time, stats.elapsed);
         write!(
             svg,
@@ -1241,7 +1252,8 @@ fn render_timeline_svg_with_min_workers(
             WorkerPhase::LockWait => ("lockwait", "lockwait"),
             WorkerPhase::JobHandoff => ("jobhandoff", "handoff"),
             WorkerPhase::Wake => ("wake", "wake"),
-            WorkerPhase::Compute | WorkerPhase::Scheduler | WorkerPhase::Task => continue,
+            WorkerPhase::Scheduler => ("scheduler", "sched"),
+            WorkerPhase::Compute | WorkerPhase::Task => continue,
         };
         if span.worker >= workers || span.end <= span.start {
             continue;
@@ -1491,7 +1503,8 @@ fn render_timeline_svg_with_min_workers(
                 let x2 = x_at(span.end).max(x1 + 1.0).min(LEFT + plot_width);
                 let bar_w = (x2 - x1).max(1.0);
                 let parent_cow: Cow<'_, str> = match span.parent {
-                    Some(id) => match resolve_parent_task(TaskId::new(id), span.start)
+                    Some(id) => match parent_task_id(id)
+                        .and_then(|tid| resolve_parent_task(tid, span.start))
                         .and_then(|task| task.name.as_deref())
                     {
                         Some(name) => Cow::Borrowed(name),

@@ -1254,23 +1254,32 @@ impl ComputeExecutor {
         let base = parts / num_chunks;
         let rem = parts % num_chunks;
         let f_ref = &f;
-        self.run_on_staged_inner(
+        // Latch observed cancellation locally so a non-monotonic `false -> true -> false`
+        // pulse never skips indices and then enters later stages or reports `true`.
+        let latched = AtomicBool::new(false);
+        let latched_ref = &latched;
+        let completed = self.run_on_staged_inner(
             lane_index,
             num_chunks,
             stages,
             cancel,
             move |chunk, stage| {
+                if latched_ref.load(Ordering::Acquire) {
+                    return;
+                }
                 let start = chunk.saturating_mul(base).saturating_add(chunk.min(rem));
                 let len = base.saturating_add(usize::from(chunk < rem));
                 let end = start.saturating_add(len).min(parts);
                 for idx in start..end {
                     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        latched_ref.store(true, Ordering::Release);
                         return;
                     }
                     f_ref(idx, stage);
                 }
             },
-        )
+        );
+        completed && !latched.load(Ordering::Acquire)
     }
 
     fn run_on_staged<F: Fn(usize, usize) + Sync>(
@@ -1291,6 +1300,10 @@ impl ComputeExecutor {
         cancel: Option<&AtomicBool>,
         f: F,
     ) -> bool {
+        assert!(
+            lane_index < LANES,
+            "ComputeExecutor lane_index {lane_index} must be < {LANES}"
+        );
         if parts == 0 || stages == 0 {
             return true;
         }
@@ -1498,9 +1511,9 @@ impl ComputeExecutor {
             flush_trace(&self.shared, caller_slot, &mut local_trace);
         }
         let died = close_guard.died;
+        drop(close_guard);
         let was_preempted = lane.preempted.load(Ordering::Acquire)
             || cancel.is_some_and(|c| c.load(Ordering::Acquire));
-        drop(close_guard);
         if lane.aborted.load(Ordering::Acquire) {
             resume_lane_panic(lane);
         }
@@ -1759,6 +1772,7 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                         .as_nanos()
                         .saturating_sub(last_publish as u128);
                     if since_publish < HOT_WINDOW_NANOS {
+                        spins = WORKER_SPIN;
                         std::hint::spin_loop();
                         continue;
                     }

@@ -160,8 +160,8 @@ pub struct RunReport {
     /// Opt-in scheduler trace. Empty for `Fast` runs and for `Profiled` runs
     /// that only requested per-task timings.
     pub worker_spans: Vec<WorkerSpan>,
-    /// Per-external-node execution spans. Empty in `Fast` mode or when no
-    /// external tasks ran.
+    /// Per-external-node execution spans. Empty in `Fast` mode, when
+    /// `collect_timings` is `false`, or when no external tasks ran.
     pub external_spans: Vec<ExternalSpan>,
     pub max_concurrency: usize,
     /// Number of outputs released early during the run (no consumers or last
@@ -561,7 +561,9 @@ pub enum RunError {
     /// All workers exited (panic/shutdown), so the job cannot complete.
     WorkerDied { live: usize },
     /// A previous timed-out/aborted job still has workers holding a lease, or
-    /// the runner's admission queue is full / sealed.
+    /// the runner's bounded admission queue is full (note: during
+    /// `drain_workers`, callers wait in `pending` until `TimedOut` unless
+    /// `pending` is full).
     Busy { active_workers: usize },
     /// A job requested an admission resource that is not configured (capacity
     /// `0`) or exceeds the runner's total capacity.

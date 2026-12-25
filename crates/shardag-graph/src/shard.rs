@@ -581,9 +581,9 @@ impl<T> ShardColumns<T> {
         }
         let total = values.len();
         if total != layout.total() as usize {
-            return Err(ShardLayoutError::OutOfRange {
-                shard: total.min(u32::MAX as usize) as u32,
-                total: layout.total(),
+            return Err(ShardLayoutError::LengthMismatch {
+                len: total,
+                expected: layout.total(),
             });
         }
         if shard_count == 0 {
@@ -798,6 +798,7 @@ pub enum ShardLayoutError {
     Missing { shard: u32 },
     Duplicate { shard: u32 },
     OutOfRange { shard: u32, total: u32 },
+    LengthMismatch { len: usize, expected: u32 },
     InvalidRange { shard: u32, start: u32, end: u32 },
     Overflow,
 }
@@ -810,6 +811,12 @@ impl std::fmt::Display for ShardLayoutError {
             Self::Duplicate { shard } => write!(f, "shard {shard} was submitted twice"),
             Self::OutOfRange { shard, total } => {
                 write!(f, "shard {shard} is outside total {total}")
+            }
+            Self::LengthMismatch { len, expected } => {
+                write!(
+                    f,
+                    "input length {len} does not match layout total {expected}"
+                )
             }
             Self::InvalidRange { shard, start, end } => {
                 write!(

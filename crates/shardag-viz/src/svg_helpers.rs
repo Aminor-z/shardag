@@ -28,6 +28,7 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
   --lockwait:#fecaca;--lockwait-line:#f87171;--jobhandoff:#c7d2fe;--jobhandoff-line:#6366f1;
   --wake:#fde047;--wake-line:#eab308;--critical:#dc2626;--bar:#2563eb;--dep:#94a3b8;
   --skipcheck:#fde68a;--skipcheck-line:#d97706;--computeprobe:#dbeafe;--computeprobe-line:#3b82f6;
+  --scheduler:#e0f2fe;--scheduler-line:#7dd3fc;
   --scheduledout:#e2e8f0;--scheduledout-line:#94a3b8;
   --compute-0:#0284c7;--compute-0-line:#0369a1;
   --compute-1:#b45309;--compute-1-line:#92400e;
@@ -52,6 +53,7 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
     --lockwait:#4a1a1a;--lockwait-line:#fb7185;--jobhandoff:#26295e;--jobhandoff-line:#818cf8;
     --wake:#713f12;--wake-line:#facc15;--critical:#b91c1c;--bar:#1d4ed8;--dep:#64748b;
     --skipcheck:#5b3a08;--skipcheck-line:#f59e0b;--computeprobe:#1e3a5f;--computeprobe-line:#60a5fa;
+    --scheduler:#172554;--scheduler-line:#38bdf8;
     --scheduledout:#26313f;--scheduledout-line:#64748b;
     --compute-0:#0369a1;--compute-0-line:#38bdf8;
     --compute-1:#b45309;--compute-1-line:#fbbf24;
@@ -85,6 +87,7 @@ pub(crate) const TIMELINE_STYLE_CSS: &str = r#"<style>
 .timeline .wake{fill:var(--wake);fill-opacity:.55;stroke:var(--wake-line)}
 .timeline .skipcheck{fill:var(--skipcheck);fill-opacity:.55;stroke:var(--skipcheck-line)}
 .timeline .computeprobe{fill:var(--computeprobe);fill-opacity:.55;stroke:var(--computeprobe-line)}
+.timeline .scheduler{fill:var(--scheduler);fill-opacity:.55;stroke:var(--scheduler-line)}
 .timeline .scheduledout{fill:var(--scheduledout);fill-opacity:.55;stroke:var(--scheduledout-line)}
 .timeline .unaccounted-label{fill:var(--unaccounted-line);font-size:8px}
 .timeline .phase-label{fill:var(--ink);font-size:8px}
@@ -308,17 +311,17 @@ pub(crate) fn phase_color(name: &str) -> (&'static str, &'static str) {
     if name.eq_ignore_ascii_case("busy") || name.eq_ignore_ascii_case("task") {
         ("#bfdbfe", "#93c5fd")
     } else if name.eq_ignore_ascii_case("critical") {
-        ("#ef4444", "#dc2626")
+        ("#dc2626", "#b91c1c")
     } else if name.eq_ignore_ascii_case("bar") {
-        ("#3b82f6", "#2563eb")
+        ("#2563eb", "#1d4ed8")
     } else if name.eq_ignore_ascii_case("borrowed") || name.eq_ignore_ascii_case("compute") {
         ("#fde68a", "#f59e0b")
     } else if name.eq_ignore_ascii_case("compute-0") || name.eq_ignore_ascii_case("compute0") {
-        ("#0ea5e9", "#0284c7")
+        ("#0284c7", "#0369a1")
     } else if name.eq_ignore_ascii_case("compute-1") || name.eq_ignore_ascii_case("compute1") {
-        ("#f59e0b", "#d97706")
+        ("#b45309", "#92400e")
     } else if name.eq_ignore_ascii_case("caller") {
-        ("#22c55e", "#16a34a")
+        ("#15803d", "#166534")
     } else if name.eq_ignore_ascii_case("parked") {
         ("#e2e8f0", "#cbd5e1")
     } else if name.eq_ignore_ascii_case("jobwait") || name.eq_ignore_ascii_case("job_wait") {
@@ -331,6 +334,8 @@ pub(crate) fn phase_color(name: &str) -> (&'static str, &'static str) {
         || name.eq_ignore_ascii_case("compute_probe")
     {
         ("#dbeafe", "#3b82f6")
+    } else if name.eq_ignore_ascii_case("scheduler") || name.eq_ignore_ascii_case("sched") {
+        ("#e0f2fe", "#7dd3fc")
     } else if name.eq_ignore_ascii_case("scheduledout")
         || name.eq_ignore_ascii_case("scheduled_out")
         || name.eq_ignore_ascii_case("offcpu")

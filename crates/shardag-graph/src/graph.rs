@@ -679,10 +679,15 @@ pub struct DagBuilder {
     invalid_task: Option<TaskId>,
     invalid_dependency: Option<(TaskId, TaskId)>,
     duplicate: Option<(TaskId, TaskId)>,
+    checkpoint_depth: usize,
+    skip_undo: Vec<(usize, Option<SkipPolicy>)>,
+    priority_undo: Vec<(usize, u8, bool)>,
+    phase_undo: Vec<(usize, Option<TaskPhase>)>,
 }
 
 /// Lightweight snapshot allowing [`crate::DagModules`] to roll back a failed
-/// module registration without cloning task closures or strings.
+/// module registration without cloning task closures, strings, or per-task
+/// metadata vectors.
 pub(crate) struct BuilderCheckpoint {
     tasks_len: usize,
     id_names_len: usize,
@@ -690,10 +695,9 @@ pub(crate) struct BuilderCheckpoint {
     retained_id_handles_len: usize,
     output_tags_len: usize,
     task_vec_lens: Vec<[usize; 14]>,
-    priorities: Vec<u8>,
-    priority_explicit: Vec<bool>,
-    task_phases: Vec<Option<TaskPhase>>,
-    skip: Vec<Option<SkipPolicy>>,
+    skip_undo_len: usize,
+    priority_undo_len: usize,
+    phase_undo_len: usize,
     external_inputs: BTreeSet<String>,
     retained_outputs: BTreeSet<(TaskId, String)>,
     retained_ids: BTreeSet<OutputId>,
@@ -710,7 +714,8 @@ pub(crate) struct BuilderCheckpoint {
 }
 
 impl DagBuilder {
-    pub(crate) fn checkpoint(&self) -> BuilderCheckpoint {
+    pub(crate) fn checkpoint(&mut self) -> BuilderCheckpoint {
+        self.checkpoint_depth += 1;
         let tasks_len = self.tasks.len();
         let mut task_vec_lens = Vec::with_capacity(tasks_len);
         for i in 0..tasks_len {
@@ -738,10 +743,9 @@ impl DagBuilder {
             retained_id_handles_len: self.retained_id_handles.len(),
             output_tags_len: self.output_tags.len(),
             task_vec_lens,
-            priorities: self.priorities.clone(),
-            priority_explicit: self.priority_explicit.clone(),
-            task_phases: self.task_phases.clone(),
-            skip: self.skip.clone(),
+            skip_undo_len: self.skip_undo.len(),
+            priority_undo_len: self.priority_undo.len(),
+            phase_undo_len: self.phase_undo.len(),
             external_inputs: self.external_inputs.clone(),
             retained_outputs: self.retained_outputs.clone(),
             retained_ids: self.retained_ids.clone(),
@@ -755,6 +759,15 @@ impl DagBuilder {
             invalid_task: self.invalid_task,
             invalid_dependency: self.invalid_dependency,
             duplicate: self.duplicate,
+        }
+    }
+
+    pub(crate) fn commit_checkpoint(&mut self, _cp: BuilderCheckpoint) {
+        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
+        if self.checkpoint_depth == 0 {
+            self.skip_undo.clear();
+            self.priority_undo.clear();
+            self.phase_undo.clear();
         }
     }
 
@@ -775,7 +788,7 @@ impl DagBuilder {
         self.reads.truncate(n);
         self.range_writes.truncate(n);
         self.range_reads.truncate(n);
-        self.skip = cp.skip;
+        self.skip.truncate(n);
         self.task_tags.truncate(n);
         self.after_task_tags.truncate(n);
         self.join_output_tags.truncate(n);
@@ -802,9 +815,33 @@ impl DagBuilder {
         self.retained_id_handles
             .truncate(cp.retained_id_handles_len);
         self.output_tags.truncate(cp.output_tags_len);
-        self.priorities = cp.priorities;
-        self.priority_explicit = cp.priority_explicit;
-        self.task_phases = cp.task_phases;
+        self.priorities.truncate(n);
+        self.priority_explicit.truncate(n);
+        self.task_phases.truncate(n);
+        for (idx, prev) in self.skip_undo.drain(cp.skip_undo_len..).rev() {
+            if idx < self.skip.len() {
+                self.skip[idx] = prev;
+            }
+        }
+        for (idx, prev_prio, prev_explicit) in
+            self.priority_undo.drain(cp.priority_undo_len..).rev()
+        {
+            if idx < self.priorities.len() {
+                self.priorities[idx] = prev_prio;
+                self.priority_explicit[idx] = prev_explicit;
+            }
+        }
+        for (idx, prev) in self.phase_undo.drain(cp.phase_undo_len..).rev() {
+            if idx < self.task_phases.len() {
+                self.task_phases[idx] = prev;
+            }
+        }
+        self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
+        if self.checkpoint_depth == 0 {
+            self.skip_undo.clear();
+            self.priority_undo.clear();
+            self.phase_undo.clear();
+        }
         self.external_inputs = cp.external_inputs;
         self.retained_outputs = cp.retained_outputs;
         self.retained_ids = cp.retained_ids;
@@ -1381,8 +1418,13 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        self.priorities[task.index()] = priority;
-        self.priority_explicit[task.index()] = true;
+        let idx = task.index();
+        if self.checkpoint_depth > 0 {
+            self.priority_undo
+                .push((idx, self.priorities[idx], self.priority_explicit[idx]));
+        }
+        self.priorities[idx] = priority;
+        self.priority_explicit[idx] = true;
     }
 
     pub fn set_skip_policy(&mut self, task: TaskId, policy: SkipPolicy) {
@@ -1390,7 +1432,11 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        self.skip[task.index()] = Some(policy);
+        let idx = task.index();
+        let prev = self.skip[idx].replace(policy);
+        if self.checkpoint_depth > 0 {
+            self.skip_undo.push((idx, prev));
+        }
     }
 
     pub fn set_phase(&mut self, task: TaskId, phase: TaskPhase) {
@@ -1398,7 +1444,11 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        self.task_phases[task.index()] = Some(phase);
+        let idx = task.index();
+        let prev = self.task_phases[idx].replace(phase);
+        if self.checkpoint_depth > 0 {
+            self.phase_undo.push((idx, prev));
+        }
     }
 
     pub fn declare_write(&mut self, task: TaskId, scope: &str) {
@@ -2609,5 +2659,36 @@ mod tests {
             builder.build(),
             Err(GraphError::OutputCapacityExceeded)
         ));
+    }
+
+    #[test]
+    fn checkpoint_rollback_restores_overwritten_skip_priority_and_phase() {
+        let mut builder = DagBuilder::new();
+        let a = builder.add("a", |_| Ok(TaskOutputs::default()));
+        builder.set_priority(a, 7);
+        builder.set_phase(a, TaskPhase::Prepare);
+        builder.set_skip_policy(a, SkipPolicy::new(|_| true, TaskOutputs::default));
+
+        let cp = builder.checkpoint();
+        let _b = builder.add("b", |_| Ok(TaskOutputs::default()));
+        builder.set_priority(a, 99);
+        builder.set_phase(a, TaskPhase::Commit);
+        builder.set_skip_policy(a, SkipPolicy::new(|_| false, TaskOutputs::default));
+        builder.rollback(cp);
+
+        assert_eq!(builder.len(), 1);
+        assert_eq!(builder.priorities[0], 7);
+        assert!(builder.priority_explicit[0]);
+        assert_eq!(builder.task_phases[0], Some(TaskPhase::Prepare));
+        assert!(builder.skip[0].is_some());
+        assert!(builder.skip_undo.is_empty());
+        assert!(builder.priority_undo.is_empty());
+        assert!(builder.phase_undo.is_empty());
+
+        let cp2 = builder.checkpoint();
+        builder.set_priority(a, 12);
+        builder.commit_checkpoint(cp2);
+        assert_eq!(builder.priorities[0], 12);
+        assert!(builder.priority_undo.is_empty());
     }
 }

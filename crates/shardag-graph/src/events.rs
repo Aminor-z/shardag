@@ -552,14 +552,14 @@ impl EventBus {
     #[cold]
     #[inline(never)]
     fn defer_quota(&mut self) -> EventBusError {
-        self.deferred += 1;
+        self.deferred = self.deferred.saturating_add(1);
         EventBusError::NewKeyQuotaExceeded
     }
 
     #[cold]
     #[inline(never)]
     fn defer_capacity(&mut self) -> EventBusError {
-        self.deferred += 1;
+        self.deferred = self.deferred.saturating_add(1);
         EventBusError::CapacityExceeded
     }
 

@@ -170,7 +170,7 @@ fn profile_reset_clears_stats_and_percentiles_remain_exact() {
 }
 
 #[test]
-fn zero_sample_capacity_disables_sampling_and_percentiles_use_nearest_rank() {
+fn zero_sample_capacity_disables_sampling_and_percentiles_use_rounded_index() {
     let mut builder = DagBuilder::new();
     builder.add("A", |_| Ok(output(1u32)));
     let compiled = CompiledDag::compile(&builder.build().unwrap());
@@ -195,7 +195,7 @@ fn zero_sample_capacity_disables_sampling_and_percentiles_use_nearest_rank() {
     assert_eq!(snap0.nodes[0].p99, Duration::ZERO);
     assert!(snap0.nodes[0].min.is_some());
 
-    // 2. Nearest-rank on 4 sorted samples [1, 2, 3, 4]:
+    // 2. Rounded-index `round((len - 1) * p)` on 4 sorted samples [1, 2, 3, 4]:
     //    p50 idx = ((3 * 0.50).round()) = 2 -> 3ms (floor would give 2ms).
     let mut prof = DagProfile::new(&compiled, 4);
     let mut r = report;

@@ -156,3 +156,118 @@ fn runner_timeout_signals_timed_out_preempt_reason() {
     }
     assert_eq!(*observed.lock().unwrap(), Some(PreemptReason::TimedOut));
 }
+
+#[test]
+fn run_on_staged_preemptible_covers_stages_chunking_and_invalid_lane() {
+    let executor = ComputeExecutor::try_new(2).unwrap();
+
+    // 1. Multi-stage completion with no cancellation.
+    let no_cancel = AtomicBool::new(false);
+    let stage_hits = AtomicUsize::new(0);
+    let completed = executor.run_on_staged_preemptible(0, 8, 3, &no_cancel, |_shard, _stage| {
+        stage_hits.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(completed);
+    assert_eq!(stage_hits.load(Ordering::SeqCst), 24);
+
+    // 2. Chunked dispatch (`parts > 16_384`) stops early on cancel and returns false.
+    let cancel = AtomicBool::new(false);
+    let ran = AtomicUsize::new(0);
+    let completed = executor.run_on_staged_preemptible(0, 20_000, 2, &cancel, |_shard, _stage| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        cancel.store(true, Ordering::Release);
+    });
+    assert!(!completed);
+    assert!(ran.load(Ordering::SeqCst) < 40_000);
+}
+
+#[test]
+#[should_panic(expected = "lane_index")]
+fn run_on_staged_preemptible_rejects_invalid_lane_index() {
+    let executor = ComputeExecutor::try_new(2).unwrap();
+    let cancel = AtomicBool::new(false);
+    let _ = executor.run_on_staged_preemptible(8, 0, 1, &cancel, |_, _| {});
+}
+
+#[test]
+fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done() {
+    use shardag_exec::{AdmissionConfig, DagRunnerMode, RunOptions};
+    use shardag_graph::{DagBuilder, PreemptReason};
+    use shardag_plan::CompiledDag;
+    use std::sync::Mutex;
+
+    let runner =
+        Arc::new(DagRunner::with_config(1, DagRunnerMode::Fast, AdmissionConfig::new(2)).unwrap());
+    let started = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Mutex::new(None));
+    let cleared = Arc::new(AtomicBool::new(false));
+    let high_done = Arc::new(AtomicBool::new(false));
+
+    let mut low_b = DagBuilder::new();
+    let s = Arc::clone(&started);
+    let obs = Arc::clone(&observed);
+    let clr = Arc::clone(&cleared);
+    let hd = Arc::clone(&high_done);
+    low_b.add("low_solo", move |ctx| {
+        s.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(reason) = ctx.preempt_reason() {
+                *obs.lock().unwrap() = Some(reason);
+                // Yielding cooperatively lets the higher-priority job finish on the sole worker.
+                return Ok(output(1u32));
+            }
+            if hd.load(Ordering::Acquire) {
+                clr.store(ctx.preempt_reason().is_none(), Ordering::Release);
+                return Ok(output(2u32));
+            }
+            std::thread::yield_now();
+        }
+        Ok(output(0u32))
+    });
+    let low = Arc::new(CompiledDag::compile(&low_b.build().unwrap()));
+
+    let mut high_b = DagBuilder::new();
+    let hd2 = Arc::clone(&high_done);
+    high_b.add("high", move |_| {
+        hd2.store(true, Ordering::Release);
+        Ok(output(9u32))
+    });
+    let high = Arc::new(CompiledDag::compile(&high_b.build().unwrap()));
+
+    let r1 = Arc::clone(&runner);
+    let l = Arc::clone(&low);
+    let t_low = std::thread::spawn(move || {
+        r1.run_compiled_with(&l, RunOptions::default().with_admission_priority(1))
+    });
+    let wait_end = Instant::now() + Duration::from_secs(2);
+    while !started.load(Ordering::Acquire) && Instant::now() < wait_end {
+        std::thread::yield_now();
+    }
+    assert!(started.load(Ordering::Acquire));
+
+    let r2 = Arc::clone(&runner);
+    let h = Arc::clone(&high);
+    let t_high = std::thread::spawn(move || {
+        r2.run_compiled_with(&h, RunOptions::default().with_admission_priority(5))
+    });
+
+    t_low.join().unwrap().unwrap();
+    t_high.join().unwrap().unwrap();
+    assert_eq!(
+        *observed.lock().unwrap(),
+        Some(PreemptReason::HigherPriority),
+        "single-task low-priority job must observe HigherPriority live while high job is queued"
+    );
+
+    // Subsequent low-priority run after high job completes must NOT see stale HigherPriority.
+    let mut check_b = DagBuilder::new();
+    check_b.add("verify_clean", |ctx| {
+        assert_eq!(ctx.preempt_reason(), None);
+        Ok(output(3u32))
+    });
+    let check = CompiledDag::compile(&check_b.build().unwrap());
+    runner
+        .run_compiled_with(&check, RunOptions::default().with_admission_priority(1))
+        .unwrap();
+}

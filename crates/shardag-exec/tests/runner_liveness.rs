@@ -168,7 +168,7 @@ fn poisoned_locks_after_output_drop_panic_keep_runner_usable() {
     let first_err = runner
         .run_compiled_with_timeout(&compiled, RunOptions::default(), Duration::from_secs(5))
         .expect_err("BoomDrop panic must fail run");
-    assert!(!matches!(first_err, RunError::Poisoned));
+    assert!(matches!(first_err, RunError::TaskFailed { .. }));
 
     let (tx, rx) = mpsc::channel();
     {

@@ -155,7 +155,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("shardag heterogeneous 3-plane timeline"),
     )
     .ok_or("profiled run should yield a Gantt SVG")?;
-    std::fs::write(&out_path, &svg)?;
+    let write_res = std::fs::write(&out_path, &svg);
+    router.shutdown();
+    write_res?;
 
     println!("result: 0x{result:016x}");
     println!("elapsed: {:.2} ms", report.elapsed.as_secs_f64() * 1000.0);
@@ -175,6 +177,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("svg: {} bytes -> {}", svg.len(), out_path.display());
 
-    router.shutdown();
     Ok(())
 }

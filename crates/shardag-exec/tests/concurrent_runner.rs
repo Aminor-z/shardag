@@ -195,11 +195,12 @@ fn bounded_admission_queue_enforces_busy_and_timeout_without_stalling_followers(
     let t0 = thread::spawn(move || r0.run_compiled(&h0));
     assert!(started.wait(Duration::from_secs(5)));
 
-    // Waiter 1 times out in the bounded admission queue.
+    // Waiter 1 times out in the bounded admission queue (long enough for waiter 2
+    // to reliably enqueue before waiter 1 expires under CI load).
     let r1 = Arc::clone(&runner);
     let f1 = Arc::clone(&fast);
     let t1 = thread::spawn(move || {
-        r1.run_compiled_with_timeout(&f1, RunOptions::default(), Duration::from_millis(80))
+        r1.run_compiled_with_timeout(&f1, RunOptions::default(), Duration::from_millis(250))
     });
     assert!(wait_until(Duration::from_secs(2), || {
         runner.pending_jobs() == 1
@@ -219,6 +220,7 @@ fn bounded_admission_queue_enforces_busy_and_timeout_without_stalling_followers(
     let busy =
         runner.run_compiled_with_timeout(&fast, RunOptions::default(), Duration::from_secs(1));
     assert!(matches!(busy, Err(RunError::Busy { .. })));
+    assert_eq!(runner.pending_jobs(), 2);
 
     assert!(matches!(t1.join().unwrap(), Err(RunError::TimedOut { .. })));
     gate.open();
@@ -647,6 +649,46 @@ fn branch_skip_and_prune_release_upstream_outputs_early() {
     );
     assert!(late_dropped.load(Ordering::SeqCst));
     assert_eq!(report2.failures().len(), 1);
+
+    // Case 3: `TaskResult::Prune` drops upstream output before sibling finishes.
+    let prune_dropped = Arc::new(AtomicBool::new(false));
+    let prune_up_done = Arc::new(Gate::new());
+    let prune_seen = Arc::new(AtomicBool::new(false));
+    let mut b3 = DagBuilder::new();
+    let up3 = b3.add("up3", {
+        let d = Arc::clone(&prune_dropped);
+        let u = Arc::clone(&prune_up_done);
+        move |_| {
+            u.open();
+            Ok(output(DropProbe(Arc::clone(&d))))
+        }
+    });
+    let pruner = b3.add_prunable("pruner", &[], {
+        let u = Arc::clone(&prune_up_done);
+        move |_| {
+            assert!(u.wait(Duration::from_secs(5)));
+            shardag_graph::TaskResult::Prune(shardag_graph::PruneReason::new("empty"))
+        }
+    });
+    b3.add_with_deps("pruned_consumer", &[up3, pruner], |_| Ok(output(1u32)));
+    b3.add("holder3", {
+        let d = Arc::clone(&prune_dropped);
+        let seen = Arc::clone(&prune_seen);
+        move |_| {
+            let ok = wait_until(Duration::from_secs(2), || d.load(Ordering::SeqCst));
+            seen.store(ok, Ordering::SeqCst);
+            Ok(output(2u32))
+        }
+    });
+    let report3 = runner
+        .run_compiled(&CompiledDag::compile(&b3.build().unwrap()))
+        .expect("prune completes");
+    assert!(
+        prune_seen.load(Ordering::SeqCst),
+        "pruned consumer must release upstream output before sibling finishes"
+    );
+    assert!(prune_dropped.load(Ordering::SeqCst));
+    assert!(!report3.pruned().is_empty());
 }
 
 #[test]
@@ -676,6 +718,20 @@ fn concurrent_profiled_jobs_keep_worker_spans_isolated() {
     let rep2 = t2.join().unwrap().unwrap();
     assert_eq!(rep1.timings.len(), 1);
     assert_eq!(rep2.timings.len(), 1);
+    for (name, rep) in [("rep1", &rep1), ("rep2", &rep2)] {
+        for span in &rep.worker_spans {
+            assert!(
+                !matches!(
+                    span.phase,
+                    shardag_exec::WorkerPhase::Parked
+                        | shardag_exec::WorkerPhase::Compute
+                        | shardag_exec::WorkerPhase::ComputeProbe
+                ),
+                "{name} leaked exclusive pool phase {:?}",
+                span.phase
+            );
+        }
+    }
 }
 
 #[test]
@@ -798,10 +854,19 @@ fn drain_workers_is_refcounted_and_wakes_external_deadline_after_release() {
 
     // Overlapping drains must both succeed without unsealing early, and once
     // both finish, idle workers must wake up so the 80ms external deadline fires.
+    let drain_barrier = Arc::new(Barrier::new(2));
     let r_d1 = Arc::clone(&runner);
     let r_d2 = Arc::clone(&runner);
-    let d1 = thread::spawn(move || r_d1.drain_workers(Duration::from_millis(30)));
-    let d2 = thread::spawn(move || r_d2.drain_workers(Duration::from_millis(30)));
+    let db1 = Arc::clone(&drain_barrier);
+    let db2 = Arc::clone(&drain_barrier);
+    let d1 = thread::spawn(move || {
+        db1.wait();
+        r_d1.drain_workers(Duration::from_millis(30))
+    });
+    let d2 = thread::spawn(move || {
+        db2.wait();
+        r_d2.drain_workers(Duration::from_millis(30))
+    });
     d1.join().unwrap().expect("drain 1");
     d2.join().unwrap().expect("drain 2");
 
@@ -1033,4 +1098,123 @@ fn audit6_panicking_env_drop_on_expired_job_does_not_abort_sibling_or_drop_deadl
         2,
         "all worker threads must survive panicking env drop"
     );
+}
+
+#[test]
+fn stale_ok_outputs_panicking_drop_does_not_abort_branch_skip_job() {
+    struct BoomDrop;
+    impl Drop for BoomDrop {
+        fn drop(&mut self) {
+            if !thread::panicking() {
+                panic!("boom dropping stale Ok output");
+            }
+        }
+    }
+
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    runner.attach_external_backend(DeviceClass::Gpu, Arc::clone(&backend) as _);
+    let sibling_gate = Arc::new(Gate::new());
+
+    let mut b = DagBuilder::new();
+    b.add_external(
+        "ext_timeout",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_| {
+            Ok(ExternalSubmitRequest::typed(DeviceClass::Gpu, 1u32)
+                .with_deadline(Duration::from_millis(60)))
+        }),
+    );
+    let ok_task = b.add("healthy_sibling", {
+        let g = Arc::clone(&sibling_gate);
+        move |_| {
+            assert!(g.wait(Duration::from_secs(5)));
+            Ok(output(77u32))
+        }
+    });
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+
+    let r = Arc::clone(&runner);
+    let c = Arc::clone(&compiled);
+    let job_t = thread::spawn(move || r.run_compiled_with(&c, RunOptions::branch_skip()));
+
+    assert!(wait_until(Duration::from_secs(2), || {
+        backend.pending_count() == 1
+    }));
+    // Wait until the external request times out and is cancelled (removed from in-flight).
+    assert!(wait_until(Duration::from_secs(2), || {
+        !backend.cancelled_ids().is_empty()
+    }));
+    let req_id = backend.submitted()[0].request_id;
+    let generation = backend.submitted()[0].generation;
+    // Deliver a stale Ok(BoomDrop) completion while the BranchSkip job is still alive.
+    let stale_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        backend.complete_raw(ExternalResult {
+            request_id: req_id,
+            generation,
+            outcome: Ok(output(BoomDrop)),
+            started_at: None,
+            completed_at: Instant::now(),
+        })
+    }));
+    assert!(matches!(stale_res, Ok(true)));
+
+    sibling_gate.open();
+    let report = job_t
+        .join()
+        .unwrap()
+        .expect("healthy BranchSkip job must survive stale Ok output drop panic");
+    assert_eq!(report.get::<u32>(ok_task).as_deref(), Some(&77u32));
+    assert_eq!(report.failures().len(), 1);
+}
+
+#[test]
+fn retire_and_cancel_isolates_panicking_external_cancel() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct PanicCancelBackend {
+        pending_tx: Mutex<Option<CompletionSink>>,
+        cancels: AtomicUsize,
+    }
+    impl ExternalBackend for PanicCancelBackend {
+        fn submit(&self, _req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
+            *self.pending_tx.lock().unwrap() = Some(sink);
+            Ok(())
+        }
+        fn cancel(&self, _request_id: u64) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            panic!("boom in external cancel");
+        }
+        fn shutdown(&self) {}
+    }
+
+    let runner = DagRunner::new(1).unwrap();
+    let backend = Arc::new(PanicCancelBackend {
+        pending_tx: Mutex::new(None),
+        cancels: AtomicUsize::new(0),
+    });
+    runner.attach_external_backend(DeviceClass::DiskIo, Arc::clone(&backend) as _);
+
+    let mut b = DagBuilder::new();
+    b.add_external(
+        "hang_ext",
+        DeviceClass::DiskIo,
+        &[],
+        Arc::new(|_| Ok(ExternalSubmitRequest::typed(DeviceClass::DiskIo, 1u32))),
+    );
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+
+    // Wait timeout invokes `retire_and_cancel_job_with_reason` -> `cancel()` which
+    // panics; caller must still receive `Err(RunError::TimedOut)` instead of unwinding.
+    let err = runner
+        .run_compiled_with_timeout(&compiled, RunOptions::default(), Duration::from_millis(40))
+        .expect_err("must return TimedOut");
+    assert!(matches!(err, RunError::TimedOut { .. }), "got {err:?}");
+    assert_eq!(backend.cancels.load(Ordering::SeqCst), 1);
+
+    // Dropping the runner while the retiring slot is still active must also
+    // isolate any panic and join workers cleanly.
+    drop(runner);
+    drop(backend.pending_tx.lock().unwrap().take());
 }

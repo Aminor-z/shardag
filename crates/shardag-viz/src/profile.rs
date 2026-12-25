@@ -62,15 +62,7 @@ pub struct DagGroupStats {
 impl DagGroupStats {
     #[inline]
     pub fn mean(&self) -> Duration {
-        if self.runs == 0 {
-            Duration::ZERO
-        } else {
-            let nanos = self.total.as_nanos() / self.runs as u128;
-            Duration::new(
-                (nanos / 1_000_000_000) as u64,
-                (nanos % 1_000_000_000) as u32,
-            )
-        }
+        crate::parallel::div_duration_u64(self.total, self.runs)
     }
 }
 

@@ -620,3 +620,17 @@ fn compile_run_owned_supports_non_clone_and_try_run_owned_preserves_error() {
         16
     );
 }
+
+#[test]
+fn facade_reexports_preemption_and_subprocess_items() {
+    let _reason = PreemptReason::Compute;
+    let _cfg = SubprocessConfig::new("/bin/true");
+    let _req = SubprocessRequest::new(vec![1u8, 2u8]);
+    let _resp = SubprocessResponse { bytes: vec![3u8] };
+    let _ctor: fn(SubprocessConfig) -> Result<SubprocessBackend, String> = SubprocessBackend::new;
+    type HandlerFn = fn(&[u8]) -> Result<Vec<u8>, String>;
+    let _loop_fn: fn(HandlerFn) -> std::io::Result<()> = run_subprocess_worker_loop;
+    let _limit_fn: fn(usize, HandlerFn) -> std::io::Result<()> =
+        run_subprocess_worker_loop_with_limit;
+    let _ = (_reason, _cfg, _req, _resp, _ctor, _loop_fn, _limit_fn);
+}

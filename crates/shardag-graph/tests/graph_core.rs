@@ -146,17 +146,13 @@ fn local_dispatch_active_suppresses_self_preemption() {
     .for_task(TaskId::new(0));
 
     assert!(ctx.preempt_requested());
-    let prev = set_local_dispatch_active(true);
-    assert!(!prev);
-    assert!(local_dispatch_active());
-    assert!(!ctx.preempt_requested());
-    set_local_dispatch_active(prev);
-    assert!(ctx.preempt_requested());
-
-    let _guard = LocalDispatchGuard::enter();
-    assert!(local_dispatch_active());
-    drop(_guard);
+    {
+        let _guard = LocalDispatchGuard::enter();
+        assert!(local_dispatch_active());
+        assert!(!ctx.preempt_requested());
+    }
     assert!(!local_dispatch_active());
+    assert!(ctx.preempt_requested());
 }
 
 #[test]
@@ -1187,7 +1183,6 @@ fn event_bus_same_step_is_noop_and_preempt_reason_priority_order() {
     use shardag_graph::{
         PREEMPT_BIT_CANCELLED, PREEMPT_BIT_COMPUTE, PREEMPT_BIT_HIGHER_PRIORITY,
         PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PreemptReason, local_dispatch_active,
-        set_local_dispatch_active,
     };
     use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -1224,15 +1219,63 @@ fn event_bus_same_step_is_noop_and_preempt_reason_priority_order() {
 
     flags.store(PREEMPT_BIT_COMPUTE, Ordering::Release);
     assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Compute));
-    let prev = set_local_dispatch_active(true);
-    assert!(!local_dispatch_active() || ctx.preempt_reason().is_none());
-    flags.fetch_or(PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
-    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::HigherPriority));
-    flags.fetch_or(PREEMPT_BIT_CANCELLED, Ordering::Release);
-    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Cancelled));
-    flags.fetch_or(PREEMPT_BIT_TIMED_OUT, Ordering::Release);
-    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::TimedOut));
-    flags.fetch_or(PREEMPT_BIT_SHUTDOWN, Ordering::Release);
-    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Shutdown));
-    set_local_dispatch_active(prev);
+    {
+        let _guard = LocalDispatchGuard::enter();
+        assert!(local_dispatch_active());
+        assert_eq!(ctx.preempt_reason(), None);
+        flags.fetch_or(PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
+        assert_eq!(ctx.preempt_reason(), Some(PreemptReason::HigherPriority));
+        flags.fetch_or(PREEMPT_BIT_CANCELLED, Ordering::Release);
+        assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Cancelled));
+        assert!(ctx.cancelled());
+        flags.fetch_or(PREEMPT_BIT_TIMED_OUT, Ordering::Release);
+        assert_eq!(ctx.preempt_reason(), Some(PreemptReason::TimedOut));
+        flags.fetch_or(PREEMPT_BIT_SHUTDOWN, Ordering::Release);
+        assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Shutdown));
+    }
+    assert!(!local_dispatch_active());
+    assert_eq!(PreemptReason::Shutdown.to_string(), "runner shutting down");
+    let task_err: TaskError = PreemptReason::TimedOut.into();
+    assert_eq!(task_err.code(), Some("preempt_timed_out"));
+}
+
+#[test]
+#[allow(clippy::arc_with_non_send_sync)]
+fn partition_input_variants_accept_non_static_and_length_mismatch_error_is_distinct() {
+    use shardag_graph::{DagRegistry, ShardColumns, ShardLayout, ShardLayoutError};
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+
+    // Non-Send, non-Sync, non-'static wrapper works for `partition_input` and `partition_input_arc`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LocalRef<'a>(u32, PhantomData<&'a Cell<u32>>);
+
+    let marker = Cell::new(0u32);
+    let owned = vec![LocalRef(1, PhantomData), LocalRef(2, PhantomData)];
+    let _ = &marker;
+    let cols = DagRegistry::partition_input(owned).expect("partition_input");
+    assert_eq!(cols.len(), 2);
+
+    let uniq = Arc::new(vec![LocalRef(3, PhantomData), LocalRef(4, PhantomData)]);
+    let cols_uniq = DagRegistry::partition_input_arc(uniq).expect("unique arc move");
+    assert_eq!(cols_uniq.len(), 2);
+
+    let shared = Arc::new(vec![LocalRef(5, PhantomData), LocalRef(6, PhantomData)]);
+    let _keep = Arc::clone(&shared);
+    let cols_shared = DagRegistry::partition_input_arc(shared).expect("shared arc clone");
+    assert_eq!(cols_shared.len(), 2);
+
+    // Distinct `ShardLayoutError::LengthMismatch` formatting check.
+    let err = ShardLayoutError::LengthMismatch {
+        len: 3,
+        expected: 5,
+    };
+    assert_eq!(
+        err.to_string(),
+        "input length 3 does not match layout total 5"
+    );
+    let _ = (
+        ShardColumns::<u32>::new(ShardLayout::auto_shards(0, 1)),
+        err,
+    );
 }

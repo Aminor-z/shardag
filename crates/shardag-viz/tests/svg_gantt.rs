@@ -986,3 +986,96 @@ fn audit6_unnamed_critical_arrows_trailing_segments_inverted_empty_and_external_
     let inv_from_run_svg = render_run_svg(&report, &compiled, Vec::new(), None).expect("svg");
     assert!(inv_from_run_svg.contains("1 DAG workers"));
 }
+
+#[test]
+fn post_704_svg_handles_huge_parent_scheduler_spans_and_inverted_tagged_compute() {
+    use shardag_viz::render_run_svg_with_workers;
+
+    // 1. ComputeSpan with parent > u32::MAX must not panic in TaskId::new.
+    let timings = vec![timing(TaskId::new(0), 0, 0, 5)];
+    let tl = DagTimeline::from_timings(&timings, Duration::from_millis(5)).expect("tl");
+    let huge_parent_svg = render_timeline_svg(
+        &tl,
+        &SvgOptions::new()
+            .with_stats(
+                DagParallelStats::from_timings(&timings, &[], Duration::from_millis(5), 1, 1)
+                    .expect("stats"),
+            )
+            .with_compute_spans(vec![
+                ComputeSpan {
+                    job_id: Some(1),
+                    parent: Some(usize::MAX),
+                    lane: 0,
+                    shard: 0,
+                    worker: None,
+                    start: Duration::ZERO,
+                    end: Duration::from_millis(1),
+                },
+                ComputeSpan {
+                    job_id: Some(1),
+                    parent: Some(usize::MAX),
+                    lane: 0,
+                    shard: 1,
+                    worker: None,
+                    start: Duration::ZERO,
+                    end: Duration::from_millis(4),
+                },
+            ]),
+    );
+    assert!(huge_parent_svg.contains("task#"));
+
+    // 2. WorkerPhase::Scheduler-only spans render both Track 1 bar and "sched " total.
+    let sched_tl = DagTimeline::default().with_worker_spans(&[WorkerSpan {
+        worker: 0,
+        phase: WorkerPhase::Scheduler,
+        start: Duration::ZERO,
+        end: Duration::from_millis(3),
+    }]);
+    let sched_svg = render_timeline_svg(&sched_tl, &SvgOptions::new());
+    assert!(sched_svg.contains(r#"class="scheduler""#));
+    assert!(sched_svg.contains("sched 3"));
+    assert!(!sched_svg.contains("no spans recorded"));
+
+    // 3. Inverted tagged ComputeSpan does not hide valid untagged ComputeSpan.
+    let mut b = DagBuilder::new();
+    b.add("t", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let runner = DagRunner::profiled(1).unwrap();
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    let filtered_svg = render_run_svg_with_workers(
+        &report,
+        &compiled,
+        1,
+        vec![
+            ComputeSpan {
+                job_id: Some(999),
+                parent: Some(0),
+                lane: 0,
+                shard: 0,
+                worker: Some(0),
+                start: Duration::from_millis(8),
+                end: Duration::from_millis(2),
+            },
+            ComputeSpan {
+                job_id: None,
+                parent: Some(0),
+                lane: 0,
+                shard: 1,
+                worker: Some(0),
+                start: Duration::ZERO,
+                end: Duration::from_millis(3),
+            },
+        ],
+        None,
+    )
+    .expect("svg");
+    assert!(filtered_svg.contains("1 compute shards"));
+}

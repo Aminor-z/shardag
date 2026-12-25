@@ -192,6 +192,9 @@ impl DynamicGraphs {
     }
 
     /// Enter the step boundary for logical `step`.
+    ///
+    /// # Panics
+    /// Panics if `step < self.step()`.
     pub fn begin_step(&mut self, step: u64) {
         assert!(step >= self.step, "step must be monotonic");
         if step > self.step {
@@ -261,6 +264,11 @@ impl DynamicGraphs {
     /// Activate pending graphs whose `activation_step <= self.step()`, ordered
     /// by `(activation_step, key)`. Entries exceeding
     /// `max_registrations_per_step` are deferred and counted in [`Self::deferred`].
+    ///
+    /// # Panics
+    /// Panics if called outside a step boundary (`!self.at_boundary()`) or if
+    /// slot space is exhausted ([`DynamicError::SlotSpaceExhausted`]); prefer
+    /// [`Self::try_activate_due`] to handle slot exhaustion fallibly.
     pub fn activate_due(&mut self) -> Vec<(GraphKey, GraphHandle)> {
         assert!(
             self.at_boundary,
@@ -277,17 +285,19 @@ impl DynamicGraphs {
         }
         // Pre-check slot headroom so `SlotSpaceExhausted` fails atomically
         // without partially activating earlier due entries.
-        let due_count = self
-            .pending
-            .keys()
-            .take_while(|(step, _)| *step <= self.step)
-            .count();
-        let to_activate = due_count.min(self.step_budget_remaining);
-        let new_slots_needed = to_activate.saturating_sub(self.free.len());
-        let max_slots = (u32::MAX as usize).saturating_add(1);
-        let available_new_slots = max_slots.saturating_sub(self.slots.len());
-        if new_slots_needed > available_new_slots {
-            return Err(DynamicError::SlotSpaceExhausted);
+        if self.step_budget_remaining > 0 && self.free.len() < self.step_budget_remaining {
+            let to_activate = self
+                .pending
+                .keys()
+                .take_while(|(step, _)| *step <= self.step)
+                .take(self.step_budget_remaining)
+                .count();
+            let new_slots_needed = to_activate.saturating_sub(self.free.len());
+            let max_slots = (u32::MAX as usize).saturating_add(1);
+            let available_new_slots = max_slots.saturating_sub(self.slots.len());
+            if new_slots_needed > available_new_slots {
+                return Err(DynamicError::SlotSpaceExhausted);
+            }
         }
         let mut activated = Vec::new();
         while let Some(first_entry) = self.pending.first_entry() {
@@ -307,31 +317,26 @@ impl DynamicGraphs {
                 }
                 break;
             }
+            let ((_, key), compiled) = first_entry.remove_entry();
+            self.pending_keys.remove(&key);
             let (slot_id, generation) = if let Some(id) = self.free.pop() {
                 let slot = &mut self.slots[id as usize];
                 let generation = slot.generation.max(1);
-                (id, generation)
-            } else {
-                let index = u32::try_from(self.slots.len())
-                    .map_err(|_| DynamicError::SlotSpaceExhausted)?;
-                (index, 1)
-            };
-            let ((_, key), compiled) = first_entry.remove_entry();
-            self.pending_keys.remove(&key);
-            if (slot_id as usize) < self.slots.len() {
-                let slot = &mut self.slots[slot_id as usize];
                 slot.key = Some(key.clone());
                 slot.generation = generation;
                 slot.live = true;
                 slot.compiled = Some(compiled);
+                (id, generation)
             } else {
+                let id = self.slots.len() as u32;
                 self.slots.push(Slot {
                     key: Some(key.clone()),
                     generation: 1,
                     live: true,
                     compiled: Some(compiled),
                 });
-            }
+                (id, 1)
+            };
             let handle = GraphHandle {
                 id: GraphId(slot_id),
                 generation,

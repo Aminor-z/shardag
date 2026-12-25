@@ -144,7 +144,7 @@ struct QueuedSubprocessReq {
 }
 
 struct SubprocessState {
-    config: SubprocessConfig,
+    config: Arc<SubprocessConfig>,
     next_seq: u64,
     /// FIFO queue of monotonic sequence tokens (compacted on cancellation churn).
     queue: VecDeque<u64>,
@@ -156,8 +156,86 @@ struct SubprocessState {
     active_worker_by_id: HashMap<u64, usize>,
     workers: Vec<WorkerProc>,
     queued_count: usize,
+    deadlined_queued: usize,
     live_workers: usize,
     shutdown: bool,
+}
+
+const MAX_FRAME_LIMIT: usize = if (u32::MAX as usize) < (isize::MAX as usize) {
+    u32::MAX as usize
+} else {
+    isize::MAX as usize
+};
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+fn write_response_frame<W: Write>(
+    w: &mut W,
+    request_id: u64,
+    status: u8,
+    body: &[u8],
+) -> io::Result<()> {
+    let resp_len = u32::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "response too large"))?;
+    let mut out_hdr = [0u8; 13];
+    out_hdr[0..8].copy_from_slice(&request_id.to_le_bytes());
+    out_hdr[8] = status;
+    out_hdr[9..13].copy_from_slice(&resp_len.to_le_bytes());
+    w.write_all(&out_hdr)?;
+    w.write_all(body)?;
+    w.flush()
+}
+
+fn evict_expired_queued_subproc(
+    guard: &mut SubprocessState,
+    now: Instant,
+    evicted: &mut Vec<QueuedSubprocessReq>,
+) -> Option<Instant> {
+    let mut earliest_queued: Option<Instant> = None;
+    let mut retain_queue = VecDeque::with_capacity(guard.queue.len());
+    while let Some(seq) = guard.queue.pop_front() {
+        let Some(item) = guard.queued.get(&seq) else {
+            continue;
+        };
+        if let Some(dl) = item.req.deadline {
+            if now >= dl {
+                if let Some(removed) = guard.queued.remove(&seq) {
+                    guard.queued_count = guard.queued_count.saturating_sub(1);
+                    guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                    if guard.queued_id_to_seq.get(&removed.req.request_id).copied() == Some(seq) {
+                        guard.queued_id_to_seq.remove(&removed.req.request_id);
+                    }
+                    evicted.push(removed);
+                }
+                continue;
+            }
+            earliest_queued = Some(earliest_queued.map_or(dl, |e| e.min(dl)));
+        }
+        retain_queue.push_back(seq);
+    }
+    guard.queue = retain_queue;
+    earliest_queued
+}
+
+fn complete_evicted_subproc_timeouts(evicted: Vec<QueuedSubprocessReq>) {
+    for item in evicted {
+        complete_safely(
+            item.sink,
+            item.req.request_id,
+            item.req.generation,
+            Err(err_timeout()),
+            None,
+        );
+    }
 }
 
 /// Killable OS-process pool implementing [`ExternalBackend`].
@@ -180,10 +258,10 @@ impl SubprocessBackend {
         if config.queue_capacity == 0 {
             return Err("SubprocessBackend requires queue_capacity >= 1".to_string());
         }
-        if config.max_frame_bytes == 0 || config.max_frame_bytes > isize::MAX as usize {
-            return Err(
-                "SubprocessBackend requires max_frame_bytes within 1..=isize::MAX".to_string(),
-            );
+        if config.max_frame_bytes == 0 || config.max_frame_bytes > MAX_FRAME_LIMIT {
+            return Err(format!(
+                "SubprocessBackend requires max_frame_bytes within 1..={MAX_FRAME_LIMIT}"
+            ));
         }
         let workers_count = config.workers;
         let workers = (0..workers_count)
@@ -194,7 +272,7 @@ impl SubprocessBackend {
             .collect();
         let state = Arc::new((
             Mutex::new(SubprocessState {
-                config,
+                config: Arc::new(config),
                 next_seq: 1,
                 queue: VecDeque::new(),
                 queued: HashMap::new(),
@@ -202,6 +280,7 @@ impl SubprocessBackend {
                 active_worker_by_id: HashMap::new(),
                 workers,
                 queued_count: 0,
+                deadlined_queued: 0,
                 live_workers: workers_count,
                 shutdown: false,
             }),
@@ -334,9 +413,14 @@ impl ExternalBackend for SubprocessBackend {
             )
             .with_code("external_payload_mismatch"));
         };
-        if req.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let has_deadline = req.deadline.is_some();
+        let now = has_deadline.then(Instant::now);
+        if let (Some(dl), Some(ts)) = (req.deadline, now)
+            && ts >= dl
+        {
             return Err(err_timeout());
         }
+        let mut evicted = Vec::new();
         {
             let mut guard = lock(&self.state.0);
             if guard.shutdown {
@@ -353,8 +437,16 @@ impl ExternalBackend for SubprocessBackend {
                 .with_code("external_frame_too_large"));
             }
             if guard.queued_count >= guard.config.queue_capacity {
-                return Err(TaskError::new("subprocess backend queue full")
-                    .with_code("external_queue_full"));
+                if guard.deadlined_queued > 0 || guard.queue.len() > guard.queued_count {
+                    let ts = now.unwrap_or_else(Instant::now);
+                    let _ = evict_expired_queued_subproc(&mut guard, ts, &mut evicted);
+                }
+                if guard.queued_count >= guard.config.queue_capacity {
+                    drop(guard);
+                    complete_evicted_subproc_timeouts(evicted);
+                    return Err(TaskError::new("subprocess backend queue full")
+                        .with_code("external_queue_full"));
+                }
             }
             let tombstones = guard.queue.len().saturating_sub(guard.queued_count);
             if guard.queue.len() >= guard.config.queue_capacity
@@ -369,6 +461,8 @@ impl ExternalBackend for SubprocessBackend {
             if guard.queued_id_to_seq.contains_key(&id)
                 || guard.active_worker_by_id.contains_key(&id)
             {
+                drop(guard);
+                complete_evicted_subproc_timeouts(evicted);
                 return Err(
                     TaskError::new(format!("subprocess request id {id} is already live"))
                         .with_code("external_duplicate_request_id"),
@@ -377,11 +471,19 @@ impl ExternalBackend for SubprocessBackend {
             let seq = guard.next_seq;
             guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
             guard.queued_count += 1;
+            if has_deadline {
+                guard.deadlined_queued += 1;
+            }
             guard.queue.push_back(seq);
             guard.queued_id_to_seq.insert(id, seq);
             guard.queued.insert(seq, QueuedSubprocessReq { req, sink });
         }
+        // Wake worker (and reaper when a deadline is queued) BEFORE completing evicted sinks.
         self.state.1.notify_one();
+        if has_deadline {
+            self.reaper_cv.notify_one();
+        }
+        complete_evicted_subproc_timeouts(evicted);
         Ok(())
     }
 
@@ -391,8 +493,11 @@ impl ExternalBackend for SubprocessBackend {
             let mut guard = lock(&self.state.0);
             if let Some(seq) = guard.queued_id_to_seq.remove(&request_id) {
                 let entry = guard.queued.remove(&seq);
-                if entry.is_some() {
+                if let Some(ref item) = entry {
                     guard.queued_count = guard.queued_count.saturating_sub(1);
+                    if item.req.deadline.is_some() {
+                        guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                    }
                 }
                 entry
             } else if let Some(&worker_idx) = guard.active_worker_by_id.get(&request_id) {
@@ -446,7 +551,7 @@ fn kill_child_group(child: &mut Child) {
     #[cfg(unix)]
     {
         let pid = child.id();
-        if pid > 0 && pid <= i32::MAX as u32 {
+        if pid > 1 && pid <= i32::MAX as u32 {
             // SAFETY: POSIX `kill(-pgid, SIGKILL)` targets only the child's own
             // dedicated process group created via `CommandExt::process_group(0)`.
             unsafe extern "C" {
@@ -473,6 +578,9 @@ fn shutdown_state(
         while let Some(seq) = guard.queue.pop_front() {
             if let Some(item) = guard.queued.remove(&seq) {
                 guard.queued_count = guard.queued_count.saturating_sub(1);
+                if item.req.deadline.is_some() {
+                    guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                }
                 if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
                     guard.queued_id_to_seq.remove(&item.req.request_id);
                 }
@@ -497,6 +605,7 @@ fn shutdown_state(
 
 fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_cv: Arc<Condvar>) {
     let mut guard = lock(&state.0);
+    let mut evicted = Vec::new();
     loop {
         if guard.shutdown || guard.live_workers == 0 {
             return;
@@ -519,6 +628,18 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
                 }
             }
         }
+        if guard.deadlined_queued > 0 {
+            if let Some(dl) = evict_expired_queued_subproc(&mut guard, now, &mut evicted) {
+                earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
+            }
+        }
+        if !evicted.is_empty() {
+            let batch = std::mem::take(&mut evicted);
+            drop(guard);
+            complete_evicted_subproc_timeouts(batch);
+            guard = lock(&state.0);
+            continue;
+        }
         guard = match earliest {
             Some(dl) => {
                 let wait = dl.saturating_duration_since(Instant::now());
@@ -534,7 +655,7 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
 
 struct LiveProc {
     stdin: BufWriter<ChildStdin>,
-    stdout: ChildStdout,
+    stdout: io::BufReader<ChildStdout>,
 }
 
 fn spawn_child(config: &SubprocessConfig) -> io::Result<(Child, LiveProc)> {
@@ -568,7 +689,7 @@ fn spawn_child(config: &SubprocessConfig) -> io::Result<(Child, LiveProc)> {
         child,
         LiveProc {
             stdin: BufWriter::new(stdin),
-            stdout,
+            stdout: io::BufReader::new(stdout),
         },
     ))
 }
@@ -588,6 +709,9 @@ impl Drop for WorkerLiveGuard {
                 while let Some(seq) = guard.queue.pop_front() {
                     if let Some(item) = guard.queued.remove(&seq) {
                         guard.queued_count = guard.queued_count.saturating_sub(1);
+                        if item.req.deadline.is_some() {
+                            guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                        }
                         if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
                             guard.queued_id_to_seq.remove(&item.req.request_id);
                         }
@@ -619,18 +743,21 @@ fn subprocess_worker_loop(
         reaper_cv: Arc::clone(&reaper_cv),
     };
     let mut pipes: Option<LiveProc> = None;
-    let mut config_cache: Option<SubprocessConfig> = None;
+    let mut config_cache: Option<Arc<SubprocessConfig>> = None;
 
     loop {
         let picked = {
             let mut guard = lock(&state.0);
             if config_cache.is_none() {
-                config_cache = Some(guard.config.clone());
+                config_cache = Some(Arc::clone(&guard.config));
             }
             loop {
                 if let Some(seq) = guard.queue.pop_front() {
                     if let Some(item) = guard.queued.remove(&seq) {
                         guard.queued_count = guard.queued_count.saturating_sub(1);
+                        if item.req.deadline.is_some() {
+                            guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                        }
                         if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
                             guard.queued_id_to_seq.remove(&item.req.request_id);
                         }
@@ -663,13 +790,7 @@ fn subprocess_worker_loop(
         let started_at = Instant::now();
         if item.req.deadline.is_some_and(|dl| started_at >= dl) {
             clear_active(&state, worker_idx, req_id);
-            complete_safely(
-                item.sink,
-                req_id,
-                generation,
-                Err(err_timeout()),
-                Some(started_at),
-            );
+            complete_safely(item.sink, req_id, generation, Err(err_timeout()), None);
             continue;
         }
         let has_deadline = item.req.deadline.is_some();
@@ -758,16 +879,20 @@ fn subprocess_worker_loop(
             }
         }
 
-        // Re-check cancellation/shutdown right before writing the request frame.
+        // Re-check cancellation/shutdown/deadline right before writing the request frame.
         let pre_write_reason = {
-            let guard = lock(&state.0);
+            let mut guard = lock(&state.0);
             if guard.shutdown {
                 Some(KillReason::Shutdown)
+            } else if let Some(active) = guard.workers[worker_idx].active.as_mut() {
+                if active.kill_reason.is_none()
+                    && active.deadline.is_some_and(|dl| Instant::now() >= dl)
+                {
+                    active.kill_reason = Some(KillReason::TimedOut);
+                }
+                active.kill_reason
             } else {
-                guard.workers[worker_idx]
-                    .active
-                    .as_ref()
-                    .and_then(|a| a.kill_reason)
+                None
             }
         };
         let exchange_res = if pre_write_reason.is_some() {
@@ -960,10 +1085,10 @@ pub fn run_subprocess_worker_loop_with_limit<F>(
 where
     F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
 {
-    if max_frame_bytes == 0 || max_frame_bytes > isize::MAX as usize {
+    if max_frame_bytes == 0 || max_frame_bytes > MAX_FRAME_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "max_frame_bytes must be within 1..=isize::MAX",
+            format!("max_frame_bytes must be within 1..={MAX_FRAME_LIMIT}"),
         ));
     }
     let stdin = io::stdin();
@@ -999,27 +1124,11 @@ where
                 "response frame {} exceeds max_frame_bytes {max_frame_bytes}",
                 body.len()
             );
-            let err_bytes = err_msg.as_bytes();
-            let resp_len = u32::try_from(err_bytes.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "response too large"))?;
-            let mut out_hdr = [0u8; 13];
-            out_hdr[0..8].copy_from_slice(&request_id.to_le_bytes());
-            out_hdr[8] = STATUS_ERR;
-            out_hdr[9..13].copy_from_slice(&resp_len.to_le_bytes());
-            writer.write_all(&out_hdr)?;
-            writer.write_all(err_bytes)?;
-            writer.flush()?;
+            let err_bytes = truncate_utf8(&err_msg, max_frame_bytes);
+            write_response_frame(&mut writer, request_id, STATUS_ERR, err_bytes)?;
             continue;
         }
-        let resp_len = u32::try_from(body.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "response too large"))?;
-        let mut out_hdr = [0u8; 13];
-        out_hdr[0..8].copy_from_slice(&request_id.to_le_bytes());
-        out_hdr[8] = status;
-        out_hdr[9..13].copy_from_slice(&resp_len.to_le_bytes());
-        writer.write_all(&out_hdr)?;
-        writer.write_all(&body)?;
-        writer.flush()?;
+        write_response_frame(&mut writer, request_id, status, &body)?;
     }
 }
 
