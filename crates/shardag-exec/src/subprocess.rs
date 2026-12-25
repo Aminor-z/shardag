@@ -505,6 +505,9 @@ impl ExternalBackend for SubprocessBackend {
                     guard.queued_count = guard.queued_count.saturating_sub(1);
                     if item.req.deadline.is_some() {
                         guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                        if guard.deadlined_queued == 0 {
+                            guard.earliest_queued_dl = None;
+                        }
                     }
                 }
                 entry
@@ -638,14 +641,9 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
         }
         if guard.deadlined_queued == 0 {
             guard.earliest_queued_dl = None;
-        } else if let Some(dl) = guard.earliest_queued_dl {
-            if now < dl {
-                earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
-            } else if let Some(next_dl) =
-                evict_expired_queued_subproc(&mut guard, now, &mut evicted)
-            {
-                earliest = Some(earliest.map_or(next_dl, |e| e.min(next_dl)));
-            }
+        } else if guard.earliest_queued_dl.is_some_and(|dl| now < dl) {
+            let dl = guard.earliest_queued_dl.expect("checked Some");
+            earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
         } else if let Some(next_dl) = evict_expired_queued_subproc(&mut guard, now, &mut evicted) {
             earliest = Some(earliest.map_or(next_dl, |e| e.min(next_dl)));
         }
@@ -773,9 +771,18 @@ fn subprocess_worker_loop(
                         guard.queued_count = guard.queued_count.saturating_sub(1);
                         if item.req.deadline.is_some() {
                             guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
+                            if guard.deadlined_queued == 0 {
+                                guard.earliest_queued_dl = None;
+                            }
                         }
                         if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
                             guard.queued_id_to_seq.remove(&item.req.request_id);
+                        }
+                        // Check deadline BEFORE registering `active` so an already-expired
+                        // queued item can never cause `cancel`/`reaper`/`shutdown` to SIGKILL
+                        // a healthy warm child process.
+                        if item.req.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            break Some(Err(item));
                         }
                         // Atomically register as active BEFORE releasing `state.0`
                         // so `cancel()` and `pending()` never miss the `spawn_child` window.
@@ -786,7 +793,7 @@ fn subprocess_worker_loop(
                             deadline: item.req.deadline,
                             kill_reason: None,
                         });
-                        break Some(item);
+                        break Some(Ok(item));
                     }
                     continue;
                 }
@@ -796,19 +803,27 @@ fn subprocess_worker_loop(
                 guard = state.1.wait(guard).unwrap_or_else(recover_poisoned);
             }
         };
-        let Some(item) = picked else {
+        let Some(picked_res) = picked else {
             kill_and_reap_worker(worker_idx, &state, &mut pipes);
             return;
+        };
+        let item = match picked_res {
+            Ok(item) => item,
+            Err(expired_item) => {
+                complete_safely(
+                    expired_item.sink,
+                    expired_item.req.request_id,
+                    expired_item.req.generation,
+                    Err(err_timeout()),
+                    None,
+                );
+                continue;
+            }
         };
 
         let req_id = item.req.request_id;
         let generation = item.req.generation;
         let started_at = Instant::now();
-        if item.req.deadline.is_some_and(|dl| started_at >= dl) {
-            clear_active(&state, worker_idx, req_id);
-            complete_safely(item.sink, req_id, generation, Err(err_timeout()), None);
-            continue;
-        }
         let has_deadline = item.req.deadline.is_some();
         if has_deadline {
             reaper_cv.notify_one();
@@ -922,13 +937,7 @@ fn subprocess_worker_loop(
             }
         };
         if self_timed_out {
-            complete_safely(
-                item.sink,
-                req_id,
-                generation,
-                Err(err_timeout()),
-                Some(started_at),
-            );
+            complete_safely(item.sink, req_id, generation, Err(err_timeout()), None);
             continue;
         }
         let exchange_res = if pre_write_reason.is_some() {
@@ -1132,6 +1141,7 @@ where
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     let mut header = [0u8; 12];
+    let mut req = Vec::new();
     loop {
         match reader.read(&mut header[..1]) {
             Ok(0) => return Ok(()),
@@ -1147,7 +1157,7 @@ where
                 "request frame exceeds worker limit",
             ));
         }
-        let mut req = vec![0u8; len];
+        req.resize(len, 0);
         reader.read_exact(&mut req)?;
         let res = catch_unwind(AssertUnwindSafe(|| handler(&req)))
             .unwrap_or_else(|_| Err("subprocess worker handler panicked".to_string()));

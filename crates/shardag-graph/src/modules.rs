@@ -294,12 +294,15 @@ impl DagModules {
             }
             return Err(err);
         }
-        drop(scope);
+        let ModuleRegistry {
+            module: module_name,
+            ..
+        } = scope;
         if let Some(cp) = guard.cp.take() {
             guard.registry.commit_checkpoint(cp);
         }
         let tasks = guard.registry.task_count() - before;
-        let info = self.modules.entry(name.to_string()).or_default();
+        let info = self.modules.entry(module_name).or_default();
         info.tasks += tasks;
         Ok(())
     }

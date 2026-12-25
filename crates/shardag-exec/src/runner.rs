@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use shardag_graph::{
     AlignedAtomicU64, Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PREEMPT_BIT_CANCELLED,
-    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PruneReason, ResourceId, TaskContext,
-    TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
-    validate_and_record_outputs_ref,
+    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PREEMPT_SCORE_SHIFT, PruneReason, ResourceId,
+    TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
+    pack_preempt_score, pack_preempt_top_score, validate_and_record_outputs_ref,
 };
 use shardag_plan::{CompiledDag, CompiledPlan};
 
@@ -275,14 +275,12 @@ impl<T> std::ops::Deref for Padded<T> {
 
 #[inline]
 fn pack_score(tier: u8, prio: u8) -> u32 {
-    (1u32 << 16) | ((tier as u32) << 8) | (prio as u32)
+    pack_preempt_score(tier, prio)
 }
 
 #[inline]
 fn pack_top_score(tier: u8, prio: u8, job_id: u64) -> u64 {
-    const SCORE_SHIFT: u32 = 47;
-    const JOB_TAG_MASK: u64 = (1u64 << SCORE_SHIFT) - 1;
-    ((pack_score(tier, prio) as u64) << SCORE_SHIFT) | (job_id & JOB_TAG_MASK)
+    pack_preempt_top_score(tier, prio, job_id)
 }
 
 #[inline]
@@ -713,16 +711,18 @@ impl PoolIndex {
     }
 
     fn sync_top_score(&self, top_score: &AlignedAtomicU64) {
-        let packed = match self.ready_jobs.first() {
-            Some(key) => {
-                let job_id = match self.slots.get(key.slot).and_then(Option::as_ref) {
-                    Some(SlotEntry::Active(slot)) => slot.job_id,
-                    _ => 0,
-                };
-                pack_top_score(key.tier.0, key.prio.0, job_id)
-            }
-            None => 0,
-        };
+        let packed = self
+            .ready_jobs
+            .iter()
+            .find_map(
+                |key| match self.slots.get(key.slot).and_then(Option::as_ref) {
+                    Some(SlotEntry::Active(slot)) if !slot.sealed && !slot.retiring => {
+                        Some(pack_top_score(key.tier.0, key.prio.0, slot.job_id))
+                    }
+                    _ => None,
+                },
+            )
+            .unwrap_or(0);
         if top_score.load(Ordering::Relaxed) != packed {
             top_score.store(packed, Ordering::Release);
         }
@@ -2215,6 +2215,14 @@ impl DagRunner {
         max_ready_width: usize,
         has_external: bool,
     ) -> bool {
+        // Pre-allocate the exclusive trace buffers before locking `job.state` and
+        // `shared.index` so an OOM cannot leave `ready_jobs`/`slots`/`top_score` half-published.
+        let maybe_trace =
+            (self.mode == DagRunnerMode::Profiled && job.options.collect_worker_trace).then(|| {
+                (0..self.workers)
+                    .map(|_| Mutex::new(Vec::new()))
+                    .collect::<Vec<_>>()
+            });
         let (wakes, pool_waiters, dropped_traces) = {
             let mut rt = lock(&job.state);
             let top_prio = highest_ready(&rt).map(|p| p as u8);
@@ -2258,16 +2266,13 @@ impl DagRunner {
                     .0
                     .store(index.active_trace_jobs, Ordering::Release);
             }
+            index.sync_top_score(&self.shared.top_score);
             let dropped_traces = if index.admission.active_jobs == 1
-                && self.mode == DagRunnerMode::Profiled
-                && job.options.collect_worker_trace
+                && let Some(buffers) = maybe_trace
             {
                 let epoch = index.next_trace_epoch;
                 index.next_trace_epoch = epoch.wrapping_add(1).max(1);
-                let trace = Arc::new(ExclusivePoolTrace {
-                    epoch,
-                    buffers: (0..self.workers).map(|_| Mutex::new(Vec::new())).collect(),
-                });
+                let trace = Arc::new(ExclusivePoolTrace { epoch, buffers });
                 index.exclusive_trace_owner = Some(job.job_id);
                 *lock(&job.pool_spans) = Some(Arc::clone(&trace));
                 let prev = self
@@ -2281,7 +2286,6 @@ impl DagRunner {
             } else {
                 index.disable_exclusive_trace(&self.shared)
             };
-            index.sync_top_score(&self.shared.top_score);
             let waiters = index.pool_waiters;
             let wakes = if initial_ready_len == 0 || waiters == 0 {
                 0
@@ -5244,13 +5248,11 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 }
                 HelpOutcome::Idle => {
                     flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
-                    help_deadline_tick = 0;
                 }
             }
-        } else {
-            help_deadline_tick = 0;
         }
         busy_spins = 0;
+        help_deadline_tick = 0;
 
         let (id, task_prio, mut claimed, continuation, dispatch_ts) = {
             let lock_started = trace_now::<PROFILED>(job);
@@ -5273,7 +5275,8 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 // Running tasks observe `HigherPriority` live via `TaskContext`
                 // comparing `shared.top_score` against `(job.tier, task_prio)`.
                 if let Some(local_prio) = highest_ready(&rt) {
-                    let pool_top = (shared.top_score.load(Ordering::Acquire) >> 47) as u32;
+                    let pool_top =
+                        (shared.top_score.load(Ordering::Acquire) >> PREEMPT_SCORE_SHIFT) as u32;
                     if pool_top > pack_score(job.tier, local_prio as u8) {
                         return false;
                     }
@@ -5458,10 +5461,11 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     &release_named,
                                     &mut garbage,
                                 );
-                                let _ =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        drop(stale_cont)
-                                    }));
+                                if let Some(cont) = stale_cont {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || drop(cont),
+                                    ));
+                                }
                                 flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
                                 if finish {
                                     return true;
@@ -5511,10 +5515,11 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     &release_named,
                                     &mut garbage,
                                 );
-                                let _ =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        drop(stale_cont)
-                                    }));
+                                if let Some(cont) = stale_cont {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || drop(cont),
+                                    ));
+                                }
                                 flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
                                 if finish {
                                     return true;
@@ -5748,8 +5753,9 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             &release_named,
             &mut garbage,
         );
-        let _ =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(dropped_continuation)));
+        if let Some(cont) = dropped_continuation {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cont)));
+        }
         flusher.record::<PROFILED>(WorkerPhase::Finalize, finalize_started);
         if finish {
             return true;

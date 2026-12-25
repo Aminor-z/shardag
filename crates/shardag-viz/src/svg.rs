@@ -791,7 +791,9 @@ fn render_timeline_svg_with_min_workers(
     let mut task_attempts: HashMap<TaskId, (&DagTimelineTask, &DagTimelineTask)> = HashMap::new();
     let mut tasks_by_id: HashMap<TaskId, Vec<&DagTimelineTask>> = HashMap::new();
     for task in &timeline.tasks {
-        tasks_by_id.entry(task.id).or_default().push(task);
+        if valid_compute_spans > 0 {
+            tasks_by_id.entry(task.id).or_default().push(task);
+        }
         task_attempts
             .entry(task.id)
             .and_modify(|(first, last)| {
@@ -882,7 +884,7 @@ fn render_timeline_svg_with_min_workers(
         })
         .collect();
 
-    let explicit_compute_by_worker: Vec<Vec<(Duration, Duration)>> = {
+    let explicit_compute_by_worker: Vec<Vec<(Duration, Duration)>> = if valid_compute_spans > 0 {
         let mut by_worker = vec![Vec::new(); workers];
         for span in &timeline.worker_spans {
             if span.phase == WorkerPhase::Compute && span.worker < workers && span.end > span.start
@@ -891,9 +893,11 @@ fn render_timeline_svg_with_min_workers(
             }
         }
         by_worker.into_iter().map(merge_intervals).collect()
+    } else {
+        Vec::new()
     };
 
-    let compute_occupied: Vec<Vec<(Duration, Duration)>> = {
+    let compute_occupied: Vec<Vec<(Duration, Duration)>> = if valid_compute_spans > 0 {
         let mut by_worker = vec![Vec::new(); workers];
         for span in &options.compute_spans {
             if span.end <= span.start {
@@ -930,6 +934,8 @@ fn render_timeline_svg_with_min_workers(
             }
         }
         by_worker.into_iter().map(merge_intervals).collect()
+    } else {
+        Vec::new()
     };
 
     let dependency_edges: Cow<'_, [(TaskId, TaskId)]> = if options.all_dependencies {
@@ -958,11 +964,11 @@ fn render_timeline_svg_with_min_workers(
             ) else {
                 continue;
             };
-            let source_name = task_display_name(source);
-            let target_name = task_display_name(target);
             let is_critical = if use_critical_ids {
                 critical_edge_ids.contains(&(dependency, dependent))
             } else {
+                let source_name = task_display_name(source);
+                let target_name = task_display_name(target);
                 critical_edge_names.contains(&(source_name.as_ref(), target_name.as_ref()))
             };
             // Always retain critical-path edges (even on overlap or when another dep ended later).

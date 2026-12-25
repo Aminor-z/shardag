@@ -1622,8 +1622,24 @@ impl AlignedAtomicU64 {
     }
 }
 
-const PREEMPT_SCORE_SHIFT: u32 = 47;
-const PREEMPT_JOB_TAG_MASK: u64 = (1u64 << PREEMPT_SCORE_SHIFT) - 1;
+/// Bit shift separating the 17-bit packed score from the 47-bit job tag in
+/// [`AlignedAtomicU64`] priority preemption words.
+pub const PREEMPT_SCORE_SHIFT: u32 = 47;
+/// Mask extracting the 47-bit job tag from a packed priority preemption word.
+pub const PREEMPT_JOB_TAG_MASK: u64 = (1u64 << PREEMPT_SCORE_SHIFT) - 1;
+
+/// Pack `(tier, prio)` into the 17-bit scheduling score (`(1 << 16) | (tier << 8) | prio`).
+#[inline]
+pub const fn pack_preempt_score(tier: u8, prio: u8) -> u32 {
+    (1u32 << 16) | ((tier as u32) << 8) | (prio as u32)
+}
+
+/// Pack `(tier, prio, job_id)` into the 64-bit priority preemption word.
+#[inline]
+pub const fn pack_preempt_top_score(tier: u8, prio: u8, job_id: u64) -> u64 {
+    ((pack_preempt_score(tier, prio) as u64) << PREEMPT_SCORE_SHIFT)
+        | (job_id & PREEMPT_JOB_TAG_MASK)
+}
 
 struct ContextShared {
     outputs: Arc<RwLock<OutputStore>>,

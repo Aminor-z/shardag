@@ -1335,9 +1335,12 @@ impl DagBuilder {
     }
 
     pub fn declare_external_resource(&mut self, resource: &str) {
-        let key = resource.to_string();
-        if self.external_inputs.insert(key.clone()) && self.checkpoint_depth > 0 {
-            self.ext_inputs_undo.push(key);
+        if !self.external_inputs.contains(resource) {
+            let key = resource.to_string();
+            if self.checkpoint_depth > 0 {
+                self.ext_inputs_undo.push(key.clone());
+            }
+            self.external_inputs.insert(key);
         }
     }
 
@@ -1377,9 +1380,14 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        let key = (task, output.to_string());
-        if self.retained_outputs.insert(key.clone()) && self.checkpoint_depth > 0 {
-            self.retained_outputs_undo.push(key);
+        if self.checkpoint_depth > 0 {
+            let key = (task, output.to_string());
+            if !self.retained_outputs.contains(&key) {
+                self.retained_outputs_undo.push(key.clone());
+                self.retained_outputs.insert(key);
+            }
+        } else {
+            self.retained_outputs.insert((task, output.to_string()));
         }
     }
 

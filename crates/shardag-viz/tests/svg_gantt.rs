@@ -1027,8 +1027,7 @@ fn post_704_svg_handles_huge_parent_scheduler_spans_and_inverted_tagged_compute(
         "expected huge-parent fallback in header imbalance hint"
     );
     assert!(
-        huge_parent_svg.contains(&format!("task#{} ", usize::MAX))
-            || huge_parent_svg.contains(&format!("parent=task#{}", usize::MAX)),
+        huge_parent_svg.contains(&format!("<title>task#{}&#10;", usize::MAX)),
         "expected huge-parent fallback in compute tooltip"
     );
 

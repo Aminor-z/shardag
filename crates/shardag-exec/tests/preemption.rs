@@ -198,7 +198,7 @@ fn run_on_staged_preemptible_covers_stages_chunking_and_invalid_lane() {
                 }
                 // Let the peer return from its shard and observe `pulse == true`
                 // on its next chunk index check before clearing `pulse` back to `false`.
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(25));
                 pulse.store(false, Ordering::Release);
             } else if pulse.load(Ordering::Acquire) {
                 peer_seen.store(true, Ordering::Release);
@@ -227,7 +227,6 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
         Arc::new(DagRunner::with_config(1, DagRunnerMode::Fast, AdmissionConfig::new(2)).unwrap());
     let started = Arc::new(AtomicBool::new(false));
     let observed = Arc::new(Mutex::new(None));
-    let high_done = Arc::new(AtomicBool::new(false));
 
     let mut low_b = DagBuilder::new();
     let s = Arc::clone(&started);
@@ -248,11 +247,7 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
     let low = Arc::new(CompiledDag::compile(&low_b.build().unwrap()));
 
     let mut high_b = DagBuilder::new();
-    let hd2 = Arc::clone(&high_done);
-    high_b.add("high", move |_| {
-        hd2.store(true, Ordering::Release);
-        Ok(output(9u32))
-    });
+    high_b.add("high", |_| Ok(output(9u32)));
     let high = Arc::new(CompiledDag::compile(&high_b.build().unwrap()));
 
     let r1 = Arc::clone(&runner);
@@ -291,38 +286,71 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
         .run_compiled_with(&check, RunOptions::default().with_admission_priority(1))
         .unwrap();
 
-    // Solo job with a higher-priority sibling task must NOT falsely report
-    // `PreemptReason::HigherPriority` against itself.
+    // Solo job with a higher-priority sibling task ACTUALLY sitting in `ready_jobs`
+    // must NOT falsely report `PreemptReason::HigherPriority` against itself.
     let solo_runner = DagRunner::new(2).unwrap();
     let mut solo_b = DagBuilder::new();
     let low_saw_preempt = Arc::new(AtomicBool::new(false));
     let low_started = Arc::new(AtomicBool::new(false));
+    let high_ready = Arc::new(AtomicBool::new(false));
+    let low_checked = Arc::new(AtomicBool::new(false));
     let low_id = solo_b.add("low", {
         let saw = Arc::clone(&low_saw_preempt);
         let st = Arc::clone(&low_started);
+        let hr = Arc::clone(&high_ready);
+        let lc = Arc::clone(&low_checked);
         move |ctx| {
             st.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(15));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !hr.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            // Wait briefly for `high_b` (prio 200) to sit in `ready_jobs` while
+            // worker 1 holds `high_a` (prio 200).
+            std::thread::sleep(Duration::from_millis(10));
             if ctx.preempt_reason().is_some() {
                 saw.store(true, Ordering::Release);
             }
+            lc.store(true, Ordering::Release);
             Ok(output(1u32))
         }
     });
-    let high_id = solo_b.add("high_sib", {
+    let unlock = solo_b.add("unlock", {
         let st = Arc::clone(&low_started);
         move |_| {
-            while !st.load(Ordering::Acquire) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !st.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::yield_now();
             }
-            std::thread::sleep(Duration::from_millis(20));
+            Ok(output(0u32))
+        }
+    });
+    let high_a = solo_b.add_with_deps("high_a", &[unlock], {
+        let hr = Arc::clone(&high_ready);
+        let lc = Arc::clone(&low_checked);
+        move |_| {
+            hr.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !lc.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
             Ok(output(2u32))
         }
     });
+    // `high_b` has prio 200 and no dependency on `high_a`, so it sits directly
+    // in `ready_jobs` (publishing `(tier, 200, solo_job_id)`) while worker 0 is
+    // inside `low` (prio 1) and worker 1 is inside `high_a`.
+    let high_b = solo_b.add_with_deps("high_b", &[unlock], |_| Ok(output(3u32)));
     solo_b.set_priority(low_id, 1);
-    solo_b.set_priority(high_id, 200);
+    solo_b.set_priority(unlock, 1);
+    solo_b.set_priority(high_a, 200);
+    solo_b.set_priority(high_b, 200);
     let solo = CompiledDag::compile(&solo_b.build().unwrap());
     solo_runner.run_compiled(&solo).unwrap();
+    assert!(
+        high_ready.load(Ordering::Acquire),
+        "high_a must have started while low was running"
+    );
     assert!(
         !low_saw_preempt.load(Ordering::Acquire),
         "solo job must not self-preempt on its own higher-priority sibling task"
