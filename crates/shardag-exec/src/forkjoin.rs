@@ -88,9 +88,8 @@ struct Shared {
     /// 本次派发已中止（某个 stage body panic）：所有参与者都跳过剩余 stage，
     /// 只递减 `remaining`。下一次派发开始时清零。
     aborted: Padded<AtomicBool>,
-    /// 该 worker 最近完成的派发 epoch，用来防止「完成当前派发后才死亡的 worker」
-    /// 让 `scan_dead_if_fatal` 误判为已无人执行当前 `job`。
-    done_epoch: Vec<AtomicU64>,
+    /// 该 worker 最近完成的派发 epoch（缓存行填充避免派发结束时伪共享）。
+    done_epoch: Vec<Padded<AtomicU64>>,
     /// 该 worker 的线程已经退出（正常停止或 panic）；`run` 据此拒绝无限等待。
     dead: Vec<AtomicBool>,
     /// 快速哨兵：只有任一 worker 退出后才扫描 `dead[..]`。
@@ -176,7 +175,7 @@ impl ForkJoin {
             remaining: Padded(AtomicUsize::new(0)),
             barrier: Padded(AtomicUsize::new(0)),
             aborted: Padded(AtomicBool::new(false)),
-            done_epoch: (0..parts).map(|_| AtomicU64::new(0)).collect(),
+            done_epoch: (0..parts).map(|_| Padded(AtomicU64::new(0))).collect(),
             dead: (0..parts).map(|_| AtomicBool::new(false)).collect(),
             any_dead: AtomicBool::new(false),
             fault: (0..parts).map(|_| AtomicBool::new(false)).collect(),
@@ -227,6 +226,11 @@ impl ForkJoin {
 
     /// Build a non-owning adapter over a shared compute executor. The caller
     /// owns the worker lifetime; this object must not outlive it.
+    ///
+    /// Unlike an owned [`ForkJoin`], this adapter delegates to
+    /// `ComputeExecutor::run_secondary_staged` (which supports re-entrancy and
+    /// shard auto-chunking), and `alive_workers` / `worker_is_dead` reflect the
+    /// executor's configured part count rather than per-worker exit flags.
     pub fn from_executor(executor: Arc<ComputeExecutor>) -> Self {
         Self {
             shared: None,
@@ -378,7 +382,7 @@ impl ForkJoin {
             shared.run_parts.store(0, Ordering::Release);
             shared.epoch.store(0, Ordering::Release);
             for slot in &shared.done_epoch {
-                slot.store(0, Ordering::Release);
+                slot.0.store(0, Ordering::Release);
             }
             epoch = 1;
         }
@@ -466,7 +470,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn scan_dead_if_fatal(sh: &Shared, parts: usize, epoch: u64) -> Option<usize> {
     let mut first_dead = None;
     for w in 0..parts {
-        if sh.done_epoch[w].load(Ordering::Acquire) == epoch {
+        if sh.done_epoch[w].0.load(Ordering::Acquire) == epoch {
             continue;
         }
         if sh.dead[w].load(Ordering::Acquire) {
@@ -532,15 +536,15 @@ fn park_for_finish(sh: &Shared) -> bool {
 
 #[cold]
 #[inline(never)]
-fn park_worker(sh: &Shared, seen: u64) {
+fn park_worker(sh: &Shared, w: usize, seen: u64) {
     let guard = lock(&sh.sleepers_lock);
     sh.sleepers.fetch_add(1, Ordering::AcqRel);
     fence(Ordering::SeqCst);
-    if sh.epoch.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
-        let _ = sh
-            .cv
-            .wait_timeout(guard, Duration::from_millis(2))
-            .unwrap_or_else(recover_poisoned);
+    if sh.epoch.load(Ordering::Acquire) == seen
+        && !sh.stop.load(Ordering::Acquire)
+        && !sh.fault[w].load(Ordering::Acquire)
+    {
+        drop(sh.cv.wait(guard).unwrap_or_else(recover_poisoned));
     }
     sh.sleepers.fetch_sub(1, Ordering::Release);
 }
@@ -564,6 +568,15 @@ impl Drop for WorkerExit {
     fn drop(&mut self) {
         self.shared.dead[self.worker].store(true, Ordering::Release);
         self.shared.any_dead.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        {
+            let _done = lock(&self.shared.done);
+            self.shared.finish.notify_one();
+        }
+        {
+            let _stage = lock(&self.shared.stage);
+            self.shared.stage_cv.notify_all();
+        }
     }
 }
 
@@ -613,7 +626,7 @@ fn barrier_wait_slow(sh: &Shared, parts: usize, target: usize) -> bool {
         if sh.barrier.load(Ordering::Acquire) >= target {
             return !sh.aborted.load(Ordering::Acquire);
         }
-        if sh.any_dead.load(Ordering::Relaxed) && any_worker_dead(sh, parts) {
+        if sh.any_dead.load(Ordering::Acquire) && any_worker_dead(sh, parts) {
             return false;
         }
         sh.stage_sleepers.fetch_add(1, Ordering::AcqRel);
@@ -698,7 +711,7 @@ fn worker(w: usize, sh: Arc<Shared>) {
                             barrier_release(&sh, parts);
                         }
                     }
-                    sh.done_epoch[w].store(e, Ordering::Release);
+                    sh.done_epoch[w].0.store(e, Ordering::Release);
                     if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                         fence(Ordering::SeqCst);
                         if sh.main_sleeping.load(Ordering::Acquire) {
@@ -718,7 +731,7 @@ fn worker(w: usize, sh: Arc<Shared>) {
             spins += 1;
             std::hint::spin_loop();
         } else {
-            park_worker(&sh, seen);
+            park_worker(&sh, w, seen);
         }
     }
 }

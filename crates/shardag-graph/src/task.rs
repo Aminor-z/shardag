@@ -1098,6 +1098,30 @@ impl OutputLayout {
     pub fn tasks(&self) -> usize {
         self.tasks
     }
+
+    /// Plan plumbing: collect all named output slot indices grouped by producer task.
+    pub fn named_slots_by_producer(&self) -> Vec<Vec<usize>> {
+        let mut by_producer = vec![Vec::new(); self.tasks];
+        for (task_idx, map_opt) in self.named.iter().enumerate() {
+            if let Some(map) = map_opt {
+                by_producer[task_idx].extend(map.values().copied());
+            }
+        }
+        for (id_idx, slot_opt) in self.id_slots.iter().enumerate() {
+            if let Some(OutputSlot::Named(slot)) = slot_opt
+                && let Some(producer) = self.id_producers.get(id_idx).copied().flatten()
+            {
+                by_producer[producer.index()].push(*slot);
+            }
+        }
+        for slots in &mut by_producer {
+            if slots.len() > 1 {
+                slots.sort_unstable();
+                slots.dedup();
+            }
+        }
+        by_producer
+    }
 }
 
 /// Two-tier output storage separating default per-task slots from named slots.

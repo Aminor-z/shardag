@@ -793,8 +793,15 @@ where
         };
 
         let started_at = Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(|| handler(&req)))
-            .unwrap_or_else(|_| Err(TaskError::new("external backend handler panicked")));
+        let expired = req.deadline.is_some_and(|deadline| started_at >= deadline);
+        let outcome = if expired {
+            Err(TaskError::new("external task timed out").with_code("external_timeout"))
+        } else {
+            catch_unwind(AssertUnwindSafe(|| handler(&req))).unwrap_or_else(|_| {
+                Err(TaskError::new("external backend handler panicked")
+                    .with_code("external_handler_panicked"))
+            })
+        };
         let completed_at = Instant::now();
 
         let (was_cancelled, _direct_cancel) = {
@@ -809,13 +816,15 @@ where
         };
 
         if !was_cancelled {
-            sink.complete(ExternalResult {
-                request_id: req.request_id,
-                generation: req.generation,
-                outcome,
-                started_at: Some(started_at),
-                completed_at,
-            });
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                sink.complete(ExternalResult {
+                    request_id: req.request_id,
+                    generation: req.generation,
+                    outcome,
+                    started_at: Some(started_at),
+                    completed_at,
+                });
+            }));
         }
     }
 }
@@ -885,18 +894,22 @@ impl ManualExternalBackend {
     /// Block on a `Condvar` until at least `count` submissions have been
     /// recorded, or until `timeout` elapses. Returns all recorded submissions.
     pub fn wait_for_submissions(&self, count: usize, timeout: Duration) -> Vec<ExternalSubmission> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = lock(&self.state);
         while guard.submitted.len() < count && !guard.shutdown {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(recover_poisoned);
+                guard = next;
+            } else {
+                guard = self.cv.wait(guard).unwrap_or_else(recover_poisoned);
             }
-            let (next, _) = self
-                .cv
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(recover_poisoned);
-            guard = next;
         }
         guard.submitted.clone()
     }
@@ -1080,14 +1093,30 @@ impl<Req, Resp> ExternalQueue<Req, Resp> {
     }
 
     pub fn submit(&self, class: DeviceClass, payload: Req) -> Result<u64, String> {
+        struct TrackGuard<'a> {
+            tracked: &'a Mutex<HashSet<u64>>,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for TrackGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    lock(self.tracked).remove(&self.id);
+                }
+            }
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // Register before handing off to the backend so fast workers completing
         // before `submit` returns are recognized as live requests.
         lock(&self.tracked).insert(id);
-        if let Err(err) = self.backend.submit(PipelinedRequest { id, class, payload }) {
-            lock(&self.tracked).remove(&id);
-            return Err(err);
-        }
+        let mut guard = TrackGuard {
+            tracked: &self.tracked,
+            id,
+            armed: true,
+        };
+        self.backend
+            .submit(PipelinedRequest { id, class, payload })?;
+        guard.armed = false;
         Ok(id)
     }
 

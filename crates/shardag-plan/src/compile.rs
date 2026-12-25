@@ -279,6 +279,7 @@ pub struct CompiledPlan {
     default_retained: Vec<bool>,
     named_consumer_counts: Vec<u32>,
     named_retained: Vec<bool>,
+    producer_named_slots: Vec<Vec<usize>>,
     dep_default: Vec<Vec<TaskId>>,
     dep_named: Vec<Vec<usize>>,
     id_dep_slots: Vec<Vec<OutputSlot>>,
@@ -370,6 +371,11 @@ impl CompiledPlan {
     #[inline]
     pub fn named_retained(&self) -> &[bool] {
         &self.named_retained
+    }
+
+    #[inline]
+    pub fn producer_named_slots(&self) -> &[Vec<usize>] {
+        &self.producer_named_slots
     }
 
     #[inline]
@@ -817,6 +823,7 @@ impl CompiledPlan {
             external_tasks: u32::try_from(external_task_count).unwrap_or(u32::MAX),
         };
 
+        let producer_named_slots = layout.named_slots_by_producer();
         CompiledPlan {
             tasks,
             deps,
@@ -829,6 +836,7 @@ impl CompiledPlan {
             default_retained,
             named_consumer_counts,
             named_retained,
+            producer_named_slots,
             dep_default,
             dep_named,
             id_dep_slots,

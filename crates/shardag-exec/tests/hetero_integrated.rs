@@ -28,13 +28,13 @@ impl Log {
     }
 
     fn contains(&self, entry: &str) -> bool {
-        self.entries.lock().unwrap().iter().any(|e| *e == entry)
+        self.entries.lock().unwrap().contains(&entry)
     }
 
     fn wait_for(&self, entry: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut guard = self.entries.lock().unwrap();
-        while !guard.iter().any(|e| *e == entry) {
+        while !guard.contains(&entry) {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -1282,4 +1282,67 @@ fn direct_call_cancel_resolves_promptly_and_reports_mismatch_on_non_closure_back
         .expect_err("non-closure backend must report mismatch");
     assert_eq!(err.code(), Some("external_payload_mismatch"));
     shardag_exec::ExternalBackend::shutdown(&non_closure);
+}
+
+#[test]
+fn threaded_external_backend_skips_expired_queued_requests() {
+    use shardag_exec::{CompletionSink, ExternalBackend, ExternalSubmission};
+    use shardag_graph::TaskId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_cb = Arc::clone(&ran);
+    let backend = ThreadedExternalBackend::new(1, 4, move |sub| {
+        if sub.request_id == 777_001 {
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(output(1u32))
+        } else {
+            ran_cb.store(true, Ordering::SeqCst);
+            Ok(output(2u32))
+        }
+    })
+    .expect("backend");
+
+    let sink1 = CompletionSink::new(|_| {});
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 777_001,
+                generation: 1,
+                task: TaskId::new(0),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: None,
+            },
+            sink1,
+        )
+        .expect("submit blocker");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink2 = CompletionSink::new(move |res| {
+        let _ = tx.send(res);
+    });
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 777_002,
+                generation: 1,
+                task: TaskId::new(1),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: Some(Instant::now() + Duration::from_millis(10)),
+            },
+            sink2,
+        )
+        .expect("submit expiring");
+
+    let res = rx.recv_timeout(Duration::from_secs(2)).expect("completion");
+    assert_eq!(
+        res.outcome.expect_err("should expire").code(),
+        Some("external_timeout")
+    );
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "expired queued request must not execute"
+    );
+    shardag_exec::ExternalBackend::shutdown(&backend);
 }

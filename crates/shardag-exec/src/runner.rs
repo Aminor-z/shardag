@@ -260,6 +260,14 @@ impl RunOptions {
 #[repr(align(64))]
 struct Padded<T>(T);
 
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 #[inline]
 fn pack_score(tier: u8, prio: u8) -> u32 {
     (1u32 << 16) | ((tier as u32) << 8) | (prio as u32)
@@ -508,28 +516,19 @@ impl AdmissionState {
         true
     }
 
-    fn can_admit_pos(&self, pos: usize, draining: bool, shutdown: bool) -> bool {
+    fn can_admit_claim(&self, claim: &[u64], draining: bool, shutdown: bool) -> bool {
         if shutdown || draining || self.active_jobs >= self.max_concurrent_jobs {
             return false;
         }
-        let claim = &self.pending[pos].claim;
         if !self.claim_fits(claim) {
             return false;
         }
-        if pos == 0 {
+        if self.pending.is_empty() {
             return true;
         }
         if self.capacities.is_empty() {
             return false;
         }
-        // Conservative backfilling with transitive blocking:
-        // - If an earlier waiter is directly blocked on resource `r`, mark `r`
-        //   contested.
-        // - If an earlier waiter requests any already-contested resource, it is
-        //   transitively blocked behind an earlier waiter, so mark all of its
-        //   demands contested too (preventing later jobs from starving it).
-        // - If an earlier waiter is neither directly nor transitively blocked,
-        //   it already fits and gets the next free job slot first (FIFO).
         let mut stack_contested = [false; 16];
         let mut heap_contested = Vec::new();
         let contested: &mut [bool] = if self.capacities.len() <= stack_contested.len() {
@@ -538,37 +537,37 @@ impl AdmissionState {
             heap_contested.resize(self.capacities.len(), false);
             &mut heap_contested
         };
-        for i in 0..pos {
-            let earlier = &self.pending[i];
-            if earlier.claim.is_empty() {
+        for earlier in &self.pending {
+            if !self.step_contested(&earlier.claim, contested) {
                 return false;
-            }
-            let mut blocked = false;
-            for r in 0..self.capacities.len() {
-                let ereq = earlier.claim[r];
-                if ereq > 0
-                    && (contested[r] || self.used[r].saturating_add(ereq) > self.capacities[r])
-                {
-                    blocked = true;
-                    break;
-                }
-            }
-            if !blocked {
-                return false;
-            }
-            // Mark all resources demanded by this blocked waiter contested so
-            // later arrivals cannot starve it across coupled dimensions.
-            for r in 0..self.capacities.len() {
-                if earlier.claim[r] > 0 {
-                    contested[r] = true;
-                }
             }
         }
-        if !claim.is_empty() {
-            for r in 0..self.capacities.len() {
-                if claim[r] > 0 && contested[r] {
-                    return false;
-                }
+        claim
+            .iter()
+            .enumerate()
+            .all(|(r, &req)| req == 0 || !contested[r])
+    }
+
+    #[inline]
+    fn step_contested(&self, earlier_claim: &[u64], contested: &mut [bool]) -> bool {
+        if earlier_claim.is_empty() {
+            return false;
+        }
+        let mut blocked = false;
+        for r in 0..self.capacities.len() {
+            let ereq = earlier_claim[r];
+            if ereq > 0 && (contested[r] || self.used[r].saturating_add(ereq) > self.capacities[r])
+            {
+                blocked = true;
+                break;
+            }
+        }
+        if !blocked {
+            return false;
+        }
+        for r in 0..self.capacities.len() {
+            if earlier_claim[r] > 0 {
+                contested[r] = true;
             }
         }
         true
@@ -609,7 +608,7 @@ struct PoolIndex {
     slots: Vec<Option<SlotEntry>>,
     free_slots: Vec<usize>,
     ready_jobs: BTreeSet<PoolKey>,
-    deadlines: BinaryHeap<Reverse<(Instant, usize, u64)>>,
+    deadlines: BTreeSet<(Instant, usize, u64)>,
     total_leases: usize,
     pool_waiters: usize,
     exclusive_trace_owner: Option<u64>,
@@ -631,7 +630,7 @@ impl PoolIndex {
             slots,
             free_slots,
             ready_jobs: BTreeSet::new(),
-            deadlines: BinaryHeap::new(),
+            deadlines: BTreeSet::new(),
             total_leases: 0,
             pool_waiters: 0,
             exclusive_trace_owner: None,
@@ -662,19 +661,39 @@ impl PoolIndex {
     }
 
     fn admit_next_waiters(&mut self) -> bool {
+        if self.shutdown
+            || self.is_draining()
+            || self.admission.active_jobs >= self.admission.max_concurrent_jobs
+            || self.admission.pending.is_empty()
+        {
+            return false;
+        }
+        let dim = self.admission.capacities.len();
+        let mut stack_contested = [false; 16];
+        let mut heap_contested = Vec::new();
+        let contested: &mut [bool] = if dim <= stack_contested.len() {
+            &mut stack_contested[..dim]
+        } else {
+            heap_contested.resize(dim, false);
+            &mut heap_contested
+        };
         let mut granted_any = false;
         let mut pos = 0;
+        let mut fifo_blocked = false;
         while pos < self.admission.pending.len() {
-            if self.shutdown || self.is_draining() {
-                break;
-            }
             if self.admission.active_jobs >= self.admission.max_concurrent_jobs {
                 break;
             }
-            if self
+            let fits_now = self
                 .admission
-                .can_admit_pos(pos, self.is_draining(), self.shutdown)
-            {
+                .claim_fits(&self.admission.pending[pos].claim);
+            let conflicts_contested = !self.admission.pending[pos].claim.is_empty()
+                && self.admission.pending[pos]
+                    .claim
+                    .iter()
+                    .enumerate()
+                    .any(|(r, &req)| req > 0 && contested[r]);
+            if !fifo_blocked && fits_now && !conflicts_contested {
                 let waiter = self
                     .admission
                     .pending
@@ -683,9 +702,24 @@ impl PoolIndex {
                 let (slot, job_id) = self.alloc_slot(waiter.claim);
                 self.admission.granted.insert(waiter.id, (slot, job_id));
                 granted_any = true;
-            } else {
-                pos += 1;
+                continue;
             }
+            if dim == 0 {
+                break;
+            }
+            if !self
+                .admission
+                .step_contested(&self.admission.pending[pos].claim, contested)
+            {
+                // An earlier waiter already fits and is not contested; it must
+                // wait for a free job slot ahead of everyone behind it.
+                fifo_blocked = true;
+                if fits_now {
+                    // Nothing behind it can legally bypass an unblocked waiter.
+                    break;
+                }
+            }
+            pos += 1;
         }
         granted_any
     }
@@ -710,11 +744,11 @@ impl PoolIndex {
     }
 
     fn peek_live_deadline(&mut self) -> Option<Instant> {
-        while let Some(&Reverse((dl, slot_idx, job_id))) = self.deadlines.peek() {
+        while let Some(&(dl, slot_idx, job_id)) = self.deadlines.first() {
             if self.is_live_deadline(dl, slot_idx, job_id) {
                 return Some(dl);
             }
-            self.deadlines.pop();
+            self.deadlines.pop_first();
         }
         None
     }
@@ -742,6 +776,9 @@ impl PoolIndex {
                 if let Some(key) = slot.ready_key {
                     self.ready_jobs.remove(&key);
                     self.sync_top_score(&shared.top_score);
+                }
+                if let Some(dl) = slot.published_dl {
+                    self.deadlines.remove(&(dl, slot_idx, slot.job_id));
                 }
                 (slot.job_id, slot.claim)
             }
@@ -789,15 +826,15 @@ struct PoolShared {
     /// Fixed monotonic reference for packing `earliest_deadline_ns`.
     pool_epoch: Instant,
     /// Packed `(1 << 16) | (tier << 8) | prio` for `ready_jobs.first()`, or `0` if empty.
-    top_score: AtomicU32,
+    top_score: Padded<AtomicU32>,
     /// Earliest live external deadline relative to `pool_epoch`, or `u64::MAX`.
-    earliest_deadline_ns: AtomicU64,
+    earliest_deadline_ns: Padded<AtomicU64>,
     /// Mirror of `index.pool_waiters` for fast lock-free checks.
     pool_waiters: Padded<AtomicUsize>,
     /// Fast flag avoiding `compute.read()` when no compute executor is attached.
-    has_compute: AtomicBool,
+    has_compute: Padded<AtomicBool>,
     /// Mirror of `index.drain_count > 0` for fast checks inside `work_job`.
-    draining: AtomicBool,
+    draining: Padded<AtomicBool>,
     /// Unified CPU plane: optional lane-only [`ComputeExecutor`] whose shards
     /// are executed by idle DAG workers.
     compute: RwLock<Option<Arc<ComputeExecutor>>>,
@@ -807,13 +844,13 @@ struct PoolShared {
     /// weak `CompiledPlan` identity.
     hints: Mutex<PriorityHintCache>,
     /// Non-zero monotonic epoch while exactly one `Profiled` job owns pool tracing.
-    trace_epoch: AtomicU64,
+    trace_epoch: Padded<AtomicU64>,
     /// Isolated per-epoch pool-level trace buffers (never reused across jobs).
     exclusive_trace: RwLock<Option<Arc<ExclusivePoolTrace>>>,
     /// Number of live worker threads (decremented on exit or unwind).
     live: Padded<AtomicUsize>,
     /// Set on `DagRunner::drop`; stops all workers and cancels all live jobs.
-    pool_cancel: AtomicBool,
+    pool_cancel: Padded<AtomicBool>,
     /// Set while a compute dispatch is waiting for helpers.
     preempt: Arc<AtomicBool>,
     /// Fault injection flag for liveness tests.
@@ -938,6 +975,7 @@ impl Job {
             _ => Arc::clone(plan.priorities_arc()),
         };
 
+        let scratch_reused = scratch.is_some();
         let (
             mut indegree,
             mut ready,
@@ -1012,10 +1050,14 @@ impl Job {
         state.clear();
         state.resize(n, TaskState::Pending);
 
-        for slot in &mut continuations {
-            *slot = None;
+        if !scratch_reused {
+            for slot in &mut continuations {
+                *slot = None;
+            }
+            continuations.resize_with(n, || None);
+        } else if continuations.len() < n {
+            continuations.resize_with(n, || None);
         }
-        continuations.resize_with(n, || None);
 
         in_flight_external.clear();
         in_flight_by_id.clear();
@@ -1293,6 +1335,16 @@ fn peek_earliest_deadline_slow(rt: &mut Runtime) -> Option<Instant> {
     rt.external_deadlines.pop();
     while let Some(&Reverse((dl, req_id))) = rt.external_deadlines.peek() {
         if is_live_deadline(rt, req_id, dl) {
+            if rt.external_deadlines.len() > rt.awaiting_external.saturating_mul(2).max(16) {
+                let mut old = std::mem::take(&mut rt.external_deadlines);
+                let mut live = BinaryHeap::with_capacity(rt.awaiting_external);
+                for item in old.drain() {
+                    if is_live_deadline(rt, item.0.1, item.0.0) {
+                        live.push(item);
+                    }
+                }
+                rt.external_deadlines = live;
+            }
             return Some(dl);
         }
         rt.external_deadlines.pop();
@@ -1349,18 +1401,18 @@ impl DagRunner {
             admission_cv: Condvar::new(),
             leases_cv: Condvar::new(),
             pool_epoch: Instant::now(),
-            top_score: AtomicU32::new(0),
-            earliest_deadline_ns: AtomicU64::new(NO_DEADLINE_NS),
+            top_score: Padded(AtomicU32::new(0)),
+            earliest_deadline_ns: Padded(AtomicU64::new(NO_DEADLINE_NS)),
             pool_waiters: Padded(AtomicUsize::new(0)),
-            has_compute: AtomicBool::new(false),
-            draining: AtomicBool::new(false),
+            has_compute: Padded(AtomicBool::new(false)),
+            draining: Padded(AtomicBool::new(false)),
             compute: RwLock::new(None),
             external_router: RwLock::new(None),
             hints: Mutex::new(PriorityHintCache::new(MAX_HINT_ENTRIES)),
-            trace_epoch: AtomicU64::new(0),
+            trace_epoch: Padded(AtomicU64::new(0)),
             exclusive_trace: RwLock::new(None),
             live: Padded(AtomicUsize::new(workers)),
-            pool_cancel: AtomicBool::new(false),
+            pool_cancel: Padded(AtomicBool::new(false)),
             preempt: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-hooks"))]
             fault: AtomicBool::new(false),
@@ -1382,6 +1434,7 @@ impl DagRunner {
             {
                 Ok(handle) => handles.push(handle),
                 Err(err) => {
+                    shared.pool_cancel.store(true, Ordering::Release);
                     {
                         let mut index = lock(&shared.index);
                         index.shutdown = true;
@@ -1469,7 +1522,8 @@ impl DagRunner {
     /// targets. On drop (or re-attach), this runner's registrations are removed
     /// automatically.
     pub fn attach_compute_executor(&self, executor: Arc<ComputeExecutor>) {
-        *lock(&self.compute_attachment) = None;
+        let mut attachment = lock(&self.compute_attachment);
+        *attachment = None;
         *self.shared.compute.write().unwrap_or_else(recover_poisoned) = Some(Arc::clone(&executor));
         self.shared.has_compute.store(true, Ordering::Release);
         let weak_shared = Arc::downgrade(&self.shared);
@@ -1477,16 +1531,13 @@ impl DagRunner {
             let Some(shared) = weak_shared.upgrade() else {
                 return;
             };
-            let notify_pool = {
-                let index = lock(&shared.index);
-                index.pool_waiters > 0
-            };
-            if notify_pool {
+            if shared.pool_waiters.load(Ordering::SeqCst) > 0 {
+                let _index = lock(&shared.index);
                 shared.cv.notify_all();
             }
         }));
         let preempt_id = executor.register_preempt_target(Arc::clone(&self.shared.preempt));
-        *lock(&self.compute_attachment) = Some(ComputeAttachment {
+        *attachment = Some(ComputeAttachment {
             executor,
             wake_hook_id,
             preempt_id,
@@ -1825,16 +1876,20 @@ impl DagRunner {
 
         let aborted = lock(&job.state).aborted;
         if !aborted {
-            if let Err(error) = self.wait_job_leases(job.slot, job.job_id, deadline, wait_timeout) {
-                self.mark_slot_retiring(job.slot, job.job_id);
-                slot_guard.active = false;
-                return Err(error);
+            match self.wait_job_leases_and_release(job.slot, job.job_id, deadline, wait_timeout) {
+                Ok(()) => slot_guard.active = false,
+                Err(error) => {
+                    self.mark_slot_retiring(job.slot, job.job_id);
+                    slot_guard.active = false;
+                    return Err(error);
+                }
             }
+        } else {
+            // Explicitly release caller ownership (if `active_leases == 0`, slot and
+            // admission resources are reclaimed immediately; otherwise they stay
+            // reserved until the last lingering worker/callback drops its lease).
+            slot_guard.release();
         }
-        // Explicitly release caller ownership (if `active_leases == 0`, slot and
-        // admission resources are reclaimed immediately; otherwise they stay
-        // reserved until the last lingering worker/callback drops its lease).
-        slot_guard.release();
 
         let (result, reclaimed) = match self.mode {
             DagRunnerMode::Fast => collect_report::<false>(&job, !aborted),
@@ -1857,60 +1912,21 @@ impl DagRunner {
         wait_timeout: Duration,
         require_workers: bool,
     ) -> Result<SlotReservation, RunError> {
-        let claim = {
-            let index = lock(&self.shared.index);
-            if index.shutdown {
-                return Err(RunError::Poisoned);
-            }
-            index.admission.validate_and_build_claim(demand)?
-        };
         if require_workers && self.live_workers() == 0 {
             return Err(RunError::WorkerDied { live: 0 });
         }
-
         let mut index = lock(&self.shared.index);
         if index.shutdown {
             return Err(RunError::Poisoned);
         }
-        let can_try_now = !index.is_draining()
-            && index.admission.active_jobs < index.admission.max_concurrent_jobs
-            && index.admission.claim_fits(&claim);
-        if can_try_now {
-            if index.admission.pending.is_empty() {
-                let (slot, job_id) = index.alloc_slot(claim);
-                return Ok(SlotReservation { slot, job_id });
-            }
-            // Non-empty pending queue: reuse the exact conservative backfill
-            // check before bypassing earlier waiters.
-            let id = index.admission.next_waiter_id;
-            index.admission.next_waiter_id = id.wrapping_add(1).max(1);
-            let pos = index.admission.pending.len();
-            index
-                .admission
-                .pending
-                .push_back(PendingWaiter { id, claim });
-            if index
-                .admission
-                .can_admit_pos(pos, index.is_draining(), index.shutdown)
-            {
-                let waiter = index
-                    .admission
-                    .pending
-                    .remove(pos)
-                    .expect("pos within bounds");
-                let (slot, job_id) = index.alloc_slot(waiter.claim);
-                return Ok(SlotReservation { slot, job_id });
-            }
-            // Could not bypass earlier waiters; either reject if queue is full
-            // or stay queued as this newly pushed waiter.
-            if index.admission.pending.len() > index.admission.max_pending_jobs {
-                index.admission.pending.pop_back();
-                let active_workers = index.total_leases.max(index.admission.active_jobs);
-                return Err(RunError::Busy { active_workers });
-            }
-            return self.wait_for_grant(index, id, deadline, wait_timeout, require_workers);
+        let claim = index.admission.validate_and_build_claim(demand)?;
+        if index
+            .admission
+            .can_admit_claim(&claim, index.is_draining(), index.shutdown)
+        {
+            let (slot, job_id) = index.alloc_slot(claim);
+            return Ok(SlotReservation { slot, job_id });
         }
-
         if index.admission.pending.len() >= index.admission.max_pending_jobs {
             let active_workers = index.total_leases.max(index.admission.active_jobs);
             return Err(RunError::Busy { active_workers });
@@ -1967,28 +1983,20 @@ impl DagRunner {
             let slice = if let Some(deadline) = deadline {
                 let now = Instant::now();
                 if now >= deadline {
-                    let (wake_adm, wake_leases) = if let Some(pos) = index
+                    let wake_adm = if let Some(pos) = index
                         .admission
                         .pending
                         .iter()
                         .position(|w| w.id == waiter_id)
                     {
                         index.admission.pending.remove(pos);
-                        let granted = index.admit_next_waiters();
-                        (granted, false)
-                    } else if let Some((slot, _job_id)) = index.admission.granted.remove(&waiter_id)
-                    {
-                        let (granted, wake_leases, _) = index.free_slot(slot, &self.shared);
-                        (granted, wake_leases)
+                        index.admit_next_waiters()
                     } else {
-                        (false, false)
+                        false
                     };
                     drop(index);
                     if wake_adm {
                         self.shared.admission_cv.notify_all();
-                    }
-                    if wake_leases {
-                        self.shared.leases_cv.notify_all();
                     }
                     return Err(RunError::TimedOut {
                         waited: wait_timeout,
@@ -2014,12 +2022,9 @@ impl DagRunner {
         max_ready_width: usize,
         has_external: bool,
     ) -> bool {
-        let top_prio = {
-            let rt = lock(&job.state);
-            highest_ready(&rt).map(|p| p as u8)
-        };
         let (wakes, pool_waiters) = {
             let mut rt = lock(&job.state);
+            let top_prio = highest_ready(&rt).map(|p| p as u8);
             let mut index = lock(&self.shared.index);
             if index.shutdown {
                 return false;
@@ -2096,21 +2101,24 @@ impl DagRunner {
     fn mark_slot_retiring(&self, slot_idx: usize, job_id: u64) {
         let (wake_adm, wake_leases) = {
             let mut index = lock(&self.shared.index);
-            let (removed_key, free_now) = if let Some(SlotEntry::Active(slot)) =
+            let (removed_key, removed_dl, free_now) = if let Some(SlotEntry::Active(slot)) =
                 index.slots.get_mut(slot_idx).and_then(Option::as_mut)
                 && slot.job_id == job_id
             {
                 slot.retiring = true;
                 slot.sealed = true;
                 let key = slot.ready_key.take();
-                slot.published_dl = None;
-                (key, slot.active_leases == 0)
+                let dl = slot.published_dl.take();
+                (key, dl, slot.active_leases == 0)
             } else {
-                (None, false)
+                (None, None, false)
             };
             if let Some(key) = removed_key {
                 index.ready_jobs.remove(&key);
                 index.sync_top_score(&self.shared.top_score);
+            }
+            if let Some(dl) = removed_dl {
+                index.deadlines.remove(&(dl, slot_idx, job_id));
             }
             let _ = index
                 .sync_earliest_deadline(self.shared.pool_epoch, &self.shared.earliest_deadline_ns);
@@ -2135,7 +2143,7 @@ impl DagRunner {
         cancel_in_flight_external(job);
     }
 
-    fn wait_job_leases(
+    fn wait_job_leases_and_release(
         &self,
         slot_idx: usize,
         job_id: u64,
@@ -2149,6 +2157,34 @@ impl DagRunner {
                 _ => 0,
             };
             if active == 0 {
+                let free_now = match index.slots.get_mut(slot_idx).and_then(Option::as_mut) {
+                    Some(SlotEntry::Reserved {
+                        job_id: existing,
+                        caller_done,
+                        ..
+                    }) if *existing == job_id => {
+                        *caller_done = true;
+                        true
+                    }
+                    Some(SlotEntry::Active(slot)) if slot.job_id == job_id => {
+                        slot.caller_done = true;
+                        true
+                    }
+                    _ => false,
+                };
+                let (wake_adm, wake_leases) = if free_now {
+                    let (g, l, _) = index.free_slot(slot_idx, &self.shared);
+                    (g, l)
+                } else {
+                    (false, false)
+                };
+                drop(index);
+                if wake_adm {
+                    self.shared.admission_cv.notify_all();
+                }
+                if wake_leases {
+                    self.shared.leases_cv.notify_all();
+                }
                 return Ok(());
             }
             let slice = if let Some(deadline) = deadline {
@@ -2373,7 +2409,11 @@ impl Drop for DagRunner {
             index.drain_count = index.drain_count.saturating_add(1);
             self.shared.draining.store(true, Ordering::Release);
             index.ready_jobs.clear();
+            index.deadlines.clear();
             index.sync_top_score(&self.shared.top_score);
+            self.shared
+                .earliest_deadline_ns
+                .store(NO_DEADLINE_NS, Ordering::Release);
             index
                 .slots
                 .iter_mut()
@@ -2594,15 +2634,18 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
         if rt.state[id.index()] != TaskState::Pending {
             continue;
         }
-        if job.plan.deps()[id.index()]
+        if let Some(failed_dep) = job.plan.deps()[id.index()]
             .iter()
-            .any(|dep| rt.state[dep.index()] != TaskState::Done)
+            .copied()
+            .find(|dep| rt.state[dep.index()] != TaskState::Done)
         {
             rt.state[id.index()] = TaskState::Skipped;
-            rt.skipped.push(SkippedTask {
-                id,
-                reason: SkipReason::Pruned { task: id },
-            });
+            let reason = if rt.state[failed_dep.index()] == TaskState::Failed {
+                SkipReason::Failed { task: failed_dep }
+            } else {
+                SkipReason::Pruned { task: failed_dep }
+            };
+            rt.skipped.push(SkippedTask { id, reason });
             release_defaults.clear();
             release_named.clear();
             collect_consumed_releases_append(
@@ -2820,7 +2863,14 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 }
             });
             drop(rt);
-            let result = match router.submit(submission, sink) {
+            let submit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                router.submit(submission, sink)
+            }))
+            .unwrap_or_else(|_| {
+                Err(TaskError::new("external backend submit panicked")
+                    .with_code("external_submit_panicked"))
+            });
+            let result = match submit_res {
                 Ok(()) => {
                     let mut guard = lock(&slot.0);
                     loop {
@@ -2915,6 +2965,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 }
             };
             rt = lock(&job.state);
+            let succeeded = write_res.as_ref().is_some_and(Result::is_ok);
             push_external_span::<PROFILED>(
                 job,
                 &mut rt,
@@ -2925,7 +2976,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                 result.started_at,
                 result.completed_at,
                 woken_at,
-                true,
+                succeeded,
             );
             collect_consumed_releases(
                 &job.plan,
@@ -3199,7 +3250,7 @@ fn compute_critical_path(plan: &CompiledPlan, timings: &[TaskTiming]) -> Vec<Tas
                 chosen = Some(dep);
             }
         }
-        finish[id.index()] = dep_end + durations[id.index()];
+        finish[id.index()] = dep_end.saturating_add(durations[id.index()]);
         previous[id.index()] = chosen;
     }
 
@@ -3401,6 +3452,9 @@ fn acquire_job_lease<'a>(
 }
 
 fn poll_expired_deadlines<const PROFILED: bool>(shared: &Arc<PoolShared>) {
+    if shared.draining.load(Ordering::Acquire) {
+        return;
+    }
     let earliest_ns = shared.earliest_deadline_ns.load(Ordering::Acquire);
     if earliest_ns == NO_DEADLINE_NS {
         return;
@@ -3411,12 +3465,15 @@ fn poll_expired_deadlines<const PROFILED: bool>(shared: &Arc<PoolShared>) {
     }
     let expired: Vec<LeasedJob<'_>> = {
         let mut index = lock(&shared.index);
+        if index.is_draining() {
+            return;
+        }
         let mut leased = Vec::new();
-        while let Some(&Reverse((dl, slot_idx, job_id))) = index.deadlines.peek() {
+        while let Some(&(dl, slot_idx, job_id)) = index.deadlines.first() {
             if now < dl {
                 break;
             }
-            index.deadlines.pop();
+            index.deadlines.pop_first();
             if !index.is_live_deadline(dl, slot_idx, job_id) {
                 continue;
             }
@@ -3509,7 +3566,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                     continue;
                 }
                 if status == HelpOutcome::Busy {
-                    if lock(&shared.index).shutdown || shared.pool_cancel.load(Ordering::Acquire) {
+                    if shared.pool_cancel.load(Ordering::Acquire) {
                         return;
                     }
                     std::hint::spin_loop();
@@ -3522,6 +3579,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
         };
 
         let leased = {
+            let pre_lease_ts = if PROFILED { Some(Instant::now()) } else { None };
             let mut index = lock(&shared.index);
             if index.shutdown || shared.pool_cancel.load(Ordering::Acquire) {
                 return;
@@ -3552,7 +3610,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                         } else {
                             let lease_started = if PROFILED && slot.job.options.collect_worker_trace
                             {
-                                Some(Instant::now())
+                                pre_lease_ts
                             } else {
                                 None
                             };
@@ -4019,20 +4077,26 @@ fn sync_job_in_pool(
     }
 
     let mut index = lock(&shared.index);
-    let (slot_tier, mut slot_ready_seq, old_key, inactive) =
+    let (slot_tier, mut slot_ready_seq, old_key, old_dl, inactive) =
         match index.slots.get_mut(job.slot).and_then(Option::as_mut) {
             Some(SlotEntry::Active(slot)) if slot.job_id == job.job_id => {
                 if finishing {
                     let old_key = slot.ready_key.take();
-                    slot.published_dl = None;
+                    let old_dl = slot.published_dl.take();
                     slot.sealed = true;
-                    (slot.tier, slot.ready_seq, old_key, 1u8)
+                    (slot.tier, slot.ready_seq, old_key, old_dl, 1u8)
                 } else if slot.sealed || slot.retiring {
                     let old_key = slot.ready_key.take();
-                    slot.published_dl = None;
-                    (slot.tier, slot.ready_seq, old_key, 2u8)
+                    let old_dl = slot.published_dl.take();
+                    (slot.tier, slot.ready_seq, old_key, old_dl, 2u8)
                 } else {
-                    (slot.tier, slot.ready_seq, slot.ready_key, 0u8)
+                    (
+                        slot.tier,
+                        slot.ready_seq,
+                        slot.ready_key,
+                        slot.published_dl,
+                        0u8,
+                    )
                 }
             }
             _ => {
@@ -4045,6 +4109,9 @@ fn sync_job_in_pool(
     if inactive != 0 {
         if let Some(key) = old_key {
             index.ready_jobs.remove(&key);
+        }
+        if let Some(dl) = old_dl {
+            index.deadlines.remove(&(dl, job.slot, job.job_id));
         }
         rt.published_top = None;
         rt.published_dl = None;
@@ -4079,13 +4146,16 @@ fn sync_job_in_pool(
     let mut wake_all_deadline = false;
     if dl_changed {
         let prev_pool_dl = index.peek_live_deadline();
+        if let Some(dl) = old_dl {
+            index.deadlines.remove(&(dl, job.slot, job.job_id));
+        }
         if let Some(SlotEntry::Active(slot)) =
             index.slots.get_mut(job.slot).and_then(Option::as_mut)
         {
             slot.published_dl = new_dl;
         }
         if let Some(dl) = new_dl {
-            index.deadlines.push(Reverse((dl, job.slot, job.job_id)));
+            index.deadlines.insert((dl, job.slot, job.job_id));
             if prev_pool_dl.is_none_or(|prev| dl < prev) {
                 wake_all_deadline = true;
             }
@@ -4346,6 +4416,7 @@ fn complete_external_request<const PROFILED: bool>(
         let mut rt = lock(&job.state);
         rt.running = rt.running.saturating_sub(1);
         let id = entry.task;
+        let succeeded = write_res.as_ref().is_some_and(Result::is_ok);
         push_external_span::<PROFILED>(
             job,
             &mut rt,
@@ -4356,7 +4427,7 @@ fn complete_external_request<const PROFILED: bool>(
             started_at,
             completed_at,
             woken_at,
-            true,
+            succeeded,
         );
         let unblocked = release_resources(&job.plan, &mut rt, id);
         collect_consumed_releases(
@@ -4716,7 +4787,14 @@ fn submit_external_task<const PROFILED: bool>(
         deadline,
     };
 
-    match router.submit(submission, sink) {
+    let submit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        router.submit(submission, sink)
+    }))
+    .unwrap_or_else(|_| {
+        Err(TaskError::new("external backend submit panicked")
+            .with_code("external_submit_panicked"))
+    });
+    match submit_res {
         Ok(()) => {
             let send_late_cancel = {
                 let mut rt = lock(&job.state);
@@ -4798,9 +4876,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         if shared.pool_cancel.load(Ordering::Acquire) || shared.draining.load(Ordering::Acquire) {
             return false;
         }
-        if has_external {
-            poll_expired_deadlines::<PROFILED>(shared);
-        }
+        poll_expired_deadlines::<PROFILED>(shared);
         if let Some(compute) = job.compute.as_deref()
             && compute.has_active_dispatch()
             && !job.cancel.load(Ordering::Acquire)
@@ -4860,6 +4936,27 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     None
                 };
                 let taken = take_ready(&job.plan, &mut rt, job.options.order_shim, has_skip);
+                if taken.is_none() {
+                    flusher.record::<PROFILED>(WorkerPhase::ReadyScan, ready_started);
+                    if rt.running == 0 && (!has_external || rt.awaiting_external == 0) {
+                        let actions = finalize_job_locked(job, shared, has_external, &mut rt, 0, 0);
+                        drop(rt);
+                        let finish = actions.finish;
+                        execute_finalize_actions(
+                            job,
+                            shared,
+                            actions,
+                            &release_defaults,
+                            &release_named,
+                            &mut garbage,
+                        );
+                        return finish;
+                    }
+                    let (wakes, _) = sync_job_in_pool(job, shared, &mut rt, 0, 0, false);
+                    drop(rt);
+                    fire_pool_wakes(&shared.cv, wakes);
+                    return false;
+                }
                 let (wakes, _) = sync_job_in_pool(job, shared, &mut rt, 0, 1, false);
                 match taken {
                     Some(TakeResult::Ready(id)) => {
@@ -5064,27 +5161,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                             }
                         }
                     }
-                    None => {
-                        flusher.record::<PROFILED>(WorkerPhase::ReadyScan, ready_started);
-                        if rt.running == 0 && (!has_external || rt.awaiting_external == 0) {
-                            let actions =
-                                finalize_job_locked(job, shared, has_external, &mut rt, 0, 0);
-                            drop(rt);
-                            let finish = actions.finish;
-                            execute_finalize_actions(
-                                job,
-                                shared,
-                                actions,
-                                &release_defaults,
-                                &release_named,
-                                &mut garbage,
-                            );
-                            return finish;
-                        }
-                        drop(rt);
-                        fire_pool_wakes(&shared.cv, wakes);
-                        return false;
-                    }
+                    None => unreachable!("handled above"),
                 }
             } else {
                 // `rt.aborted && rt.running > 0`: let other jobs use this worker.
@@ -5210,11 +5287,22 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 }
             }
             DoneOutcome::Yield(continuation) => {
-                rt.continuations[id.index()] = Some(continuation);
-                rt.state[id.index()] = TaskState::Pending;
                 let unblocked = release_resources(&job.plan, &mut rt, id);
-                push_ready(&mut rt, id);
-                unblocked + 1
+                if rt.aborted {
+                    collect_consumed_releases(
+                        &job.plan,
+                        &mut rt,
+                        id,
+                        &mut release_defaults,
+                        &mut release_named,
+                    );
+                    unblocked
+                } else {
+                    rt.continuations[id.index()] = Some(continuation);
+                    rt.state[id.index()] = TaskState::Pending;
+                    push_ready(&mut rt, id);
+                    unblocked + 1
+                }
             }
             DoneOutcome::Prune(reason) => {
                 let unblocked = release_resources(&job.plan, &mut rt, id);
@@ -5667,26 +5755,12 @@ fn release_orphan_produced_outputs(
     {
         release_defaults.push(id);
     }
-    let layout = plan.layout();
-    for name in &plan.declared_outputs()[idx] {
-        if let Some(OutputSlot::Named(slot)) = layout.slot(id, name)
-            && plan.named_consumer_counts()[slot] > 0
+    for &slot in &plan.producer_named_slots()[idx] {
+        if plan.named_consumer_counts()[slot] > 0
             && rt.named_consumer_counts[slot] == 0
             && !plan.named_retained()[slot]
         {
             release_named.push(slot);
-        }
-    }
-    for &output_id in &plan.id_output_ids()[idx] {
-        match layout.slot_for_id(output_id) {
-            Some(OutputSlot::Named(slot))
-                if plan.named_consumer_counts()[slot] > 0
-                    && rt.named_consumer_counts[slot] == 0
-                    && !plan.named_retained()[slot] =>
-            {
-                release_named.push(slot);
-            }
-            _ => {}
         }
     }
 }
@@ -5744,20 +5818,8 @@ fn wake_one_blocked(plan: &CompiledPlan, rt: &mut Runtime, resource: ResourceId)
 }
 
 fn wake_free_resources(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
-    wake_free_resources_except(plan, rt, id, None)
-}
-
-fn wake_free_resources_except(
-    plan: &CompiledPlan,
-    rt: &mut Runtime,
-    id: TaskId,
-    except: Option<ResourceId>,
-) -> usize {
     let mut unblocked = 0;
     for &resource in &plan.resource_use()[id.index()] {
-        if Some(resource) == except {
-            continue;
-        }
         if rt.resource_owner[resource.index()].is_none() {
             unblocked += wake_one_blocked(plan, rt, resource);
         }

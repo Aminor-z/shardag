@@ -329,12 +329,16 @@ impl RunReport {
         let value = value
             .downcast::<T>()
             .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
-        Arc::try_unwrap(value).map_err(|_| {
-            TaskError::new(format!(
-                "{} still has other readers, cannot take ownership",
-                label()
-            ))
-        })
+        match Arc::try_unwrap(value) {
+            Ok(unwrapped) => Ok(unwrapped),
+            Err(arc) => {
+                self.outputs.set(slot, arc);
+                Err(TaskError::new(format!(
+                    "{} still has other readers, cannot take ownership",
+                    label()
+                )))
+            }
+        }
     }
 
     fn take_slot<T: Any + Send + Sync + Clone>(&mut self, slot: OutputSlot) -> Option<T> {

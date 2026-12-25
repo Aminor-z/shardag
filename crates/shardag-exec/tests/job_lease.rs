@@ -1,5 +1,7 @@
-//! Job lease regression tests: before `run_compiled*` returns, every worker
-//! must have dropped its `Arc<Job>` (and thus `RunOptions.env`).
+//! Job lease regression tests: before a non-aborted `run_compiled*` returns
+//! `Ok`, every worker must have dropped its `Arc<Job>` (and thus `RunOptions.env`).
+//! On aborted or timed-out runs, the caller returns promptly while lingering
+//! workers retain their admission slot until their lease drops.
 
 #![cfg(feature = "test-hooks")]
 

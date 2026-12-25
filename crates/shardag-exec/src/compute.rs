@@ -34,7 +34,6 @@ const POOL_MAX_SHARDS: usize = 16 * 1024;
 /// Maximum stages in one dispatch (fork/join phase barriers).
 const POOL_MAX_STAGES: usize = 16;
 const LANES: usize = 2;
-const POOL_PARK_SLICE: Duration = Duration::from_millis(1);
 /// caller 在 park 之前的自旋预算：短派发的 stage 屏障靠这段自旋立即翻转。
 const CALLER_SPIN: u32 = 4_000;
 /// caller 长时间等待完成时的轮询粒度。
@@ -306,14 +305,38 @@ pub enum HelpOutcome {
     Idle,
 }
 
-#[derive(Default)]
+type WakeHookFn = Arc<dyn Fn() + Send + Sync>;
+
 struct WakeHooksState {
     next_id: u64,
     /// Manual single-hook slot used by [`ComputeExecutor::set_wake_hook`]
     /// (last call replaces previous manual hook).
-    single: Option<Arc<dyn Fn() + Send + Sync>>,
+    single: Option<WakeHookFn>,
     /// Multi-runner registered hooks; all attached runners are notified.
-    registered: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+    registered: Vec<(u64, WakeHookFn)>,
+    /// Snapshot rebuilt only on register/unregister so wakes allocate nothing.
+    registered_snapshot: Arc<[WakeHookFn]>,
+}
+
+impl Default for WakeHooksState {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            single: None,
+            registered: Vec::new(),
+            registered_snapshot: Arc::from([]),
+        }
+    }
+}
+
+impl WakeHooksState {
+    fn rebuild_snapshot(&mut self) {
+        self.registered_snapshot = self
+            .registered
+            .iter()
+            .map(|(_, hook)| Arc::clone(hook))
+            .collect();
+    }
 }
 
 #[derive(Default)]
@@ -445,24 +468,14 @@ fn wake_external_shared(shared: &PoolShared) {
     if shared.has_wake_hook.load(Ordering::Acquire) {
         let (single, registered) = {
             let state = pool_lock(&shared.wake_hooks);
-            let single = state.single.clone();
-            let registered = if state.registered.is_empty() {
-                Vec::new()
-            } else {
-                state
-                    .registered
-                    .iter()
-                    .map(|(_, hook)| Arc::clone(hook))
-                    .collect()
-            };
-            (single, registered)
+            (state.single.clone(), Arc::clone(&state.registered_snapshot))
         };
         let mut called = false;
         if let Some(hook) = single {
             called = true;
             hook();
         }
-        for hook in registered {
+        for hook in registered.iter() {
             called = true;
             hook();
         }
@@ -714,7 +727,11 @@ impl ComputeExecutor {
         let shared = Arc::new(PoolShared {
             parts,
             lanes: (0..LANES).map(|_| Lane::new()).collect(),
-            dead: (0..parts).map(|_| AtomicBool::new(false)).collect(),
+            dead: if spawn_workers {
+                (0..parts).map(|_| AtomicBool::new(false)).collect()
+            } else {
+                Vec::new()
+            },
             stop: AtomicBool::new(false),
             job_derefs: (0..shard_count)
                 .map(|_| Padded(AtomicU64::new(0)))
@@ -825,18 +842,14 @@ impl ComputeExecutor {
         let mut out = Vec::new();
         for shard in &self.shared.trace_shards {
             let mut guard = pool_lock(shard);
-            if guard.is_empty() {
-                continue;
-            }
-            let mut kept = Vec::new();
-            for span in guard.drain(..) {
-                if span.job_id == Some(job_id) {
-                    out.push(span);
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].job_id == Some(job_id) {
+                    out.push(guard.swap_remove(i));
                 } else {
-                    kept.push(span);
+                    i += 1;
                 }
             }
-            *guard = kept;
         }
         out
     }
@@ -914,6 +927,7 @@ impl ComputeExecutor {
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         state.registered.push((id, hook));
+        state.rebuild_snapshot();
         self.shared.has_wake_hook.store(true, Ordering::Release);
         id
     }
@@ -923,6 +937,7 @@ impl ComputeExecutor {
         let mut state = pool_lock(&self.shared.wake_hooks);
         if let Some(pos) = state.registered.iter().position(|(entry, _)| *entry == id) {
             state.registered.swap_remove(pos);
+            state.rebuild_snapshot();
         }
         if state.single.is_none() && state.registered.is_empty() {
             self.shared.has_wake_hook.store(false, Ordering::Release);
@@ -935,6 +950,9 @@ impl ComputeExecutor {
     pub fn set_preempt_target(&self, target: Arc<AtomicBool>) {
         let mut state = pool_lock(&self.shared.preempt_targets);
         if state.active > 0 {
+            if let Some(old) = &state.single {
+                old.store(false, Ordering::Release);
+            }
             target.store(true, Ordering::Release);
         }
         state.single = Some(target);
@@ -970,20 +988,9 @@ impl ComputeExecutor {
 
     /// Wake parked owned workers after a publish. Costless when nobody sleeps
     /// or when this is a lane-only external executor.
+    #[inline]
     fn wake_pool(&self) {
-        if !self.shared.has_owned_workers {
-            return;
-        }
-        self.shared.last_publish_nanos.0.store(
-            self.shared.origin.elapsed().as_nanos() as u64,
-            Ordering::Relaxed,
-        );
-        self.shared.publish_seq.fetch_add(1, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.shared.publish_sleepers.load(Ordering::Acquire) > 0 {
-            let _guard = pool_lock(&self.shared.publish_lock);
-            self.shared.publish_cv.notify_all();
-        }
+        wake_parked(&self.shared);
     }
 
     /// Run unclaimed shards from either active lane, if any.
@@ -1014,8 +1021,16 @@ impl ComputeExecutor {
             return HelpOutcome::Idle;
         }
         let exec_id = executor_id(&self.shared);
+        let lane_count = self.shared.lanes.len();
+        let start_lane = if lane_count > 1 {
+            worker % lane_count
+        } else {
+            0
+        };
         let mut saw_busy = false;
-        for (lane_index, lane) in self.shared.lanes.iter().enumerate() {
+        for offset in 0..lane_count {
+            let lane_index = (start_lane + offset) % lane_count;
+            let lane = &self.shared.lanes[lane_index];
             if lane_is_blocked_on_thread(exec_id, lane_index) {
                 continue;
             }
@@ -1122,12 +1137,14 @@ impl ComputeExecutor {
         stages: usize,
         f: F,
     ) {
-        let chunk_size = parts.div_ceil(POOL_MAX_SHARDS);
-        let num_chunks = parts.div_ceil(chunk_size);
+        let num_chunks = POOL_MAX_SHARDS.min(parts);
+        let base = parts / num_chunks;
+        let rem = parts % num_chunks;
         let f_ref = &f;
         self.run_on_staged_inner(lane_index, num_chunks, stages, move |chunk, stage| {
-            let start = chunk * chunk_size;
-            let end = (start + chunk_size).min(parts);
+            let start = chunk.saturating_mul(base).saturating_add(chunk.min(rem));
+            let len = base.saturating_add(usize::from(chunk < rem));
+            let end = start.saturating_add(len).min(parts);
             for idx in start..end {
                 f_ref(idx, stage);
             }
@@ -1172,12 +1189,43 @@ impl ComputeExecutor {
         stages: usize,
         f: F,
     ) {
+        let total = parts * stages;
         let _preempt = PreemptGuard::enter(&self.shared);
         let _dispatch_depth = DispatchDepthGuard::enter(executor_id(&self.shared), lane_index);
         let lane = &self.shared.lanes[lane_index];
         let _single_flight = pool_lock(&lane.run_lock);
+        if total == 1 {
+            let trace = self
+                .shared
+                .trace_enabled
+                .load(Ordering::Acquire)
+                .then(current_trace_context)
+                .flatten();
+            let trace_start = trace.map(|context| context.origin.elapsed());
+            let res = catch_unwind(AssertUnwindSafe(|| f(0, 0)));
+            if let (Some(context), Some(start)) = (trace, trace_start) {
+                let mut local_trace = Vec::with_capacity(1);
+                record_compute_span(
+                    TraceJob {
+                        job_id: context.job_id,
+                        parent: context.parent,
+                        origin: context.origin,
+                    },
+                    lane_index,
+                    0,
+                    None,
+                    start,
+                    &mut local_trace,
+                );
+                let slot = shared_slot(&self.shared, None);
+                flush_trace(&self.shared, slot, &mut local_trace);
+            }
+            if let Err(payload) = res {
+                resume_unwind(payload);
+            }
+            return;
+        }
         // `parts` is the number of shards, not the number of worker threads.
-        let total = parts * stages;
         let f_ref: &(dyn Fn(usize, usize) + Sync) = &f;
         // SAFETY: `LaneCloseGuard` closes the lane and drains `readers` before
         // returning (including on unwind), so no worker can dereference this
@@ -1229,7 +1277,9 @@ impl ComputeExecutor {
             .active_dispatches
             .fetch_add(1, Ordering::Release);
         close_guard.published = true;
-        lane.closed.store(false, Ordering::Release);
+        // SeqCst pairs with `pool_worker` incrementing `pool_waiters` (SeqCst)
+        // before re-checking `has_available_work()`.
+        lane.closed.store(false, Ordering::SeqCst);
         if total > 1 {
             self.wake_external();
             self.wake_pool();
@@ -1384,7 +1434,9 @@ fn run_shard(
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
-    let _lane_guard = DispatchDepthGuard::enter(shared as *const PoolShared as usize, lane_index);
+    let _lane_guard = worker
+        .is_some()
+        .then(|| DispatchDepthGuard::enter(shared as *const PoolShared as usize, lane_index));
     let _ = catch_unwind(AssertUnwindSafe(|| f(shard, stage))).map_err(|payload| {
         panicked = true;
         record_panic(lane, payload);
@@ -1522,11 +1574,7 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
             if !sh.stop.load(Ordering::Acquire)
                 && sh.publish_seq.load(Ordering::Acquire) == seen_publish
             {
-                drop(
-                    sh.publish_cv
-                        .wait_timeout(guard, POOL_PARK_SLICE)
-                        .unwrap_or_else(recover_poisoned),
-                );
+                drop(sh.publish_cv.wait(guard).unwrap_or_else(recover_poisoned));
             }
             sh.publish_sleepers.fetch_sub(1, Ordering::Release);
             spins = 0;
