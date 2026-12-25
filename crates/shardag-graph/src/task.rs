@@ -259,8 +259,12 @@ pub fn local_dispatch_active() -> bool {
 }
 
 /// RAII guard restoring the per-thread `local_dispatch_active` flag even on unwind.
+///
+/// `!Send + !Sync` so it cannot be moved across threads and corrupt another
+/// thread's local flag.
 pub struct LocalDispatchGuard {
     prev: bool,
+    _not_send_sync: PhantomData<*mut ()>,
 }
 
 impl LocalDispatchGuard {
@@ -268,6 +272,7 @@ impl LocalDispatchGuard {
     pub fn enter() -> Self {
         Self {
             prev: set_local_dispatch_active(true),
+            _not_send_sync: PhantomData,
         }
     }
 }
@@ -1177,11 +1182,12 @@ impl Default for OutputStore {
 /// and sole-consumer safety checks in `TaskContext::take*`.
 ///
 /// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing.
+type SoleConsumerTables = (Vec<Option<TaskId>>, Vec<Option<TaskId>>);
+
 pub struct OutputLiveness {
     default_consumed: Vec<bool>,
     named_consumed: Vec<bool>,
-    default_sole_consumer: Vec<bool>,
-    named_sole_consumer: Vec<bool>,
+    sole_consumers: Option<SoleConsumerTables>,
 }
 
 impl OutputLiveness {
@@ -1189,20 +1195,19 @@ impl OutputLiveness {
         OutputLiveness {
             default_consumed,
             named_consumed,
-            default_sole_consumer: Vec::new(),
-            named_sole_consumer: Vec::new(),
+            sole_consumers: None,
         }
     }
 
-    /// Attach compile-time sole-consumer flags (`consumer_count == 1 && !retained`)
-    /// so `TaskContext::take*` refuses to steal multi-consumer or retained outputs.
+    /// Attach compile-time sole-consumer ownership (`Some(consumer)` iff
+    /// `consumer_count == 1 && !retained`) so `TaskContext::take*` refuses to
+    /// steal multi-consumer, retained, or undeclared-consumer outputs.
     pub fn with_sole_consumer(
         mut self,
-        default_sole_consumer: Vec<bool>,
-        named_sole_consumer: Vec<bool>,
+        default_sole_consumer: Vec<Option<TaskId>>,
+        named_sole_consumer: Vec<Option<TaskId>>,
     ) -> Self {
-        self.default_sole_consumer = default_sole_consumer;
-        self.named_sole_consumer = named_sole_consumer;
+        self.sole_consumers = Some((default_sole_consumer, named_sole_consumer));
         self
     }
 
@@ -1218,31 +1223,19 @@ impl OutputLiveness {
         }
     }
 
-    /// True if `slot` has exactly one static consumer and is not retained.
-    ///
-    /// Returns `true` when constructed via [`Self::new`] without sole-consumer
-    /// metadata (for unit tests without a compiled plan).
+    /// True iff `consumer` is the sole declared static consumer of `slot` and
+    /// `slot` is not retained. Fails closed (`false`) when no sole-consumer
+    /// table was attached via [`Self::with_sole_consumer`].
     #[inline]
-    pub fn is_sole_consumer(&self, slot: OutputSlot) -> bool {
-        match slot {
-            OutputSlot::Default(task) => {
-                if self.default_sole_consumer.is_empty() {
-                    true
-                } else {
-                    self.default_sole_consumer
-                        .get(task.index())
-                        .copied()
-                        .unwrap_or(false)
-                }
-            }
-            OutputSlot::Named(slot) => {
-                if self.named_sole_consumer.is_empty() {
-                    true
-                } else {
-                    self.named_sole_consumer.get(slot).copied().unwrap_or(false)
-                }
-            }
-        }
+    pub fn is_sole_consumer(&self, slot: OutputSlot, consumer: TaskId) -> bool {
+        let Some((default_owners, named_owners)) = &self.sole_consumers else {
+            return false;
+        };
+        let owner = match slot {
+            OutputSlot::Default(task) => default_owners.get(task.index()).copied().flatten(),
+            OutputSlot::Named(slot) => named_owners.get(slot).copied().flatten(),
+        };
+        owner == Some(consumer)
     }
 }
 
@@ -1649,10 +1642,11 @@ impl TaskContext {
         slot: OutputSlot,
         label: impl Fn() -> String,
     ) -> Result<T, TaskError> {
-        if !self.shared.liveness.is_sole_consumer(slot) {
+        if !self.shared.liveness.is_sole_consumer(slot, self.task) {
             return Err(TaskError::new(format!(
-                "{} has multiple consumers or is retained, cannot take ownership",
-                label()
+                "{} has multiple consumers, is retained, or task {} is not its sole consumer",
+                label(),
+                self.task
             )));
         }
         let value = {
@@ -1681,12 +1675,18 @@ impl TaskContext {
         let value = value
             .downcast::<T>()
             .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
-        Arc::try_unwrap(value).map_err(|_| {
-            TaskError::new(format!(
-                "{} still has other readers, cannot take ownership",
-                label()
-            ))
-        })
+        match Arc::try_unwrap(value) {
+            Ok(unwrapped) => Ok(unwrapped),
+            Err(arc) => {
+                if let Ok(mut guard) = self.shared.outputs.write() {
+                    guard.set(slot, arc);
+                }
+                Err(TaskError::new(format!(
+                    "{} still has other readers, cannot take ownership",
+                    label()
+                )))
+            }
+        }
     }
 
     #[inline]
@@ -1751,12 +1751,15 @@ impl TaskContext {
             )));
         }
         let payload: TaskOutput = Arc::new(value);
-        let mut store = self
-            .shared
-            .events
-            .lock()
-            .map_err(|_| TaskError::new("event store lock poisoned"))?;
-        store.insert(event, key, self.task, payload);
+        let replaced = {
+            let mut store = self
+                .shared
+                .events
+                .lock()
+                .map_err(|_| TaskError::new("event store lock poisoned"))?;
+            store.insert(event, key, self.task, payload)
+        };
+        drop(replaced);
         Ok(())
     }
 

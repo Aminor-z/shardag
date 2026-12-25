@@ -522,9 +522,9 @@ fn park_for_finish(sh: &Shared) -> bool {
     let guard = lock(&sh.done);
     sh.main_sleeping.store(true, Ordering::Release);
     fence(Ordering::SeqCst);
-    if sh.remaining.load(Ordering::Acquire) == 0 {
+    if sh.remaining.load(Ordering::Acquire) == 0 || sh.any_dead.load(Ordering::Acquire) {
         sh.main_sleeping.store(false, Ordering::Release);
-        return true;
+        return sh.remaining.load(Ordering::Acquire) == 0;
     }
     let _ = sh
         .finish
@@ -711,8 +711,13 @@ fn worker(w: usize, sh: Arc<Shared>) {
                             barrier_release(&sh, parts);
                         }
                     }
+                    // Decrement `remaining` BEFORE publishing `done_epoch[w] = e`
+                    // so `scan_dead_if_fatal` observing `done_epoch[w] == e`
+                    // guarantees this worker cannot issue a stale decrement into
+                    // the next epoch after `WorkerDied`.
+                    let prev_remaining = sh.remaining.fetch_sub(1, Ordering::AcqRel);
                     sh.done_epoch[w].0.store(e, Ordering::Release);
-                    if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    if prev_remaining == 1 {
                         fence(Ordering::SeqCst);
                         if sh.main_sleeping.load(Ordering::Acquire) {
                             let _done = lock(&sh.done);

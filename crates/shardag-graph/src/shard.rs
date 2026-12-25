@@ -387,9 +387,21 @@ pub struct ShardColumns<T> {
     offsets: Vec<u32>,
 }
 
+/// Hard upper bound on shard-table allocations to prevent OOM aborts from
+/// extreme layouts such as `ShardLayout::new(u32::MAX, 1)`.
+const MAX_SHARD_TABLE_LEN: usize = 16 * 1024 * 1024;
+
 impl<T> ShardColumns<T> {
     pub fn new(layout: ShardLayout) -> Self {
-        let offsets = vec![0; layout.shard_count() as usize + 1];
+        let shard_count = layout.shard_count() as usize;
+        assert!(
+            shard_count <= MAX_SHARD_TABLE_LEN,
+            "shard_count {shard_count} exceeds allocation limit {MAX_SHARD_TABLE_LEN}"
+        );
+        let offsets_len = shard_count
+            .checked_add(1)
+            .expect("shard_count + 1 overflows usize");
+        let offsets = vec![0; offsets_len];
         Self {
             layout,
             ordinals: Vec::new(),
@@ -408,12 +420,19 @@ impl<T> ShardColumns<T> {
         if shard_count == 0 {
             return Err(ShardLayoutError::Empty);
         }
+        let shard_count_usize = shard_count as usize;
+        if shard_count_usize > MAX_SHARD_TABLE_LEN {
+            return Err(ShardLayoutError::Overflow);
+        }
+        let offsets_len = shard_count_usize
+            .checked_add(1)
+            .ok_or(ShardLayoutError::Overflow)?;
         let shard_len = layout.shard_len();
         let total = layout.total();
         let last_shard = shard_count - 1;
         let iter = entries.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut counts = vec![0u32; shard_count as usize];
+        let mut counts = vec![0u32; shard_count_usize];
         let mut records = Vec::with_capacity(lower);
         let mut is_sorted = true;
         let mut prev_key: Option<(u32, u32)> = None;
@@ -437,7 +456,7 @@ impl<T> ShardColumns<T> {
             return Err(ShardLayoutError::Overflow);
         }
 
-        let mut offsets = vec![0u32; shard_count as usize + 1];
+        let mut offsets = vec![0u32; offsets_len];
         for (i, &count) in counts.iter().enumerate() {
             offsets[i + 1] = offsets[i] + count;
         }
@@ -526,7 +545,7 @@ impl<T> ShardColumns<T> {
             .into_iter()
             .zip(self.values)
             .collect::<Vec<_>>();
-        entries.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        entries.sort_by_key(|(ordinal, _)| *ordinal);
         entries
     }
 }
@@ -590,9 +609,14 @@ pub struct ShardParts<T> {
 
 impl<T> ShardParts<T> {
     pub fn new(spec: ShardLayout) -> Self {
+        let shard_count = spec.shard_count() as usize;
+        assert!(
+            shard_count <= MAX_SHARD_TABLE_LEN,
+            "shard_count {shard_count} exceeds allocation limit {MAX_SHARD_TABLE_LEN}"
+        );
         Self {
             spec,
-            shards: (0..spec.shard_count()).map(|_| None).collect(),
+            shards: (0..shard_count).map(|_| None).collect(),
         }
     }
 

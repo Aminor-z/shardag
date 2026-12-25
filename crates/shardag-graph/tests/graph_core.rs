@@ -39,7 +39,10 @@ fn output_validation_liveness_and_store_roundtrip() {
     layout.bind_producer(t0, o1);
     let named_slot = layout.ensure_named(t0, "extra");
     let layout = Arc::new(layout);
-    let liveness = Arc::new(OutputLiveness::new(vec![true, false], vec![true, false]));
+    let liveness = Arc::new(
+        OutputLiveness::new(vec![true, false], vec![true, false])
+            .with_sole_consumer(vec![Some(t1), None], vec![Some(t1), None]),
+    );
 
     let (root, store) = make_ctx(
         2,
@@ -201,11 +204,63 @@ fn phase2_graph_validation_empty_data_and_non_sync_external_op() {
         type Resp = u32;
         const CLASS: DeviceClass = DeviceClass::Gpu;
     }
-    let _out = reg
-        .register_external_op_owned::<NonSyncOp, _>("op", &[], &[], None, |_| {
+    assert!(
+        reg.register_external_op_owned::<NonSyncOp, _>("op", &[], &[], None, |_| {
             Ok(std::cell::RefCell::new(7u32))
         })
-        .unwrap();
+        .is_ok()
+    );
+}
+
+#[test]
+fn audit2_qualify_module_rollback_duplicate_and_shard_overflow() {
+    // 1. Namespace prefix matching module name must not collapse or collide.
+    let mut reg = DagRegistry::new("a");
+    let mut mods = DagModules::new();
+    mods.define::<RegistryError, _>(&mut reg, "a.b", |m| {
+        m.register("t", |_| Ok(output(1u32)))?;
+        Ok(())
+    })
+    .unwrap();
+    mods.define::<RegistryError, _>(&mut reg, "b", |m| {
+        m.register("t", |_| Ok(output(2u32)))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(reg.module_of(TaskId::new(0)), Some("a.b"));
+    assert_eq!(reg.module_of(TaskId::new(1)), Some("b"));
+
+    // 2. Duplicate module name rejected.
+    assert!(
+        mods.define::<RegistryError, _>(&mut reg, "b", |m| {
+            m.register("x", |_| Ok(output(3u32)))?;
+            Ok(())
+        })
+        .is_err()
+    );
+
+    // 3. Failing `define` rolls back partial tasks/names cleanly.
+    let before = reg.task_count();
+    let err = mods.define::<RegistryError, _>(&mut reg, "partial", |m| {
+        m.register("ok1", |_| Ok(output(1u32)))?;
+        Err(RegistryError::InvalidGraph("abort".to_string()))
+    });
+    assert!(err.is_err());
+    assert_eq!(reg.task_count(), before);
+    assert!(mods.module("partial").is_none());
+    // Retry succeeds because `partial/ok1` was rolled back.
+    mods.define::<RegistryError, _>(&mut reg, "partial", |m| {
+        m.register("ok1", |_| Ok(output(1u32)))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 4. Huge shard_count returns Overflow instead of OOM aborting.
+    let huge = ShardLayout::new(u32::MAX, 1);
+    assert!(matches!(
+        ShardColumns::<u32>::partition(huge, std::iter::empty()),
+        Err(ShardLayoutError::Overflow)
+    ));
 }
 
 #[test]
@@ -834,7 +889,10 @@ fn register_external_op_binds_class_deadline_and_typed_req() {
 fn audit_regressions_take_slot_event_mismatch_module_of_and_oob_dep() {
     // 1. `take` preserves output on type mismatch and when other readers exist.
     let layout = Arc::new(OutputLayout::new(1, 0));
-    let liveness = Arc::new(OutputLiveness::new(vec![true], vec![]));
+    let liveness = Arc::new(
+        OutputLiveness::new(vec![true], vec![])
+            .with_sole_consumer(vec![Some(TaskId::new(0))], vec![]),
+    );
     let (root, store) = make_ctx(1, layout, liveness, None, vec![vec![]]);
     store
         .write()

@@ -141,10 +141,16 @@ impl EventStore {
         Self::default()
     }
 
-    pub fn insert(&mut self, event: &str, key: &str, producer: TaskId, value: TaskOutput) {
+    pub fn insert(
+        &mut self,
+        event: &str,
+        key: &str,
+        producer: TaskId,
+        value: TaskOutput,
+    ) -> Option<TaskOutput> {
         let lookup: &dyn EventKeyRef = &(event, key);
         if let Some(by_producer) = self.values.get_mut(lookup) {
-            by_producer.insert(producer, value);
+            by_producer.insert(producer, value)
         } else {
             let mut by_producer = BTreeMap::new();
             by_producer.insert(producer, value);
@@ -152,6 +158,7 @@ impl EventStore {
                 EventStoreKey(event.to_string(), key.to_string()),
                 by_producer,
             );
+            None
         }
     }
 

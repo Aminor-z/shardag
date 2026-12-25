@@ -71,19 +71,13 @@ where
             })
         })
     }
-}
 
-impl<I, O, E> GraphRun<I, O, E>
-where
-    I: Any + Send + Sync + 'static,
-    O: Any + Clone + Send + Sync + 'static,
-{
-    /// Execute one run and return the registered output directly.
+    /// Execute one run and move the registered `!Clone` output out directly,
+    /// preserving the detailed [`TaskError`] on extraction failure.
     #[inline]
-    pub fn run(&self, input: I) -> Result<O, DagError> {
-        self.graph
-            .run_output(input, self.output)
-            .map_err(DagError::Run)
+    pub fn try_run_owned(&self, input: I) -> Result<Result<O, TaskError>, DagError> {
+        let mut report = self.graph.run(input).map_err(DagError::Run)?;
+        Ok(report.take_output_owned(self.output))
     }
 
     /// Execute one run and return the full [`RunReport`].
@@ -111,6 +105,46 @@ where
 impl<I, O, E> GraphRun<I, O, E>
 where
     I: Any + Send + Sync + 'static,
+    O: Any + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
+{
+    /// Execute one run with a typed shared environment wrapped alongside `input`
+    /// in [`GraphEnv<I, E>`], returning the full [`RunReport`].
+    #[inline]
+    pub fn run_report_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, DagError> {
+        self.graph.run_with_env(input, env).map_err(DagError::Run)
+    }
+
+    /// Execute one run with a typed shared environment and move the `!Clone`
+    /// output out directly.
+    #[inline]
+    pub fn try_run_owned_with_env(
+        &self,
+        input: I,
+        env: Arc<E>,
+    ) -> Result<Result<O, TaskError>, DagError> {
+        let mut report = self.graph.run_with_env(input, env).map_err(DagError::Run)?;
+        Ok(report.take_output_owned(self.output))
+    }
+}
+
+impl<I, O, E> GraphRun<I, O, E>
+where
+    I: Any + Send + Sync + 'static,
+    O: Any + Clone + Send + Sync + 'static,
+{
+    /// Execute one run and return the registered output directly.
+    #[inline]
+    pub fn run(&self, input: I) -> Result<O, DagError> {
+        self.graph
+            .run_output(input, self.output)
+            .map_err(DagError::Run)
+    }
+}
+
+impl<I, O, E> GraphRun<I, O, E>
+where
+    I: Any + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
     E: Any + Send + Sync + 'static,
 {
@@ -121,13 +155,6 @@ where
         self.graph
             .run_output_with_env(input, env, self.output)
             .map_err(DagError::Run)
-    }
-
-    /// Execute one run with a typed shared environment wrapped alongside `input`
-    /// in [`GraphEnv<I, E>`], returning the full [`RunReport`].
-    #[inline]
-    pub fn run_report_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, DagError> {
-        self.graph.run_with_env(input, env).map_err(DagError::Run)
     }
 }
 
@@ -419,30 +446,38 @@ where
         self.compile_with_workers(2)
     }
 
+    /// Compile a single-output graph without requiring `O: Clone` (use
+    /// [`GraphRun::run_owned`] or [`GraphRun::try_run_owned`]).
+    ///
+    /// Automatically retains `output` and validates it before spawning worker threads.
+    pub fn compile_run_owned<O>(
+        mut self,
+        workers: usize,
+        output: Output<O>,
+    ) -> Result<GraphRun<I, O, E>, DagError>
+    where
+        O: Any + Send + Sync + 'static,
+    {
+        self.retain_output(output);
+        let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
+        let runner = DagRunner::new(workers).map_err(DagError::Runner)?;
+        let graph = CompiledGraph::new(dag, runner);
+        Ok(GraphRun { graph, output })
+    }
+
     /// Compile a single-output graph: `graph.run(input)` returns `O` directly.
     ///
     /// Automatically retains `output` (so non-leaf outputs are never reclaimed)
     /// and validates `output` before spawning worker threads.
     pub fn compile_run<O>(
-        mut self,
+        self,
         workers: usize,
         output: Output<O>,
     ) -> Result<GraphRun<I, O, E>, DagError>
     where
         O: Any + Clone + Send + Sync + 'static,
     {
-        self.retain_output(output);
-        let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
-        if output.task().index() >= dag.len() {
-            return Err(DagError::Registry(shardag_graph::RegistryError::Graph(
-                shardag_graph::GraphError::MissingTask {
-                    task: output.task(),
-                },
-            )));
-        }
-        let runner = DagRunner::new(workers).map_err(DagError::Runner)?;
-        let graph = CompiledGraph::new(dag, runner);
-        Ok(GraphRun { graph, output })
+        self.compile_run_owned(workers, output)
     }
 
     /// Alias for [`Self::compile_run`].

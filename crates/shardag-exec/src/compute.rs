@@ -905,7 +905,7 @@ impl ComputeExecutor {
         self.shared.lanes.iter().any(|lane| {
             let epoch = lane.epoch.load(Ordering::Acquire);
             epoch != 0
-                && !lane.closed.load(Ordering::Acquire)
+                && !lane.closed.load(Ordering::SeqCst)
                 && lane.job_epoch.load(Ordering::Acquire) == epoch
                 && !lane.job.load(Ordering::Acquire).is_null()
                 && lane.claimable() > 0

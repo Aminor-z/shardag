@@ -21,7 +21,7 @@ use crate::task::{
 
 /// Registry enforcing unique task names; call [`Self::build`] to obtain a
 /// validated [`Dag`] (compile it with `shardag-plan`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DagRegistry {
     builder: DagBuilder,
     names: BTreeMap<String, TaskId>,

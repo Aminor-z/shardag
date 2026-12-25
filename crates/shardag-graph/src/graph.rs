@@ -638,7 +638,7 @@ impl Dag {
 
 /// Low-level DAG builder; prefer [`crate::DagRegistry`] when unique task names
 /// or typed sharded data helpers are desired.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DagBuilder {
     namespace: String,
     tasks: Vec<Arc<dyn DagTask>>,
@@ -900,8 +900,6 @@ impl DagBuilder {
         resources: &[&str],
         task: Arc<dyn DagTask>,
     ) -> TaskId {
-        let name = self.qualify(name);
-        let name = name.as_str();
         let id = TaskId::new(self.tasks.len());
         let default_id = self.alloc_output(&format!("{name}.{DEFAULT_OUTPUT}"));
         let mut dep_ids = Vec::new();
@@ -2263,12 +2261,7 @@ fn stamp_existing(existing: &[TaskId], stamp: &mut [u32], generation: &mut u32) 
 
 pub(crate) fn qualify_name(namespace: &str, name: &str) -> String {
     let namespace = namespace.trim_end_matches('.');
-    if namespace.is_empty()
-        || name == namespace
-        || name
-            .strip_prefix(namespace)
-            .is_some_and(|rest| rest.starts_with('.'))
-    {
+    if namespace.is_empty() {
         name.to_string()
     } else {
         format!("{namespace}.{name}")

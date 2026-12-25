@@ -624,10 +624,13 @@ impl CompiledPlan {
 
         let mut default_consumer_counts = vec![0u32; n];
         let mut named_consumer_counts = vec![0u32; layout.named_count()];
+        let mut default_sole_owner: Vec<Option<TaskId>> = vec![None; n];
+        let mut named_sole_owner: Vec<Option<TaskId>> = vec![None; layout.named_count()];
         let mut dep_default = vec![Vec::new(); n];
         let mut dep_named = vec![Vec::new(); n];
         let mut output_edges = 0u32;
         for (task, reqs) in dep_outputs.iter().enumerate() {
+            let consumer = TaskId::new(task);
             for (producer, name) in reqs {
                 output_edges = output_edges.saturating_add(1);
                 match layout
@@ -635,12 +638,16 @@ impl CompiledPlan {
                     .expect("layout allocated all declared dependency outputs")
                 {
                     OutputSlot::Default(producer) => {
-                        default_consumer_counts[producer.index()] =
-                            default_consumer_counts[producer.index()].saturating_add(1);
+                        let count = &mut default_consumer_counts[producer.index()];
+                        *count = count.saturating_add(1);
+                        default_sole_owner[producer.index()] =
+                            if *count == 1 { Some(consumer) } else { None };
                         dep_default[task].push(producer);
                     }
                     OutputSlot::Named(slot) => {
-                        named_consumer_counts[slot] = named_consumer_counts[slot].saturating_add(1);
+                        let count = &mut named_consumer_counts[slot];
+                        *count = count.saturating_add(1);
+                        named_sole_owner[slot] = if *count == 1 { Some(consumer) } else { None };
                         dep_named[task].push(slot);
                     }
                 }
@@ -669,6 +676,7 @@ impl CompiledPlan {
 
         let mut id_dep_slots = vec![Vec::new(); n];
         for (task, ids) in parts.id_deps.iter().enumerate() {
+            let consumer = TaskId::new(task);
             for &id in ids {
                 output_edges = output_edges.saturating_add(1);
                 let slot = layout
@@ -676,11 +684,15 @@ impl CompiledPlan {
                     .expect("layout allocated all dependency ids");
                 match slot {
                     OutputSlot::Default(task) => {
-                        default_consumer_counts[task.index()] =
-                            default_consumer_counts[task.index()].saturating_add(1);
+                        let count = &mut default_consumer_counts[task.index()];
+                        *count = count.saturating_add(1);
+                        default_sole_owner[task.index()] =
+                            if *count == 1 { Some(consumer) } else { None };
                     }
                     OutputSlot::Named(slot) => {
-                        named_consumer_counts[slot] = named_consumer_counts[slot].saturating_add(1);
+                        let count = &mut named_consumer_counts[slot];
+                        *count = count.saturating_add(1);
+                        named_sole_owner[slot] = if *count == 1 { Some(consumer) } else { None };
                     }
                 }
                 id_dep_slots[task].push(slot);
@@ -697,19 +709,19 @@ impl CompiledPlan {
             .zip(&named_retained)
             .map(|(&count, &retained)| count > 0 || retained)
             .collect();
-        let default_sole_consumer: Vec<bool> = default_consumer_counts
-            .iter()
-            .zip(&default_retained)
-            .map(|(&count, &retained)| count == 1 && !retained)
-            .collect();
-        let named_sole_consumer: Vec<bool> = named_consumer_counts
-            .iter()
-            .zip(&named_retained)
-            .map(|(&count, &retained)| count == 1 && !retained)
-            .collect();
+        for (owner, &retained) in default_sole_owner.iter_mut().zip(&default_retained) {
+            if retained {
+                *owner = None;
+            }
+        }
+        for (owner, &retained) in named_sole_owner.iter_mut().zip(&named_retained) {
+            if retained {
+                *owner = None;
+            }
+        }
         let liveness = Arc::new(
             OutputLiveness::new(default_consumed, named_consumed)
-                .with_sole_consumer(default_sole_consumer, named_sole_consumer),
+                .with_sole_consumer(default_sole_owner, named_sole_owner),
         );
 
         let mut indegree = initial_indegree.clone();

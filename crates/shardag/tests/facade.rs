@@ -600,3 +600,23 @@ fn dag_graph_vec_input_and_run_helpers_support_custom_env() {
         15
     );
 }
+
+#[test]
+fn compile_run_owned_supports_non_clone_and_try_run_owned_preserves_error() {
+    struct NoClone(u32);
+
+    let mut g = DagGraph::<u32>::new("owned_run");
+    let root = g
+        .register("make", |ctx| {
+            let v = *ctx.env::<u32>().expect("u32");
+            Ok(TaskOutputs::single(NoClone(v + 7)))
+        })
+        .expect("make");
+    let out = Output::<NoClone>::new(root);
+    let run = g.compile_run_owned(1, out).expect("compile_run_owned");
+    assert_eq!(run.run_owned(5).expect("run_owned").0, 12);
+    assert_eq!(
+        run.try_run_owned(9).expect("exec ok").expect("take ok").0,
+        16
+    );
+}

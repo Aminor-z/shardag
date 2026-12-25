@@ -249,12 +249,21 @@ impl DagModules {
             ))
             .into());
         }
+        if self.modules.contains_key(name) {
+            return Err(
+                RegistryError::InvalidGraph(format!("duplicate module name {name:?}")).into(),
+            );
+        }
+        let snapshot = registry.clone();
         let before = registry.task_count();
         let mut scope = ModuleRegistry {
             registry,
             module: name.to_string(),
         };
-        build(&mut scope)?;
+        if let Err(err) = build(&mut scope) {
+            *registry = snapshot;
+            return Err(err);
+        }
         let tasks = registry.task_count() - before;
         let info = self.modules.entry(name.to_string()).or_default();
         info.tasks += tasks;

@@ -1710,6 +1710,10 @@ impl DagRunner {
             DEFAULT_WAIT_TIMEOUT,
             false,
         )?;
+        {
+            let mut index = lock(&self.shared.index);
+            index.disable_exclusive_trace(&self.shared);
+        }
         let _guard = SlotCallerGuard {
             shared: &self.shared,
             slot: reservation.slot,
@@ -3506,30 +3510,37 @@ fn poll_expired_deadlines<const PROFILED: bool>(shared: &Arc<PoolShared>) {
     let mut release_named = Vec::new();
     let mut garbage = Vec::new();
     for leased in expired {
-        let job = &leased.job;
-        let actions = {
-            let mut rt = lock(&job.state);
-            release_defaults.clear();
-            release_named.clear();
-            let (to_cancel, unblocked) = expire_external_deadlines::<PROFILED>(
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let job = &leased.job;
+            let actions = {
+                let mut rt = lock(&job.state);
+                release_defaults.clear();
+                release_named.clear();
+                let (to_cancel, unblocked) = expire_external_deadlines::<PROFILED>(
+                    job,
+                    &mut rt,
+                    now,
+                    &mut release_defaults,
+                    &mut release_named,
+                );
+                let mut actions = finalize_job_locked(job, shared, true, &mut rt, unblocked, 0);
+                actions.to_cancel.extend(to_cancel);
+                actions
+            };
+            execute_finalize_actions(
                 job,
-                &mut rt,
-                now,
-                &mut release_defaults,
-                &mut release_named,
+                shared,
+                actions,
+                &release_defaults,
+                &release_named,
+                &mut garbage,
             );
-            let mut actions = finalize_job_locked(job, shared, true, &mut rt, unblocked, 0);
-            actions.to_cancel.extend(to_cancel);
-            actions
-        };
-        execute_finalize_actions(
-            job,
-            shared,
-            actions,
-            &release_defaults,
-            &release_named,
-            &mut garbage,
-        );
+        }));
+        if res.is_err() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                force_finish(&leased.job, shared);
+            }));
+        }
         drop(leased);
     }
 }
@@ -3669,6 +3680,17 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                         let wait_started = pool_trace_now::<PROFILED>(shared);
                         index.pool_waiters += 1;
                         shared.pool_waiters.0.fetch_add(1, Ordering::SeqCst);
+                        // SeqCst Dekker re-check paired with `lane.closed.store(false, SeqCst)`.
+                        if !index.is_draining()
+                            && compute
+                                .as_ref()
+                                .is_some_and(|compute| compute.has_available_work())
+                        {
+                            index.pool_waiters = index.pool_waiters.saturating_sub(1);
+                            shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
+                            drop(index);
+                            continue;
+                        }
                         let (guard, _) = shared
                             .cv
                             .wait_timeout(index, dl - now)
@@ -3696,6 +3718,17 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                     let wait_started = pool_trace_now::<PROFILED>(shared);
                     index.pool_waiters += 1;
                     shared.pool_waiters.0.fetch_add(1, Ordering::SeqCst);
+                    // SeqCst Dekker re-check paired with `lane.closed.store(false, SeqCst)`.
+                    if !index.is_draining()
+                        && compute
+                            .as_ref()
+                            .is_some_and(|compute| compute.has_available_work())
+                    {
+                        index.pool_waiters = index.pool_waiters.saturating_sub(1);
+                        shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
+                        drop(index);
+                        continue;
+                    }
                     let mut guard = shared.cv.wait(index).unwrap_or_else(recover_poisoned);
                     guard.pool_waiters = guard.pool_waiters.saturating_sub(1);
                     shared.pool_waiters.0.fetch_sub(1, Ordering::Release);

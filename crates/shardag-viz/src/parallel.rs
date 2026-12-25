@@ -63,7 +63,10 @@ pub fn summarize_compute_trace(spans: &[ComputeSpan]) -> Vec<ComputeParentStats>
         let Some(parent) = span.parent else {
             continue;
         };
-        let duration = span.end.saturating_sub(span.start);
+        if span.end <= span.start {
+            continue;
+        }
+        let duration = span.end - span.start;
         let entry = by_parent.entry(parent).or_insert(Acc {
             spans: 0,
             busy: Duration::ZERO,
@@ -1018,6 +1021,9 @@ fn push_segment(
     if end <= start {
         return;
     }
+    let mut active_workers: Vec<usize> = active.iter().map(|index| tasks[*index].worker).collect();
+    active_workers.sort_unstable();
+    active_workers.dedup();
     if let Some(last) = segments.last_mut()
         && last.end == start
         && last.active.len() == active.len()
@@ -1026,14 +1032,12 @@ fn push_segment(
             .iter()
             .zip(active.iter())
             .all(|(id, idx)| *id == tasks[*idx].id)
+        && last.active_workers == active_workers
     {
         last.end = end;
         return;
     }
     let active_ids: Vec<TaskId> = active.iter().map(|index| tasks[*index].id).collect();
-    let mut active_workers: Vec<usize> = active.iter().map(|index| tasks[*index].worker).collect();
-    active_workers.sort_unstable();
-    active_workers.dedup();
     segments.push(DagTimelineSegment {
         start,
         end,
