@@ -1218,11 +1218,12 @@ pub struct DagParallelProfile {
 impl DagParallelProfile {
     /// Create a cross-run parallel stats aggregator.
     ///
-    /// Unlike [`crate::DagProfile::new`], `sample_capacity == 0` is clamped to `1`
-    /// so percentile utilization samples always remain non-empty.
+    /// Matching [`crate::DagProfile::new`], `sample_capacity == 0` disables
+    /// retaining per-run utilization samples while still aggregating all totals
+    /// and per-worker counters.
     pub fn new(sample_capacity: usize) -> Self {
         Self {
-            sample_capacity: sample_capacity.max(1),
+            sample_capacity,
             samples: VecDeque::new(),
             runs: 0,
             idle_runs: 0,
@@ -1321,9 +1322,11 @@ impl DagParallelProfile {
                 self.worker_tasks[worker.worker] += worker.tasks;
             }
         }
-        self.samples.push_back(DagParallelSample::from(stats));
-        while self.samples.len() > self.sample_capacity {
-            self.samples.pop_front();
+        if self.sample_capacity > 0 {
+            self.samples.push_back(DagParallelSample::from(stats));
+            while self.samples.len() > self.sample_capacity {
+                self.samples.pop_front();
+            }
         }
     }
 

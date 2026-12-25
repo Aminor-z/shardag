@@ -63,8 +63,10 @@ pub enum DynamicError {
     KeyConflict { key: GraphKey },
     /// Attempted to mutate dynamic graphs outside a step boundary.
     NotAtStepBoundary,
-    /// `max_graphs` or `max_registrations_per_step` was outside `1..=u32::MAX`.
-    InvalidLimit { max_graphs: usize },
+    /// `max_graphs` was outside `1..=u32::MAX`.
+    InvalidMaxGraphs { value: usize },
+    /// `max_registrations_per_step` was outside `1..=u32::MAX`.
+    InvalidMaxRegistrationsPerStep { value: usize },
     /// All `u32::MAX + 1` dynamic graph slots have been allocated and retired.
     SlotSpaceExhausted,
 }
@@ -87,10 +89,16 @@ impl std::fmt::Display for DynamicError {
             DynamicError::NotAtStepBoundary => {
                 write!(f, "dynamic graphs may only be mutated at a step boundary")
             }
-            DynamicError::InvalidLimit { max_graphs } => {
+            DynamicError::InvalidMaxGraphs { value } => {
                 write!(
                     f,
-                    "dynamic graph limit / per-step quota {max_graphs} must be within 1..=u32::MAX"
+                    "dynamic graph max_graphs {value} must be within 1..=u32::MAX"
+                )
+            }
+            DynamicError::InvalidMaxRegistrationsPerStep { value } => {
+                write!(
+                    f,
+                    "dynamic graph max_registrations_per_step {value} must be within 1..=u32::MAX"
                 )
             }
             DynamicError::SlotSpaceExhausted => {
@@ -135,15 +143,16 @@ impl DynamicGraphs {
     /// Construct a new registry.
     ///
     /// # Errors
-    /// Returns [`DynamicError::InvalidLimit`] when `max_graphs` or
+    /// Returns [`DynamicError::InvalidMaxGraphs`] when `max_graphs` is outside
+    /// `1..=u32::MAX`, or [`DynamicError::InvalidMaxRegistrationsPerStep`] when
     /// `max_registrations_per_step` is outside `1..=u32::MAX`.
     pub fn new(max_graphs: usize, max_registrations_per_step: usize) -> Result<Self, DynamicError> {
         if max_graphs == 0 || max_graphs > u32::MAX as usize {
-            return Err(DynamicError::InvalidLimit { max_graphs });
+            return Err(DynamicError::InvalidMaxGraphs { value: max_graphs });
         }
         if max_registrations_per_step == 0 || max_registrations_per_step > u32::MAX as usize {
-            return Err(DynamicError::InvalidLimit {
-                max_graphs: max_registrations_per_step,
+            return Err(DynamicError::InvalidMaxRegistrationsPerStep {
+                value: max_registrations_per_step,
             });
         }
         Ok(DynamicGraphs {
@@ -418,11 +427,15 @@ mod tests {
     fn invalid_graph_limits_are_returned_not_panicked() {
         assert!(matches!(
             DynamicGraphs::new(0, 1),
-            Err(DynamicError::InvalidLimit { max_graphs: 0 })
+            Err(DynamicError::InvalidMaxGraphs { value: 0 })
         ));
         assert!(matches!(
             DynamicGraphs::new(u32::MAX as usize + 1, 1),
-            Err(DynamicError::InvalidLimit { .. })
+            Err(DynamicError::InvalidMaxGraphs { .. })
+        ));
+        assert!(matches!(
+            DynamicGraphs::new(1, 0),
+            Err(DynamicError::InvalidMaxRegistrationsPerStep { value: 0 })
         ));
     }
 }

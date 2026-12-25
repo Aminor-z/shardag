@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use shardag_graph::{
     AlignedAtomicU64, Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PREEMPT_BIT_CANCELLED,
-    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PREEMPT_SCORE_SHIFT, PruneReason, ResourceId,
-    TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
-    pack_preempt_score, pack_preempt_top_score, validate_and_record_outputs_ref,
+    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PREEMPT_SCORE_SHIFT, PREEMPT_STOP_MASK,
+    PruneReason, ResourceId, TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput,
+    TaskOutputs, TaskResult, pack_preempt_score, pack_preempt_top_score,
+    validate_and_record_outputs_ref,
 };
 use shardag_plan::{CompiledDag, CompiledPlan};
 
@@ -978,7 +979,6 @@ struct Job {
     state: Mutex<Runtime>,
     outputs: Arc<RwLock<OutputStore>>,
     context: TaskContext,
-    cancel: Arc<AtomicBool>,
     preempt_flags: Arc<std::sync::atomic::AtomicU8>,
     options: RunOptions,
     external_router: Option<Arc<ExternalRouter>>,
@@ -1001,11 +1001,11 @@ impl Job {
         slot: usize,
         plan: Arc<CompiledPlan>,
         options: RunOptions,
+        owned_input: Option<Box<dyn Any + Send + Sync>>,
         profiled: bool,
         external_router: Option<Arc<ExternalRouter>>,
         compute: Option<Arc<ComputeExecutor>>,
         preempt: Arc<AtomicBool>,
-        cancel: Arc<AtomicBool>,
         top_score: Option<Arc<AlignedAtomicU64>>,
         priority_hints: Option<Arc<Vec<u8>>>,
         empty_events: &Arc<Mutex<EventStore>>,
@@ -1118,20 +1118,19 @@ impl Job {
             (Arc::clone(empty_events), Arc::clone(empty_event_emits))
         };
         let preempt_flags = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let mut context = TaskContext::new(
+        let priority_preempt = top_score.map(|top| (top, tier, job_id));
+        let context = TaskContext::new(
             Arc::clone(&outputs),
             events,
             Arc::clone(plan.layout()),
             Arc::clone(plan.liveness()),
             options.env.clone(),
-            Arc::clone(&cancel),
-            preempt,
+            owned_input,
+            Arc::clone(&preempt_flags),
+            Some(preempt),
+            priority_preempt,
             event_emits,
-        )
-        .with_preempt_flags(Arc::clone(&preempt_flags));
-        if let Some(top_score) = top_score {
-            context = context.with_priority_preempt(top_score, tier, job_id);
-        }
+        );
 
         let mut ready_bits = [0u64; 4];
         for &id in plan.initial_ready() {
@@ -1193,7 +1192,6 @@ impl Job {
             tier,
             outputs,
             context,
-            cancel,
             preempt_flags,
             options,
             external_router,
@@ -1870,11 +1868,11 @@ impl DagRunner {
             reservation.slot,
             Arc::clone(compiled.plan()),
             options,
+            None,
             profiled,
             router,
             compute,
             Arc::clone(&self.shared.preempt),
-            Arc::new(AtomicBool::new(false)),
             None,
             None,
             &self.empty_events,
@@ -1908,6 +1906,22 @@ impl DagRunner {
         self.run_compiled_with_timeout(compiled, options, DEFAULT_WAIT_TIMEOUT)
     }
 
+    /// Execute one run with a single-consumer owned input exposed via
+    /// [`TaskContext::take_owned_input`] (keeps [`RunOptions`] `Clone`).
+    pub fn run_compiled_with_owned_input(
+        &self,
+        compiled: &CompiledDag,
+        options: RunOptions,
+        owned_input: Box<dyn Any + Send + Sync>,
+    ) -> Result<RunReport, RunError> {
+        self.run_compiled_with_owned_and_timeout(
+            compiled,
+            options,
+            Some(owned_input),
+            DEFAULT_WAIT_TIMEOUT,
+        )
+    }
+
     /// Bounded execution entry returning [`RunError::TimedOut`] if admission
     /// wait, job execution, or post-completion lease wait exceeds `wait_timeout`,
     /// [`RunError::Busy`] if the bounded admission queue is full (or
@@ -1919,6 +1933,16 @@ impl DagRunner {
         &self,
         compiled: &CompiledDag,
         options: RunOptions,
+        wait_timeout: Duration,
+    ) -> Result<RunReport, RunError> {
+        self.run_compiled_with_owned_and_timeout(compiled, options, None, wait_timeout)
+    }
+
+    fn run_compiled_with_owned_and_timeout(
+        &self,
+        compiled: &CompiledDag,
+        options: RunOptions,
+        owned_input: Option<Box<dyn Any + Send + Sync>>,
         wait_timeout: Duration,
     ) -> Result<RunReport, RunError> {
         let deadline = Instant::now().checked_add(wait_timeout);
@@ -1954,11 +1978,11 @@ impl DagRunner {
             reservation.slot,
             Arc::clone(compiled.plan()),
             options,
+            owned_input,
             profiled,
             router,
             compute,
             Arc::clone(&self.shared.preempt),
-            Arc::new(AtomicBool::new(false)),
             Some(Arc::clone(&self.shared.top_score)),
             priority_hints,
             &self.empty_events,
@@ -2354,7 +2378,6 @@ impl DagRunner {
     fn retire_and_cancel_job_with_reason(&self, job: &Arc<Job>, reason_bit: u8) {
         self.mark_slot_retiring(job.slot, job.job_id);
         job.preempt_flags.fetch_or(reason_bit, Ordering::Release);
-        job.cancel.store(true, Ordering::Release);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             cancel_in_flight_external(job);
         }));
@@ -2504,6 +2527,33 @@ impl DagRunner {
         let _drain_guard = DrainGuard(&self.shared);
         let deadline = Instant::now().checked_add(timeout);
         self.wait_total_leases(deadline, timeout)
+    }
+
+    fn wait_workers_exited(&self, deadline: Option<Instant>) -> bool {
+        let mut index = lock(&self.shared.index);
+        loop {
+            if self.shared.live.0.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (next, _) = self
+                    .shared
+                    .leases_cv
+                    .wait_timeout(index, (deadline - now).min(POLL_SLICE))
+                    .unwrap_or_else(recover_poisoned);
+                index = next;
+            } else {
+                index = self
+                    .shared
+                    .leases_cv
+                    .wait(index)
+                    .unwrap_or_else(recover_poisoned);
+            }
+        }
     }
 
     fn wait_total_leases(
@@ -2659,19 +2709,17 @@ impl Drop for DagRunner {
                 PREEMPT_BIT_SHUTDOWN | PREEMPT_BIT_CANCELLED,
                 Ordering::Release,
             );
-            job.cancel.store(true, Ordering::Release);
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cancel_in_flight_external(job);
             }));
         }
         self.shared.cv.notify_all();
         self.shared.admission_cv.notify_all();
-        let drained = self
-            .wait_total_leases(
-                Instant::now().checked_add(DEFAULT_SHUTDOWN_TIMEOUT),
-                DEFAULT_SHUTDOWN_TIMEOUT,
-            )
-            .is_ok();
+        // Wait for ALL worker threads to actually exit (not merely drop job leases)
+        // so workers helping a hung `ComputeExecutor` shard (`total_leases == 0`)
+        // cannot hang `handle.join()` indefinitely.
+        let drained =
+            self.wait_workers_exited(Instant::now().checked_add(DEFAULT_SHUTDOWN_TIMEOUT));
         let handles = std::mem::take(&mut *lock(&self.handles));
         if drained {
             for handle in handles {
@@ -2679,8 +2727,9 @@ impl Drop for DagRunner {
             }
         } else {
             eprintln!(
-                "DagRunner::drop: workers still active after {:?} ({} lease(s)); \
+                "DagRunner::drop: {} worker thread(s) still active after {:?} ({} lease(s)); \
                  detaching workers instead of joining forever",
+                self.live_workers(),
                 DEFAULT_SHUTDOWN_TIMEOUT,
                 self.active_workers()
             );
@@ -4127,12 +4176,13 @@ impl Drop for LiveWorker<'_> {
             .0
             .live
             .0
-            .fetch_sub(1, Ordering::Release)
+            .fetch_sub(1, Ordering::AcqRel)
             .saturating_sub(1);
         if remaining == 0 {
             let index = lock(&self.0.index);
             drop(index);
             self.0.admission_cv.notify_all();
+            self.0.leases_cv.notify_all();
         }
     }
 }
@@ -4247,7 +4297,8 @@ fn force_finish(job: &Job, shared: &PoolShared) -> bool {
 #[cold]
 fn abort_locked(job: &Job, rt: &mut Runtime) {
     rt.aborted = true;
-    job.cancel.store(true, Ordering::Release);
+    job.preempt_flags
+        .fetch_or(PREEMPT_BIT_CANCELLED, Ordering::Release);
     for (word, bits_ref) in rt.ready_bits.iter_mut().enumerate() {
         let mut bits = *bits_ref;
         while bits != 0 {
@@ -4886,7 +4937,6 @@ fn expire_external_deadlines<const PROFILED: bool>(
         if job.options.failure_policy == FailurePolicy::AbortRun {
             job.preempt_flags
                 .fetch_or(PREEMPT_BIT_TIMED_OUT, Ordering::Release);
-            job.cancel.store(true, Ordering::Release);
         }
         push_external_span::<PROFILED>(
             job,
@@ -5223,7 +5273,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         }
         if let Some(compute) = job.compute.as_deref()
             && compute.has_active_dispatch()
-            && !job.cancel.load(Ordering::Acquire)
+            && (job.preempt_flags.load(Ordering::Acquire) & PREEMPT_STOP_MASK) == 0
         {
             let phase_started = trace_now::<PROFILED>(job);
             let status = compute.try_help_one_status(worker);
@@ -5262,7 +5312,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 execute_finalize_actions(job, shared, actions, &[], &[], &mut garbage);
                 return finish;
             }
-            if job.cancel.load(Ordering::Acquire) {
+            if (job.preempt_flags.load(Ordering::Acquire) & PREEMPT_STOP_MASK) != 0 {
                 return false;
             }
 
@@ -5824,16 +5874,11 @@ fn propagate_skip(
             continue;
         }
         rt.state[next.index()] = TaskState::Skipped;
-        if rt.indegree[next.index()] == 0 {
-            let level = rt.priorities[next.index()] as usize;
-            let bucket = &mut rt.ready[level];
-            if let Some(pos) = bucket.iter().position(|&cand| cand == next) {
-                bucket.remove(pos);
-                if bucket.is_empty() {
-                    rt.ready_bits[level / 64] &= !(1u64 << (level % 64));
-                }
-            }
-        }
+        debug_assert_ne!(
+            rt.indegree[next.index()],
+            0,
+            "pending dependent of a skipped/pruned task cannot have indegree == 0"
+        );
         rt.skipped.push(SkippedTask { id: next, reason });
         // Release dead-branch upstream outputs early. Producers still running
         // or awaiting external will drop their orphaned output in

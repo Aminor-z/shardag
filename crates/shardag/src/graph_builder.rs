@@ -44,6 +44,7 @@ use crate::error::DagError;
 /// ```
 pub struct DagGraph<I, E = ()> {
     registry: DagRegistry,
+    input_node_count: usize,
     _marker: PhantomData<fn() -> (I, E)>,
 }
 
@@ -54,6 +55,7 @@ pub struct DagGraph<I, E = ()> {
 pub struct GraphRun<I, O, E = ()> {
     graph: CompiledGraph<I, E>,
     output: Output<O>,
+    uses_owned_input: bool,
 }
 
 impl<I, O, E> GraphRun<I, O, E>
@@ -61,12 +63,22 @@ where
     I: Any + Send + Sync + 'static,
     O: Any + Send + Sync + 'static,
 {
+    #[inline]
+    fn exec_report(&self, input: I) -> Result<RunReport, DagError> {
+        let res = if self.uses_owned_input {
+            self.graph.run_with_owned_input(input)
+        } else {
+            self.graph.run(input)
+        };
+        res.map_err(DagError::Run)
+    }
+
     /// Execute one run and move the registered `!Clone` output out directly,
     /// discarding detailed extraction error reasons into `RunError::MissingOutput`.
     /// Use [`Self::try_run_owned`] to preserve the [`TaskError`].
     #[inline]
     pub fn run_owned(&self, input: I) -> Result<O, DagError> {
-        let mut report = self.graph.run(input).map_err(DagError::Run)?;
+        let mut report = self.exec_report(input)?;
         report.take_output_owned(self.output).map_err(|_| {
             DagError::Run(shardag_exec::RunError::MissingOutput {
                 task: self.output.task(),
@@ -78,14 +90,14 @@ where
     /// preserving the detailed [`TaskError`] on extraction failure.
     #[inline]
     pub fn try_run_owned(&self, input: I) -> Result<Result<O, TaskError>, DagError> {
-        let mut report = self.graph.run(input).map_err(DagError::Run)?;
+        let mut report = self.exec_report(input)?;
         Ok(report.take_output_owned(self.output))
     }
 
     /// Execute one run and return the full [`RunReport`].
     #[inline]
     pub fn run_report(&self, input: I) -> Result<RunReport, DagError> {
-        self.graph.run(input).map_err(DagError::Run)
+        self.exec_report(input)
     }
 
     #[inline]
@@ -149,12 +161,12 @@ where
     I: Any + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
 {
-    /// Execute one run and return the registered output directly.
+    /// Execute one run and return the registered output directly (zero-clone
+    /// input partitioning when the graph uses [`DagGraph::input`]).
     #[inline]
     pub fn run(&self, input: I) -> Result<O, DagError> {
-        self.graph
-            .run_output(input, self.output)
-            .map_err(DagError::Run)
+        let mut report = self.exec_report(input)?;
+        take_required_output(&mut report, self.output)
     }
 }
 
@@ -229,6 +241,7 @@ where
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
             registry: DagRegistry::new(namespace),
+            input_node_count: 0,
             _marker: PhantomData,
         }
     }
@@ -463,10 +476,15 @@ where
         O: Any + Send + Sync + 'static,
     {
         self.retain_output(output);
+        let uses_owned_input = self.input_node_count == 1;
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
         let runner = DagRunner::new(workers).map_err(DagError::Runner)?;
         let graph = CompiledGraph::new(dag, runner);
-        Ok(GraphRun { graph, output })
+        Ok(GraphRun {
+            graph,
+            output,
+            uses_owned_input,
+        })
     }
 
     /// Compile a single-output graph: `graph.run(input)` returns `O` directly.
@@ -746,17 +764,100 @@ fn take_required_output<O: Any + Clone + Send + Sync + 'static>(
 impl<T, O, E> GraphRun<Vec<T>, O, E>
 where
     T: Any + Send + Sync + 'static,
+    O: Any + Send + Sync + 'static,
+{
+    /// Run from shared input and return the full [`RunReport`].
+    #[inline]
+    pub fn run_shared_report(&self, input: Arc<Vec<T>>) -> Result<RunReport, DagError> {
+        self.graph
+            .runner()
+            .run_compiled_with_env(self.graph.dag(), input)
+            .map_err(DagError::Run)
+    }
+
+    /// Run from shared input and move the `!Clone` output out directly.
+    #[inline]
+    pub fn run_shared_owned(&self, input: Arc<Vec<T>>) -> Result<O, DagError> {
+        let mut report = self.run_shared_report(input)?;
+        report.take_output_owned(self.output).map_err(|_| {
+            DagError::Run(shardag_exec::RunError::MissingOutput {
+                task: self.output.task(),
+            })
+        })
+    }
+
+    /// Run from shared input and move the `!Clone` output out directly,
+    /// preserving the detailed [`TaskError`].
+    #[inline]
+    pub fn try_run_shared_owned(
+        &self,
+        input: Arc<Vec<T>>,
+    ) -> Result<Result<O, TaskError>, DagError> {
+        let mut report = self.run_shared_report(input)?;
+        Ok(report.take_output_owned(self.output))
+    }
+}
+
+impl<T, O, E> GraphRun<Vec<T>, O, E>
+where
+    T: Any + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
 {
     /// Run from shared input without cloning the underlying vector.
     #[inline]
     pub fn run_shared(&self, input: Arc<Vec<T>>) -> Result<O, DagError> {
-        let mut report = self
-            .graph
-            .runner()
-            .run_compiled_with_env(self.graph.dag(), input)
-            .map_err(DagError::Run)?;
+        let mut report = self.run_shared_report(input)?;
         take_required_output(&mut report, self.output)
+    }
+}
+
+impl<T, O, E> GraphRun<Vec<T>, O, E>
+where
+    T: Any + Send + Sync + 'static,
+    O: Any + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
+{
+    /// Run from shared input paired with a shared environment (`GraphEnv<Vec<T>, E>`)
+    /// and return the full [`RunReport`].
+    #[inline]
+    pub fn run_shared_report_with_env(
+        &self,
+        input: Arc<Vec<T>>,
+        env: Arc<E>,
+    ) -> Result<RunReport, DagError> {
+        let combined = Arc::new(GraphEnv { input, env });
+        self.graph
+            .runner()
+            .run_compiled_with_env(self.graph.dag(), combined)
+            .map_err(DagError::Run)
+    }
+
+    /// Run from shared input paired with a shared environment and move the
+    /// `!Clone` output out directly.
+    #[inline]
+    pub fn run_shared_owned_with_env(
+        &self,
+        input: Arc<Vec<T>>,
+        env: Arc<E>,
+    ) -> Result<O, DagError> {
+        let mut report = self.run_shared_report_with_env(input, env)?;
+        report.take_output_owned(self.output).map_err(|_| {
+            DagError::Run(shardag_exec::RunError::MissingOutput {
+                task: self.output.task(),
+            })
+        })
+    }
+
+    /// Run from shared input paired with a shared environment and move the
+    /// `!Clone` output out directly, preserving the detailed [`TaskError`].
+    #[inline]
+    pub fn try_run_shared_owned_with_env(
+        &self,
+        input: Arc<Vec<T>>,
+        env: Arc<E>,
+    ) -> Result<Result<O, TaskError>, DagError> {
+        let mut report = self.run_shared_report_with_env(input, env)?;
+        Ok(report.take_output_owned(self.output))
     }
 }
 
@@ -770,12 +871,7 @@ where
     /// without cloning the underlying vector.
     #[inline]
     pub fn run_shared_with_env(&self, input: Arc<Vec<T>>, env: Arc<E>) -> Result<O, DagError> {
-        let combined = Arc::new(GraphEnv { input, env });
-        let mut report = self
-            .graph
-            .runner()
-            .run_compiled_with_env(self.graph.dag(), combined)
-            .map_err(DagError::Run)?;
+        let mut report = self.run_shared_report_with_env(input, env)?;
         take_required_output(&mut report, self.output)
     }
 }
@@ -787,10 +883,11 @@ where
 {
     /// Register the graph's whole `Vec<T>` input without a projection closure.
     ///
-    /// Reads `Vec<T>` directly when called via `run`/`run_owned`/`try_run_owned`/
-    /// `run_report`/`run_slice`/`run_shared`, or `GraphEnv<Vec<T>, E>::input`
-    /// when called via `run_with_env`/`run_owned_with_env`/`try_run_owned_with_env`/
-    /// `run_report_with_env`/`run_shared_with_env`.
+    /// When a single `input`/`input_with_deps` node is registered, `run`,
+    /// `run_owned`, `try_run_owned`, `run_report`, and `run_slice` move
+    /// ownership directly via [`TaskContext::take_owned_input`] for zero-clone
+    /// partitioning (rather than populating `ctx.env::<Vec<T>>()`). Multiple
+    /// input nodes, `run_shared*`, and `*_with_env` fall back to `ctx.env`.
     pub fn input(&mut self, name: &str) -> Result<DataHandle<ShardColumns<T>>, DagError> {
         self.input_with_deps(name, &[])
     }
@@ -801,9 +898,12 @@ where
         name: &str,
         deps: &[TaskId],
     ) -> Result<DataHandle<ShardColumns<T>>, DagError> {
-        self.registry
+        let handle = self
+            .registry
             .register_data_task_with_deps(name, deps, |ctx| {
-                if let Some(input) = ctx.env::<Vec<T>>() {
+                if let Some(vec) = ctx.take_owned_input::<Vec<T>>() {
+                    DagRegistry::partition_input(vec)
+                } else if let Some(input) = ctx.env::<Vec<T>>() {
                     DagRegistry::partition_input_slice(&input)
                 } else if let Some(graph_env) = ctx.env::<GraphEnv<Vec<T>, E>>() {
                     DagRegistry::partition_input_slice(&graph_env.input)
@@ -816,6 +916,8 @@ where
                     )))
                 }
             })
-            .map_err(DagError::Registry)
+            .map_err(DagError::Registry)?;
+        self.input_node_count = self.input_node_count.saturating_add(1);
+        Ok(handle)
     }
 }

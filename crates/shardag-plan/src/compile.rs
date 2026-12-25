@@ -600,12 +600,10 @@ impl CompiledPlan {
                 layout.ensure_named(*producer, name);
             }
         }
-        for (task, name) in parts
-            .retained_outputs
-            .iter()
-            .filter(|(_, name)| name != DEFAULT_OUTPUT)
-        {
-            layout.ensure_named(*task, name);
+        for (&task, names) in &parts.retained_outputs {
+            for name in names.iter().filter(|name| name.as_str() != DEFAULT_OUTPUT) {
+                layout.ensure_named(task, name);
+            }
         }
 
         for &id in &parts.retained_ids {
@@ -651,11 +649,13 @@ impl CompiledPlan {
 
         let mut default_retained = vec![false; n];
         let mut named_retained = vec![false; layout.named_count()];
-        for (task, name) in &parts.retained_outputs {
-            if let Some(slot) = layout.slot(*task, name) {
-                match slot {
-                    OutputSlot::Default(task) => default_retained[task.index()] = true,
-                    OutputSlot::Named(slot) => named_retained[slot] = true,
+        for (&task, names) in &parts.retained_outputs {
+            for name in names {
+                if let Some(slot) = layout.slot(task, name) {
+                    match slot {
+                        OutputSlot::Default(task) => default_retained[task.index()] = true,
+                        OutputSlot::Named(slot) => named_retained[slot] = true,
+                    }
                 }
             }
         }

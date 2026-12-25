@@ -318,7 +318,7 @@ pub struct Dag {
     resource_inputs: Vec<Vec<String>>,
     declared_outputs: Vec<Vec<String>>,
     output_names: Vec<Vec<String>>,
-    retained_outputs: BTreeSet<(TaskId, String)>,
+    retained_outputs: BTreeMap<TaskId, BTreeSet<String>>,
     id_names: Vec<String>,
     id_defaults: Vec<OutputId>,
     id_outputs: Vec<Vec<OutputId>>,
@@ -367,7 +367,7 @@ pub struct DagParts {
     pub resource_inputs: Vec<Vec<String>>,
     pub declared_outputs: Vec<Vec<String>>,
     pub output_names: Vec<Vec<String>>,
-    pub retained_outputs: BTreeSet<(TaskId, String)>,
+    pub retained_outputs: BTreeMap<TaskId, BTreeSet<String>>,
     pub id_names: Vec<String>,
     pub id_defaults: Vec<OutputId>,
     pub id_outputs: Vec<Vec<OutputId>>,
@@ -494,7 +494,7 @@ impl Dag {
         &self.output_names
     }
 
-    pub fn retained_outputs(&self) -> &BTreeSet<(TaskId, String)> {
+    pub fn retained_outputs(&self) -> &BTreeMap<TaskId, BTreeSet<String>> {
         &self.retained_outputs
     }
 
@@ -646,7 +646,7 @@ pub struct DagBuilder {
     declared_outputs: Vec<Vec<String>>,
     output_names: Vec<Vec<String>>,
     external_inputs: BTreeSet<String>,
-    retained_outputs: BTreeSet<(TaskId, String)>,
+    retained_outputs: BTreeMap<TaskId, BTreeSet<String>>,
     id_names: Vec<String>,
     id_defaults: Vec<OutputId>,
     id_outputs: Vec<Vec<OutputId>>,
@@ -840,12 +840,17 @@ impl DagBuilder {
         for key in self.ext_inputs_undo.drain(cp.ext_inputs_undo_len..).rev() {
             self.external_inputs.remove(&key);
         }
-        for key in self
+        for (task, name) in self
             .retained_outputs_undo
             .drain(cp.retained_outputs_undo_len..)
             .rev()
         {
-            self.retained_outputs.remove(&key);
+            if let Some(names) = self.retained_outputs.get_mut(&task) {
+                names.remove(&name);
+                if names.is_empty() {
+                    self.retained_outputs.remove(&task);
+                }
+            }
         }
         for key in self
             .retained_ids_undo
@@ -1380,14 +1385,13 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        if self.checkpoint_depth > 0 {
-            let key = (task, output.to_string());
-            if !self.retained_outputs.contains(&key) {
-                self.retained_outputs_undo.push(key.clone());
-                self.retained_outputs.insert(key);
+        let names = self.retained_outputs.entry(task).or_default();
+        if !names.contains(output) {
+            let owned = output.to_string();
+            if self.checkpoint_depth > 0 {
+                self.retained_outputs_undo.push((task, owned.clone()));
             }
-        } else {
-            self.retained_outputs.insert((task, output.to_string()));
+            names.insert(owned);
         }
     }
 
@@ -2764,5 +2768,41 @@ mod tests {
         builder.commit_checkpoint(cp2);
         assert_eq!(builder.priorities[0], 12);
         assert!(builder.priority_undo.is_empty());
+    }
+
+    #[test]
+    fn retained_outputs_map_rollback_preserves_siblings_and_cleans_empty_entry() {
+        let mut b = DagBuilder::new();
+        let a = b.add("a", |_| {
+            Ok(TaskOutputs::new().with("o1", 1u32).with("o2", 2u32))
+        });
+        b.retain_output(a, "o1");
+        b.retain_output(a, "o1"); // duplicate must be idempotent
+        assert!(b.retained_outputs_undo.is_empty());
+        let cp1 = b.checkpoint();
+        b.retain_output(a, "o2");
+        b.retain_output(a, "o2"); // duplicate under checkpoint must not push undo
+        assert_eq!(b.retained_outputs_undo.len(), 1);
+        b.rollback(cp1);
+        let dag1 = b.build().unwrap();
+        assert_eq!(dag1.retained_outputs().len(), 1);
+        assert_eq!(
+            dag1.retained_outputs()[&a]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["o1"]
+        );
+
+        let mut b2 = DagBuilder::new();
+        let x = b2.add("x", |_| Ok(TaskOutputs::new().with("only", 1u32)));
+        let cp = b2.checkpoint();
+        b2.retain_output(x, "only");
+        b2.rollback(cp);
+        let dag2 = b2.build().unwrap();
+        assert!(
+            dag2.retained_outputs().is_empty(),
+            "rolling back the last output must remove the empty TaskId entry"
+        );
     }
 }

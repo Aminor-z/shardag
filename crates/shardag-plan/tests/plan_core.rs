@@ -259,7 +259,7 @@ fn from_dag_owned_matches_compile_and_exposes_precomputed_metadata() {
 fn phase2_dynamic_limits_deferred_counting_and_id_output_edges() {
     assert!(matches!(
         DynamicGraphs::new(4, 0),
-        Err(DynamicError::InvalidLimit { max_graphs: 0 })
+        Err(DynamicError::InvalidMaxRegistrationsPerStep { value: 0 })
     ));
 
     let mut b = DagBuilder::new();
@@ -366,10 +366,10 @@ fn audit4_dynamic_graphs_rejects_invalid_registration_limits() {
 
     assert!(matches!(
         DynamicGraphs::new(4, 0),
-        Err(DynamicError::InvalidLimit { .. })
+        Err(DynamicError::InvalidMaxRegistrationsPerStep { value: 0 })
     ));
     assert!(matches!(
         DynamicGraphs::new(4, (u32::MAX as usize) + 1),
-        Err(DynamicError::InvalidLimit { .. })
+        Err(DynamicError::InvalidMaxRegistrationsPerStep { .. })
     ));
 }

@@ -206,4 +206,13 @@ fn zero_sample_capacity_disables_sampling_and_percentiles_use_rounded_index() {
     let snap = prof.snapshot();
     assert_eq!(snap.nodes[0].p50, Duration::from_millis(3));
     assert_eq!(snap.nodes[0].p99, Duration::from_millis(4));
+
+    // 3. DagParallelProfile::new(0) also disables sample retention.
+    let mut par_no_samples = shardag_viz::parallel::DagParallelProfile::new(0);
+    assert!(par_no_samples.record(&r, 1).is_some());
+    let par_snap = par_no_samples.snapshot();
+    assert_eq!(par_snap.runs, 1);
+    assert_eq!(par_snap.p50_worker_utilization, 0.0);
+    assert_eq!(par_snap.p99_worker_utilization, 0.0);
+    assert_eq!(par_snap.max_concurrency, 0);
 }

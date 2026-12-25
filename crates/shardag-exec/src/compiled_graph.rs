@@ -60,6 +60,19 @@ where
         &self.runner
     }
 
+    /// Execute one run and return the full [`RunReport`], injecting `input` into
+    /// the single-consumer owned input slot (`TaskContext::take_owned_input`) for
+    /// zero-clone partitioning in `DagGraph<Vec<T>, E>::input`.
+    #[inline]
+    pub fn run_with_owned_input(&self, input: I) -> Result<RunReport, RunError> {
+        let options = crate::runner::RunOptions {
+            collect_timings: true,
+            ..crate::runner::RunOptions::default()
+        };
+        self.runner
+            .run_compiled_with_owned_input(&self.dag, options, Box::new(input))
+    }
+
     /// Execute one run using the graph-owned worker pool (enables `collect_timings`
     /// on `Profiled` runners via [`crate::runner::RunOptions::with_env`]).
     #[inline]

@@ -1,22 +1,24 @@
 //! Convenience prelude for common `shardag` workflows.
 
 pub use crate::{
-    AdmissionConfig, CompileRegistryExt, CompiledDag, CompiledGraph, CompletionSink,
-    ComputeExecutor, ComputeSpan, DEFAULT_OUTPUT, Dag, DagBuilder, DagError, DagGraph, DagModules,
-    DagRegistry, DagRunner, DagRunnerError, DagRunnerMode, DeviceClass, DynExternalJob,
-    DynamicError, DynamicGraphs, EnvKey, EventBus, EventBusError, EventTopic, ExecKind,
-    ExternalBackend, ExternalCallHandle, ExternalOp, ExternalPayload, ExternalQueue,
-    ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission, ExternalSubmitRequest,
-    Failure, FailurePolicy, ForkJoin, ForkJoinError, GraphEnv, GraphError, GraphHandle, GraphId,
-    GraphKey, GraphRun, ManualExternalBackend, OrderShim, Output, OutputHandle, OutputId,
-    OutputKey, OwnedReq, PipelinedBackend, PipelinedCompletion, PipelinedRequest, PlanDiagnostics,
-    PreemptReason, PruneReason, RegistryError, ResourceId, ResourceLock, RunError, RunOptions,
+    AdmissionConfig, AlignedAtomicU64, CancelSignal, CompileRegistryExt, CompiledDag,
+    CompiledGraph, CompletionSink, ComputeExecutor, ComputeSpan, DEFAULT_OUTPUT, Dag, DagBuilder,
+    DagError, DagGraph, DagModules, DagRegistry, DagRunner, DagRunnerError, DagRunnerMode,
+    DagTaskGroup, DataHandle, DeviceClass, DynExternalJob, DynamicError, DynamicGraphs, EnvKey,
+    EventBus, EventBusError, EventTopic, ExecKind, ExternalBackend, ExternalCallHandle, ExternalOp,
+    ExternalPayload, ExternalQueue, ExternalResult, ExternalRouter, ExternalSpan,
+    ExternalSubmission, ExternalSubmitRequest, Failure, FailurePolicy, ForkJoin, ForkJoinError,
+    GraphEnv, GraphError, GraphHandle, GraphId, GraphKey, GraphRun, ManualExternalBackend,
+    OrderShim, Output, OutputHandle, OutputId, OutputKey, OwnedReq, PREEMPT_STOP_MASK,
+    PipelinedBackend, PipelinedCompletion, PipelinedRequest, PlanDiagnostics, PreemptReason,
+    PreemptToken, PruneReason, RegistryError, ResourceId, ResourceLock, RunError, RunOptions,
     RunReport, ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, SubprocessBackend,
     SubprocessConfig, SubprocessRequest, SubprocessResponse, SymbolHandle, TaskContext, TaskError,
-    TaskId, TaskOutputs, TaskResult, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
-    ThreadedPipelinedBackend, TypedOutput, TypedSymbol, WorkerPhase, WorkerSpan, compile_registry,
-    local_dispatch_active, named_output, output, run_subprocess_worker_loop,
-    run_subprocess_worker_loop_with_limit,
+    TaskId, TaskOutputs, TaskRegistration, TaskResult, TaskTiming, TaskTraceGuard,
+    ThreadedExternalBackend, ThreadedPipelinedBackend, TypedOutput, TypedSymbol, WorkerPhase,
+    WorkerSpan, compile_registry, local_dispatch_active, named_output, output,
+    run_subprocess_multiplexed_worker_loop, run_subprocess_multiplexed_worker_loop_with_limit,
+    run_subprocess_worker_loop, run_subprocess_worker_loop_with_limit,
 };
 
 #[cfg(feature = "viz")]

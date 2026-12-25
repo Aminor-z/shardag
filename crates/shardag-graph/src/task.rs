@@ -1591,9 +1591,8 @@ impl From<PreemptReason> for TaskError {
 /// Suppressed while [`local_dispatch_active()`] is `true`.
 pub const PREEMPT_BIT_COMPUTE: u8 = 1 << 0;
 /// Bitmask flag for [`PreemptReason::HigherPriority`].
-/// `DagRunner` prefers live `top_score` comparison via
-/// [`TaskContext::with_priority_preempt`]; this bit remains supported for
-/// direct bitmask callers.
+/// `DagRunner` prefers live `top_score` comparison passed to
+/// [`TaskContext::new`]; this bit remains supported for direct bitmask callers.
 pub const PREEMPT_BIT_HIGHER_PRIORITY: u8 = 1 << 1;
 /// Bitmask flag for [`PreemptReason::Cancelled`].
 pub const PREEMPT_BIT_CANCELLED: u8 = 1 << 2;
@@ -1601,6 +1600,77 @@ pub const PREEMPT_BIT_CANCELLED: u8 = 1 << 2;
 pub const PREEMPT_BIT_TIMED_OUT: u8 = 1 << 3;
 /// Bitmask flag for [`PreemptReason::Shutdown`] (highest precedence).
 pub const PREEMPT_BIT_SHUTDOWN: u8 = 1 << 4;
+/// Bitmask matching any terminal stop signal (`Cancelled | TimedOut | Shutdown`).
+pub const PREEMPT_STOP_MASK: u8 =
+    PREEMPT_BIT_CANCELLED | PREEMPT_BIT_TIMED_OUT | PREEMPT_BIT_SHUTDOWN;
+
+/// Check whether `bits` contains any terminal stop bit.
+#[inline]
+pub fn is_stopped_mask(bits: u8) -> bool {
+    (bits & PREEMPT_STOP_MASK) != 0
+}
+
+/// Shared cancellation signal accepted by `ComputeExecutor::run_preemptible`
+/// and `ComputeExecutor::run_on_staged_preemptible`.
+pub trait CancelSignal: Sync {
+    fn is_cancelled(&self) -> bool;
+    #[doc(hidden)]
+    fn as_raw_flag(&self) -> (*const (), u8);
+}
+
+impl CancelSignal for std::sync::atomic::AtomicBool {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn as_raw_flag(&self) -> (*const (), u8) {
+        (self as *const _ as *const (), 0)
+    }
+}
+
+/// Lightweight handle over a shared preemption-reason bitmask implementing
+/// [`CancelSignal`]. Returned by [`TaskContext::cancel_token`].
+#[derive(Clone, Debug)]
+pub struct PreemptToken {
+    flags: Arc<std::sync::atomic::AtomicU8>,
+    mask: u8,
+}
+
+impl PreemptToken {
+    #[inline]
+    pub fn new(flags: Arc<std::sync::atomic::AtomicU8>, mask: u8) -> Self {
+        Self { flags, mask }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        (self.flags.load(std::sync::atomic::Ordering::Acquire) & self.mask) != 0
+    }
+
+    #[inline]
+    pub fn flags(&self) -> &Arc<std::sync::atomic::AtomicU8> {
+        &self.flags
+    }
+
+    #[inline]
+    pub fn mask(&self) -> u8 {
+        self.mask
+    }
+}
+
+impl CancelSignal for PreemptToken {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        PreemptToken::is_cancelled(self)
+    }
+
+    #[inline]
+    fn as_raw_flag(&self) -> (*const (), u8) {
+        (Arc::as_ptr(&self.flags) as *const (), self.mask)
+    }
+}
 
 /// 64-byte aligned `AtomicU64` preventing false sharing when shared via `Arc`.
 #[repr(align(64))]
@@ -1647,9 +1717,13 @@ struct ContextShared {
     layout: Arc<OutputLayout>,
     liveness: Arc<OutputLiveness>,
     env: Option<Arc<dyn Any + Send + Sync>>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-    preempt: Arc<std::sync::atomic::AtomicBool>,
-    preempt_flags: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// Single-consumer owned graph input slot (moved out via
+    /// [`TaskContext::take_owned_input`] for zero-clone `DagGraph::input`).
+    owned_input: Option<Mutex<Option<Box<dyn Any + Send + Sync>>>>,
+    /// Single authoritative preemption bitmask (`SHUTDOWN | TIMED_OUT | CANCELLED | HIGHER_PRIORITY | COMPUTE`).
+    preempt_flags: Arc<std::sync::atomic::AtomicU8>,
+    /// Optional runner-level compute preemption flag (shared across jobs on one runner).
+    compute_preempt: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// `(pool_top_score_and_job_tag, job_tier, job_tag)` for live cross-job
     /// [`PreemptReason::HigherPriority`] checks without intra-job false hits.
     priority_preempt: Option<(Arc<AlignedAtomicU64>, u8, u64)>,
@@ -1672,8 +1746,10 @@ impl TaskContext {
         layout: Arc<OutputLayout>,
         liveness: Arc<OutputLiveness>,
         env: Option<Arc<dyn Any + Send + Sync>>,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-        preempt: Arc<std::sync::atomic::AtomicBool>,
+        owned_input: Option<Box<dyn Any + Send + Sync>>,
+        preempt_flags: Arc<std::sync::atomic::AtomicU8>,
+        compute_preempt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        priority_preempt: Option<(Arc<AlignedAtomicU64>, u8, u64)>,
         event_emits: Arc<Vec<Vec<(String, String)>>>,
     ) -> Self {
         TaskContext {
@@ -1683,57 +1759,16 @@ impl TaskContext {
                 layout,
                 liveness,
                 env,
-                cancelled,
-                preempt,
-                preempt_flags: None,
-                priority_preempt: None,
+                owned_input: owned_input.map(|input| Mutex::new(Some(input))),
+                preempt_flags,
+                compute_preempt,
+                priority_preempt: priority_preempt
+                    .map(|(top, tier, job_id)| (top, tier, job_id & PREEMPT_JOB_TAG_MASK)),
                 event_emits,
             }),
             task: TaskId::MAX,
             task_prio: u8::MAX,
         }
-    }
-
-    fn shared_mut(&mut self) -> &mut ContextShared {
-        if Arc::strong_count(&self.shared) != 1 {
-            let prev = &*self.shared;
-            self.shared = Arc::new(ContextShared {
-                outputs: Arc::clone(&prev.outputs),
-                events: Arc::clone(&prev.events),
-                layout: Arc::clone(&prev.layout),
-                liveness: Arc::clone(&prev.liveness),
-                env: prev.env.clone(),
-                cancelled: Arc::clone(&prev.cancelled),
-                preempt: Arc::clone(&prev.preempt),
-                preempt_flags: prev.preempt_flags.clone(),
-                priority_preempt: prev.priority_preempt.clone(),
-                event_emits: Arc::clone(&prev.event_emits),
-            });
-        }
-        Arc::get_mut(&mut self.shared).expect("unique ContextShared")
-    }
-
-    /// Attach a shared preemption-reason bitmask (populated by `DagRunner`).
-    pub fn with_preempt_flags(mut self, preempt_flags: Arc<std::sync::atomic::AtomicU8>) -> Self {
-        self.shared_mut().preempt_flags = Some(preempt_flags);
-        self
-    }
-
-    /// Attach a live pool `top_score` atomic, job tier, and job id so
-    /// [`Self::preempt_reason`] reports [`PreemptReason::HigherPriority`]
-    /// accurately for strictly higher-ranked *other* jobs without latching a
-    /// stale bit or falsely preempting tasks inside the same job.
-    ///
-    /// Packed `u64` layout: `(((1 << 16) | (tier << 8) | prio) << 47) | (job_id & ((1 << 47) - 1))`.
-    pub fn with_priority_preempt(
-        mut self,
-        top_score: Arc<AlignedAtomicU64>,
-        job_tier: u8,
-        job_id: u64,
-    ) -> Self {
-        self.shared_mut().priority_preempt =
-            Some((top_score, job_tier, job_id & PREEMPT_JOB_TAG_MASK));
-        self
     }
 
     /// Highest-severity cooperative preemption reason currently active, if any.
@@ -1742,8 +1777,7 @@ impl TaskContext {
         let bits = self
             .shared
             .preempt_flags
-            .as_ref()
-            .map_or(0, |flags| flags.load(std::sync::atomic::Ordering::Acquire));
+            .load(std::sync::atomic::Ordering::Acquire);
         if (bits & PREEMPT_BIT_SHUTDOWN) != 0 {
             return Some(PreemptReason::Shutdown);
         }
@@ -1751,24 +1785,6 @@ impl TaskContext {
             return Some(PreemptReason::TimedOut);
         }
         if (bits & PREEMPT_BIT_CANCELLED) != 0 {
-            return Some(PreemptReason::Cancelled);
-        }
-        if self
-            .shared
-            .cancelled
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            // Re-read `preempt_flags` once so writers setting reason bits
-            // before `cancelled = true` cannot transiently surface as `Cancelled`.
-            if let Some(flags) = &self.shared.preempt_flags {
-                let recheck = flags.load(std::sync::atomic::Ordering::Acquire);
-                if (recheck & PREEMPT_BIT_SHUTDOWN) != 0 {
-                    return Some(PreemptReason::Shutdown);
-                }
-                if (recheck & PREEMPT_BIT_TIMED_OUT) != 0 {
-                    return Some(PreemptReason::TimedOut);
-                }
-            }
             return Some(PreemptReason::Cancelled);
         }
         if (bits & PREEMPT_BIT_HIGHER_PRIORITY) != 0 {
@@ -1786,8 +1802,9 @@ impl TaskContext {
         if ((bits & PREEMPT_BIT_COMPUTE) != 0
             || self
                 .shared
-                .preempt
-                .load(std::sync::atomic::Ordering::Acquire))
+                .compute_preempt
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)))
             && !local_dispatch_active()
         {
             return Some(PreemptReason::Compute);
@@ -1804,15 +1821,12 @@ impl TaskContext {
         }
     }
 
-    /// Shared cancellation flag for passing into `ComputeExecutor::run_preemptible`
-    /// or external libraries.
-    ///
-    /// Reflects the underlying `AtomicBool` signaled by `DagRunner` on explicit
-    /// cancellation, wait timeout, `AbortRun` external deadline expiration, or
-    /// runner drop/shutdown.
+    /// Shared cancellation token backed by the job's single preemption bitmask
+    /// (`PREEMPT_STOP_MASK`), suitable for passing directly into
+    /// `ComputeExecutor::run_preemptible` or external libraries.
     #[inline]
-    pub fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.shared.cancelled)
+    pub fn cancel_token(&self) -> PreemptToken {
+        PreemptToken::new(Arc::clone(&self.shared.preempt_flags), PREEMPT_STOP_MASK)
     }
 
     /// True while a compute dispatch or higher-priority/cancel/timeout/shutdown
@@ -1827,13 +1841,26 @@ impl TaskContext {
     /// dropped/shut down.
     #[inline]
     pub fn cancelled(&self) -> bool {
-        const STOP_BITS: u8 = PREEMPT_BIT_CANCELLED | PREEMPT_BIT_TIMED_OUT | PREEMPT_BIT_SHUTDOWN;
-        self.shared
-            .cancelled
+        (self
+            .shared
+            .preempt_flags
             .load(std::sync::atomic::Ordering::Acquire)
-            || self.shared.preempt_flags.as_ref().is_some_and(|flags| {
-                (flags.load(std::sync::atomic::Ordering::Acquire) & STOP_BITS) != 0
-            })
+            & PREEMPT_STOP_MASK)
+            != 0
+    }
+
+    /// Take the single-consumer owned input value injected for this run without
+    /// cloning. If the stored value has a different type, it is put back intact
+    /// and `None` is returned.
+    #[inline]
+    pub fn take_owned_input<T: Any + Send + Sync>(&self) -> Option<T> {
+        let slot = self.shared.owned_input.as_ref()?;
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = guard.as_ref().is_some_and(|v| v.is::<T>());
+        if !matches {
+            return None;
+        }
+        guard.take()?.downcast::<T>().ok().map(|b| *b)
     }
 
     /// Executor plumbing: derive a task-scoped context with a single `Arc::clone`.

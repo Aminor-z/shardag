@@ -19,8 +19,10 @@ fn make_ctx(
         layout,
         liveness,
         env,
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        None,
+        None,
         Arc::new(event_emits),
     );
     (ctx, store)
@@ -139,8 +141,10 @@ fn local_dispatch_active_suppresses_self_preemption() {
         layout,
         liveness,
         None,
-        Arc::new(AtomicBool::new(false)),
-        preempt,
+        None,
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        Some(preempt),
+        None,
         Arc::new(vec![vec![]]),
     )
     .for_task(TaskId::new(0));
@@ -1204,16 +1208,22 @@ fn event_bus_same_step_is_noop_and_preempt_reason_priority_order() {
 
     // 2. PreemptReason precedence and local_dispatch_active suppression scope.
     let flags = Arc::new(AtomicU8::new(0));
-    let ctx = make_ctx(
-        1,
+    let ctx = TaskContext::new(
+        Arc::new(RwLock::new(OutputStore::new(1, 0))),
+        Arc::new(Mutex::new(EventStore::new())),
         Arc::new(OutputLayout::new(1, 0)),
         Arc::new(OutputLiveness::new(vec![false], vec![])),
         None,
-        vec![vec![]],
+        Some(Box::new(vec![10u32, 20u32])),
+        Arc::clone(&flags),
+        None,
+        None,
+        Arc::new(vec![vec![]]),
     )
-    .0
-    .for_task(TaskId::new(0))
-    .with_preempt_flags(Arc::clone(&flags));
+    .for_task(TaskId::new(0));
+    assert_eq!(ctx.take_owned_input::<String>(), None);
+    assert_eq!(ctx.take_owned_input::<Vec<u32>>(), Some(vec![10u32, 20u32]));
+    assert_eq!(ctx.take_owned_input::<Vec<u32>>(), None);
     assert_eq!(ctx.preempt_reason(), None);
     assert_eq!(ctx.check_preempt(), Ok(()));
 

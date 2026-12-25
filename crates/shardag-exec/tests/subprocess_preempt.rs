@@ -4,17 +4,72 @@
 //! libtest writing anything to stdout (which carries the framed IPC protocol).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shardag_exec::{
     CompletionSink, DagRunner, ExternalBackend, ExternalSubmission, SubprocessBackend,
-    SubprocessConfig, SubprocessRequest, SubprocessResponse, run_subprocess_worker_loop,
+    SubprocessConfig, SubprocessRequest, SubprocessResponse,
+    run_subprocess_multiplexed_worker_loop, run_subprocess_worker_loop,
     run_subprocess_worker_loop_with_limit,
 };
 use shardag_graph::{DagBuilder, DeviceClass, ExternalSubmitRequest, TaskId};
 use shardag_plan::CompiledDag;
 
 fn worker_main() {
+    if std::env::var_os("SHARDAG_SUBPROC_MUX").is_some() {
+        let concurrency = std::env::var("SHARDAG_SUBPROC_MUX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4);
+        let pid = std::process::id();
+        let res = run_subprocess_multiplexed_worker_loop(
+            concurrency,
+            move |req: &[u8], cancel: &AtomicBool| match req {
+                b"pid" => Ok(pid.to_le_bytes().to_vec()),
+                b"fast" => Ok(format!("fast:{pid}").into_bytes()),
+                b"coop_slow" => {
+                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
+                        let _ = std::fs::write(path, pid.to_string());
+                    }
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err("cancelled cooperatively".to_string())
+                }
+                b"coop_delayed" => {
+                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
+                        let _ = std::fs::write(path, pid.to_string());
+                    }
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(b"OLD".to_vec())
+                }
+                b"spin_ready" => {
+                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
+                        let _ = std::fs::write(path, pid.to_string());
+                    }
+                    loop {
+                        std::hint::spin_loop();
+                    }
+                }
+                b"wait_sibling" => {
+                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_SIBLING_READY") {
+                        let _ = std::fs::write(path, pid.to_string());
+                    }
+                    while !cancel.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err("sibling cancelled".to_string())
+                }
+                other => Ok(other.to_vec()),
+            },
+        );
+        res.expect("multiplexed subprocess worker loop");
+        return;
+    }
     let handler = |req: &[u8]| match req {
         b"spin" => loop {
             std::hint::spin_loop();
@@ -463,6 +518,340 @@ fn test_small_max_frame_bytes_and_expired_queue_eviction() {
     be.shutdown();
 }
 
+fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "shardag-subproc-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+fn wait_for_file(path: &std::path::Path) -> String {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !path.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let content = std::fs::read_to_string(path).expect("ready file must appear");
+    let _ = std::fs::remove_file(path);
+    content
+}
+
+fn parse_pid_bytes(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().expect("4-byte pid"))
+}
+
+fn test_multiplexed_out_of_order_and_cooperative_cancel_and_timeout() {
+    let ready_file = unique_temp_path("mux-coop");
+    let _ = std::fs::remove_file(&ready_file);
+    let exe = std::env::current_exe().unwrap();
+    let be = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MUX", "4")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_file.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_queue_capacity(8)
+            .with_max_inflight_per_process(4)
+            .with_cancel_grace(Duration::from_millis(500)),
+    )
+    .expect("mux backend");
+
+    let initial_pid = parse_pid_bytes(
+        &be.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+
+    // 1. Out-of-order completion + cooperative cancel preserves the same child PID.
+    let (tx_slow, rx_slow) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 5001,
+            generation: 1,
+            task: TaskId::new(0),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"coop_slow".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_slow.send(r);
+        }),
+    )
+    .unwrap();
+    let slow_pid: u32 = wait_for_file(&ready_file).parse().expect("pid");
+    assert_eq!(slow_pid, initial_pid);
+
+    let fast_resp = be
+        .call_bytes(b"fast".to_vec(), Duration::from_secs(5))
+        .expect("fast must complete out of order while coop_slow is running");
+    assert_eq!(fast_resp, format!("fast:{initial_pid}").into_bytes());
+    assert!(
+        rx_slow.try_recv().is_err(),
+        "coop_slow must still be running"
+    );
+
+    be.cancel(5001);
+    let after_cancel_pid = parse_pid_bytes(
+        &be.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_eq!(
+        after_cancel_pid, initial_pid,
+        "cooperative cancel must not SIGKILL or respawn the child"
+    );
+    let drain_end = Instant::now() + Duration::from_secs(1);
+    while be.pending() != 0 && Instant::now() < drain_end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(be.pending(), 0);
+    let after_drain_pid = parse_pid_bytes(
+        &be.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_eq!(
+        after_drain_pid, initial_pid,
+        "cooperative cancel must keep the same child PID after draining"
+    );
+
+    // 2. Cooperative timeout on slow request leaves sibling and child PID healthy.
+    let (tx_to, rx_to) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 5002,
+            generation: 1,
+            task: TaskId::new(1),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"coop_slow".to_vec())),
+            deadline: Some(Instant::now() + Duration::from_millis(60)),
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_to.send(r);
+        }),
+    )
+    .unwrap();
+    let _ = wait_for_file(&ready_file);
+    let fast_during_to = be
+        .call_bytes(b"fast".to_vec(), Duration::from_secs(5))
+        .expect("sibling fast succeeds");
+    assert_eq!(fast_during_to, format!("fast:{initial_pid}").into_bytes());
+    let to_res = rx_to
+        .recv_timeout(Duration::from_secs(2))
+        .expect("timeout completion");
+    assert_eq!(
+        to_res.outcome.expect_err("must time out").code(),
+        Some("external_timeout")
+    );
+    let after_to_pid = parse_pid_bytes(
+        &be.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_eq!(
+        after_to_pid, initial_pid,
+        "cooperative timeout must not kill or respawn the child"
+    );
+    assert_eq!(be.pending(), 0);
+    be.shutdown();
+}
+
+fn test_multiplexed_cancel_grace_escalation_and_zero_grace() {
+    let ready_file = unique_temp_path("mux-esc");
+    let sib_file = unique_temp_path("mux-sib");
+    let _ = std::fs::remove_file(&ready_file);
+    let _ = std::fs::remove_file(&sib_file);
+    let exe = std::env::current_exe().unwrap();
+    let be = SubprocessBackend::new(
+        SubprocessConfig::new(exe.clone())
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MUX", "2")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_file.to_string_lossy().into_owned(),
+            )
+            .with_env(
+                "SHARDAG_SUBPROC_SIBLING_READY",
+                sib_file.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_queue_capacity(8)
+            .with_max_inflight_per_process(2)
+            .with_cancel_grace(Duration::from_millis(60)),
+    )
+    .expect("mux escalation backend");
+
+    let initial_pid = parse_pid_bytes(
+        &be.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let (tx_sib, rx_sib) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 6001,
+            generation: 1,
+            task: TaskId::new(0),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"spin_ready".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(|_| {}),
+    )
+    .unwrap();
+    be.submit(
+        ExternalSubmission {
+            request_id: 6002,
+            generation: 1,
+            task: TaskId::new(1),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"wait_sibling".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_sib.send(r);
+        }),
+    )
+    .unwrap();
+    let _ = wait_for_file(&ready_file);
+    let _ = wait_for_file(&sib_file);
+
+    let esc_start = Instant::now();
+    be.cancel(6001);
+    let sib_res = rx_sib
+        .recv_timeout(Duration::from_secs(2))
+        .expect("sibling must fail once uncooperative spin triggers SIGKILL");
+    assert_eq!(
+        sib_res.outcome.expect_err("sibling crashed").code(),
+        Some("external_subprocess_crashed")
+    );
+    assert!(
+        esc_start.elapsed() < Duration::from_secs(2),
+        "cancel_grace escalation took too long: {:?}",
+        esc_start.elapsed()
+    );
+    let new_pid = parse_pid_bytes(
+        &be.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_ne!(
+        new_pid, initial_pid,
+        "uncooperative spin must trigger SIGKILL and respawn a new child PID"
+    );
+    be.shutdown();
+
+    // cancel_grace == Duration::ZERO kills immediately without waiting for grace.
+    let zero_be = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MUX", "2")
+            .with_workers(1)
+            .with_max_inflight_per_process(2)
+            .with_cancel_grace(Duration::ZERO),
+    )
+    .expect("zero grace backend");
+    let pid0 = parse_pid_bytes(
+        &zero_be
+            .call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let err = zero_be
+        .call_bytes(b"coop_slow".to_vec(), Duration::from_millis(60))
+        .expect_err("zero grace must hard timeout");
+    assert_eq!(err.code(), Some("external_timeout"));
+    let pid1 = parse_pid_bytes(
+        &zero_be
+            .call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_ne!(pid1, pid0, "cancel_grace == 0 must SIGKILL immediately");
+    zero_be.shutdown();
+}
+
+fn test_multiplexed_cancel_reuse_request_id_no_stale_collision() {
+    let ready_file = unique_temp_path("mux-reuse");
+    let _ = std::fs::remove_file(&ready_file);
+    let exe = std::env::current_exe().unwrap();
+    let be = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MUX", "2")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_file.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_max_inflight_per_process(2)
+            .with_cancel_grace(Duration::from_millis(500)),
+    )
+    .expect("mux reuse backend");
+
+    let (tx_old, rx_old) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 777,
+            generation: 1,
+            task: TaskId::new(0),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"coop_delayed".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_old.send(r);
+        }),
+    )
+    .unwrap();
+    let _ = wait_for_file(&ready_file);
+    be.cancel(777);
+
+    let (tx_new, rx_new) = std::sync::mpsc::channel();
+    be.submit(
+        ExternalSubmission {
+            request_id: 777,
+            generation: 2,
+            task: TaskId::new(1),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"NEW".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_new.send(r);
+        }),
+    )
+    .unwrap();
+    let new_res = rx_new
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reused request_id response");
+    assert_eq!(new_res.generation, 2);
+    let resp = new_res
+        .outcome
+        .expect("new ok")
+        .into_parts()
+        .0
+        .unwrap()
+        .downcast::<SubprocessResponse>()
+        .unwrap();
+    assert_eq!(resp.bytes, b"NEW");
+    // Give the cancelled old request time to emit its delayed response; it must be dropped.
+    let drain_end = Instant::now() + Duration::from_secs(1);
+    while be.pending() != 0 && Instant::now() < drain_end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(be.pending(), 0);
+    assert!(
+        rx_old.try_recv().is_err(),
+        "stale cancelled response must never invoke old sink"
+    );
+    be.shutdown();
+}
+
+fn test_config_validation_max_inflight_zero() {
+    let cfg =
+        SubprocessConfig::new(std::env::current_exe().unwrap()).with_max_inflight_per_process(0);
+    assert!(SubprocessBackend::new(cfg).is_err());
+}
+
 fn main() {
     if std::env::var_os("SHARDAG_SUBPROC_WORKER").is_some() {
         worker_main();
@@ -474,5 +863,9 @@ fn main() {
     test_hard_cancel_and_shutdown_drain();
     test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg();
     test_small_max_frame_bytes_and_expired_queue_eviction();
-    println!("subprocess_preempt: all 6 tests passed");
+    test_multiplexed_out_of_order_and_cooperative_cancel_and_timeout();
+    test_multiplexed_cancel_grace_escalation_and_zero_grace();
+    test_multiplexed_cancel_reuse_request_id_no_stale_collision();
+    test_config_validation_max_inflight_zero();
+    println!("subprocess_preempt: all 10 tests passed");
 }

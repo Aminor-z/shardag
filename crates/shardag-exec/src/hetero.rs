@@ -937,10 +937,12 @@ impl ExternalBackend for ThreadedExternalBackend {
             let mut guard = lock(&self.state.0);
             guard.shutdown = true;
             while let Some(seq) = guard.queue.pop_front() {
-                if let Some(entry) = guard.entries.get(&seq)
-                    && entry.status == ReqStatus::Active
-                {
-                    continue;
+                if let Some(entry) = guard.entries.get(&seq) {
+                    debug_assert_ne!(
+                        entry.status,
+                        ReqStatus::Active,
+                        "active entry must be popped before becoming Active"
+                    );
                 }
                 if let Some(removed) = guard.entries.remove(&seq) {
                     if removed.status == ReqStatus::Queued {
@@ -1573,7 +1575,9 @@ fn evict_expired_queued(
                 false
             }
         },
-        Some(entry) if entry.status == ReqStatus::Active => true,
+        Some(entry) if entry.status == ReqStatus::Active => {
+            unreachable!("active entry must not remain in ThreadedExternalState::queue")
+        }
         Some(_) | None => {
             if let Some(removed) = entries.remove(&seq) {
                 dropped.push((removed.payload, removed.direct_cancel));
@@ -1615,7 +1619,9 @@ fn compact_cancelled_tombstones(
     let entries = &mut state.entries;
     state.queue.retain(|&seq| match entries.get(&seq) {
         Some(entry) if entry.status == ReqStatus::Queued && entry.payload.is_some() => true,
-        Some(entry) if entry.status == ReqStatus::Active => true,
+        Some(entry) if entry.status == ReqStatus::Active => {
+            unreachable!("active entry must not remain in ThreadedExternalState::queue")
+        }
         Some(_) | None => {
             if let Some(removed) = entries.remove(&seq) {
                 dropped.push((removed.payload, removed.direct_cancel));

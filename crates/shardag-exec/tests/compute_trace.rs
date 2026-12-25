@@ -379,3 +379,34 @@ fn unregister_preempt_target_preserves_duplicate_flag_when_active() {
     );
     executor.unregister_preempt_target(id2);
 }
+
+#[test]
+fn preempt_token_cancels_run_preemptible_with_bitmask() {
+    use shardag_graph::{
+        PREEMPT_BIT_CANCELLED, PREEMPT_BIT_COMPUTE, PREEMPT_STOP_MASK, PreemptToken,
+    };
+    use std::sync::atomic::AtomicU8;
+
+    let executor = Arc::new(ComputeExecutor::try_new(2).expect("compute executor"));
+    let flags = Arc::new(AtomicU8::new(0));
+    let stop_token = PreemptToken::new(Arc::clone(&flags), PREEMPT_STOP_MASK);
+    let ran_after_stop = Arc::new(AtomicUsize::new(0));
+
+    // Non-stop bit (PREEMPT_BIT_COMPUTE) must NOT cancel a stop-mask token.
+    flags.store(PREEMPT_BIT_COMPUTE, Ordering::Release);
+    let ran_c = Arc::clone(&ran_after_stop);
+    let done = executor.run_preemptible(4, &stop_token, move |_| {
+        ran_c.fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(done);
+    assert_eq!(ran_after_stop.load(Ordering::Relaxed), 4);
+
+    // Stop bit cancels immediately before remaining shards start.
+    flags.store(PREEMPT_BIT_CANCELLED, Ordering::Release);
+    let ran_c2 = Arc::clone(&ran_after_stop);
+    let done2 = executor.run_preemptible(4, &stop_token, move |_| {
+        ran_c2.fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(!done2);
+    assert_eq!(ran_after_stop.load(Ordering::Relaxed), 4);
+}

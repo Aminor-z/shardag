@@ -28,5 +28,6 @@ pub use runner::{
 };
 pub use subprocess::{
     SubprocessBackend, SubprocessConfig, SubprocessRequest, SubprocessResponse,
+    run_subprocess_multiplexed_worker_loop, run_subprocess_multiplexed_worker_loop_with_limit,
     run_subprocess_worker_loop, run_subprocess_worker_loop_with_limit,
 };

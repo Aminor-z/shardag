@@ -526,3 +526,54 @@ fn many_resource_waiters_all_complete() {
     assert_eq!(done.load(Ordering::SeqCst), 32);
     assert_eq!(report.completed_tasks().len(), 33);
 }
+
+#[test]
+fn drop_waits_for_worker_exited_when_stuck_helping_compute_shard() {
+    use shardag_exec::ComputeExecutor;
+
+    let compute = Arc::new(ComputeExecutor::try_new_external(1).expect("external compute"));
+    let shard_entered = Arc::new(Gate::new());
+    let release_shard = Arc::new(Gate::new());
+    let helper_entered = Arc::new(Gate::new());
+    let runner = Arc::new(DagRunner::new(1).expect("runner"));
+    runner.attach_compute_executor(Arc::clone(&compute));
+
+    // Spawn an external caller that publishes 2 shards on the compute lane:
+    // the caller blocks on shard 0 while the runner's idle worker helps shard 1
+    // (total_leases == 0 because the worker is NOT running a DAG job!).
+    let compute_bg = Arc::clone(&compute);
+    let shard_entered_bg = Arc::clone(&shard_entered);
+    let helper_entered_bg = Arc::clone(&helper_entered);
+    let release_bg = Arc::clone(&release_shard);
+    let caller_thread = thread::spawn(move || {
+        let my_id = thread::current().id();
+        compute_bg.run(2, move |_| {
+            if thread::current().id() == my_id {
+                shard_entered_bg.open();
+            } else {
+                helper_entered_bg.open();
+            }
+            let _ = release_bg.wait(Duration::from_secs(15));
+        });
+    });
+
+    assert!(shard_entered.wait(Duration::from_secs(5)));
+    assert!(helper_entered.wait(Duration::from_secs(5)));
+
+    let drop_start = Instant::now();
+    drop(runner);
+    let elapsed = drop_start.elapsed();
+    // `DEFAULT_SHUTDOWN_TIMEOUT` is 5s; dropping must wait until the timeout rather than
+    // returning immediately while `total_leases == 0` with the helper thread still active.
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "DagRunner::drop returned too early while worker was helping compute shard: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "DagRunner::drop did not detach after DEFAULT_SHUTDOWN_TIMEOUT: {elapsed:?}"
+    );
+
+    release_shard.open();
+    caller_thread.join().unwrap();
+}

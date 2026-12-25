@@ -22,10 +22,12 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use shardag_graph::CancelSignal;
 
 /// 池的线程数上限：再多只是与物理核争用。
 const POOL_MAX_PARTS: usize = 64;
@@ -176,7 +178,9 @@ struct Lane {
     preempted: Padded<AtomicBool>,
     /// Optional borrowed caller cancel flag valid while `_reader` is held;
     /// cleared in `LaneCloseGuard::drop` after draining all readers.
-    cancel: AtomicPtr<AtomicBool>,
+    /// When `cancel_mask == 0`, points to `AtomicBool`; otherwise points to `AtomicU8`.
+    cancel: AtomicPtr<()>,
+    cancel_mask: AtomicU8,
     /// Guards publication order: `job` may be swapped while `job_epoch` is 0;
     /// helpers only dereference it when `job_epoch == epoch`.
     job_epoch: AtomicU64,
@@ -204,6 +208,7 @@ impl Lane {
             aborted: Padded(AtomicBool::new(false)),
             preempted: Padded(AtomicBool::new(false)),
             cancel: AtomicPtr::new(std::ptr::null_mut()),
+            cancel_mask: AtomicU8::new(0),
             job_epoch: AtomicU64::new(0),
             panic: Mutex::new(None),
             runner: AtomicPtr::new(std::ptr::null_mut()),
@@ -711,6 +716,7 @@ impl Drop for LaneCloseGuard<'_> {
         self.lane
             .cancel
             .store(std::ptr::null_mut(), Ordering::Release);
+        self.lane.cancel_mask.store(0, Ordering::Release);
         if self.published {
             self.shared
                 .active_dispatches
@@ -1215,10 +1221,10 @@ impl ComputeExecutor {
     /// `cancel` must be monotonic (once `true`, do not reset to `false` during
     /// this dispatch). Returns `true` if the dispatch completed without
     /// observing `cancel`, or `false` if `cancel` was observed before return.
-    pub fn run_preemptible<F: Fn(usize) + Sync>(
+    pub fn run_preemptible<F: Fn(usize) + Sync, C: CancelSignal>(
         &self,
         parts: usize,
-        cancel: &AtomicBool,
+        cancel: &C,
         f: F,
     ) -> bool {
         self.run_on_staged_preemptible(0, parts, 1, cancel, move |shard, _stage| f(shard))
@@ -1229,15 +1235,38 @@ impl ComputeExecutor {
     /// `cancel` must be monotonic (once `true`, do not reset to `false` during
     /// this dispatch). Returns `true` if the dispatch completed without
     /// observing `cancel`, or `false` if `cancel` was observed before return.
-    pub fn run_on_staged_preemptible<F: Fn(usize, usize) + Sync>(
+    pub fn run_on_staged_preemptible<F: Fn(usize, usize) + Sync, C: CancelSignal>(
         &self,
         lane_index: usize,
         parts: usize,
         stages: usize,
-        cancel: &AtomicBool,
+        cancel: &C,
         f: F,
     ) -> bool {
-        self.run_on_staged_with_cancel(lane_index, parts, stages, Some(cancel), f)
+        let (ptr, mask) = cancel.as_raw_flag();
+        self.run_on_staged_with_cancel(lane_index, parts, stages, Some((ptr, mask)), f)
+    }
+
+    #[inline]
+    fn raw_cancel_active(raw: Option<(*const (), u8)>) -> bool {
+        let Some((ptr, mask)) = raw else {
+            return false;
+        };
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: callers only pass pointers from live `CancelSignal` references
+        // that outlive this dispatch (pinned by `LaneCloseGuard` for helpers).
+        unsafe { Self::load_raw_cancel(ptr, mask) }
+    }
+
+    #[inline]
+    unsafe fn load_raw_cancel(ptr: *const (), mask: u8) -> bool {
+        if mask == 0 {
+            unsafe { &*(ptr as *const AtomicBool) }.load(Ordering::Acquire)
+        } else {
+            (unsafe { &*(ptr as *const AtomicU8) }.load(Ordering::Acquire) & mask) != 0
+        }
     }
 
     #[cold]
@@ -1247,13 +1276,26 @@ impl ComputeExecutor {
         lane_index: usize,
         parts: usize,
         stages: usize,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<(*const (), u8)>,
         f: F,
     ) -> bool {
+        #[derive(Clone, Copy)]
+        struct SyncRawCancel(Option<(*const (), u8)>);
+        impl SyncRawCancel {
+            #[inline]
+            fn get(self) -> Option<(*const (), u8)> {
+                self.0
+            }
+        }
+        // SAFETY: The raw pointer targets a `CancelSignal: Sync` reference that
+        // outlives `run_on_staged_inner`, which joins all shards before returning.
+        unsafe impl Sync for SyncRawCancel {}
+
         let num_chunks = POOL_MAX_SHARDS.min(parts);
         let base = parts / num_chunks;
         let rem = parts % num_chunks;
         let f_ref = &f;
+        let raw_cancel = SyncRawCancel(cancel);
         // Latch observed cancellation locally so a non-monotonic `false -> true -> false`
         // pulse never skips indices and then enters later stages or reports `true`.
         let latched = AtomicBool::new(false);
@@ -1270,8 +1312,9 @@ impl ComputeExecutor {
                 let start = chunk.saturating_mul(base).saturating_add(chunk.min(rem));
                 let len = base.saturating_add(usize::from(chunk < rem));
                 let end = start.saturating_add(len).min(parts);
+                let cancel_sig = raw_cancel.get();
                 for idx in start..end {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    if Self::raw_cancel_active(cancel_sig) {
                         latched_ref.store(true, Ordering::Release);
                         return;
                     }
@@ -1297,7 +1340,7 @@ impl ComputeExecutor {
         lane_index: usize,
         parts: usize,
         stages: usize,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<(*const (), u8)>,
         f: F,
     ) -> bool {
         assert!(
@@ -1311,7 +1354,7 @@ impl ComputeExecutor {
             (1..=POOL_MAX_STAGES).contains(&stages),
             "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
         );
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if Self::raw_cancel_active(cancel) {
             return false;
         }
         // Same-lane re-entrancy or inverted cross-lane nesting (`>= lane_index`)
@@ -1319,13 +1362,13 @@ impl ComputeExecutor {
         if lane_is_blocked_on_thread(executor_id(&self.shared), lane_index) {
             for stage in 0..stages {
                 for shard in 0..parts {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    if Self::raw_cancel_active(cancel) {
                         return false;
                     }
                     f(shard, stage);
                 }
             }
-            return cancel.is_none_or(|c| !c.load(Ordering::Acquire));
+            return !Self::raw_cancel_active(cancel);
         }
         if parts > POOL_MAX_SHARDS {
             return self.run_on_staged_chunked(lane_index, parts, stages, cancel, f);
@@ -1338,7 +1381,7 @@ impl ComputeExecutor {
         lane_index: usize,
         parts: usize,
         stages: usize,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<(*const (), u8)>,
         f: F,
     ) -> bool {
         let total = parts * stages;
@@ -1346,7 +1389,7 @@ impl ComputeExecutor {
         let _dispatch_depth = DispatchDepthGuard::enter(executor_id(&self.shared), lane_index);
         let lane = &self.shared.lanes[lane_index];
         let _single_flight = pool_lock(&lane.run_lock);
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        if Self::raw_cancel_active(cancel) {
             return false;
         }
         if total == 1 {
@@ -1377,7 +1420,7 @@ impl ComputeExecutor {
             if let Err(payload) = res {
                 resume_unwind(payload);
             }
-            return cancel.is_none_or(|c| !c.load(Ordering::Acquire));
+            return !Self::raw_cancel_active(cancel);
         }
         // `parts` is the number of shards, not the number of worker threads.
         let f_ref: &(dyn Fn(usize, usize) + Sync) = &f;
@@ -1423,10 +1466,12 @@ impl ComputeExecutor {
         lane.completed.store(0, Ordering::Release);
         lane.aborted.store(false, Ordering::Release);
         lane.preempted.store(false, Ordering::Release);
-        let cancel_ptr = cancel
-            .map(|c| c as *const AtomicBool as *mut AtomicBool)
-            .unwrap_or(std::ptr::null_mut());
+        let (cancel_ptr, cancel_mask) = match cancel {
+            Some((ptr, mask)) => (ptr as *mut (), mask),
+            None => (std::ptr::null_mut(), 0),
+        };
         lane.cancel.store(cancel_ptr, Ordering::Release);
+        lane.cancel_mask.store(cancel_mask, Ordering::Release);
         // Publish pointer and epoch while lane is still closed, then open the lane
         // so helpers never observe half-initialized shape/claimed/completed fields.
         lane.job
@@ -1470,7 +1515,7 @@ impl ComputeExecutor {
                     wake_parked(&self.shared);
                 }
             }
-            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            let cancelled = Self::raw_cancel_active(cancel);
             if cancelled {
                 lane.preempted.store(true, Ordering::Release);
                 break;
@@ -1512,8 +1557,8 @@ impl ComputeExecutor {
         }
         let died = close_guard.died;
         drop(close_guard);
-        let was_preempted = lane.preempted.load(Ordering::Acquire)
-            || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let was_preempted =
+            lane.preempted.load(Ordering::Acquire) || Self::raw_cancel_active(cancel);
         if lane.aborted.load(Ordering::Acquire) {
             resume_lane_panic(lane);
         }
@@ -1603,13 +1648,14 @@ fn run_shard(
     // caller only closes the lane after every shard has been claimed.
     let f = unsafe { &*job.f };
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
-    // `lane.cancel` is written before opening the lane and only read after
-    // `job_epoch` Acquire, so Relaxed suffices to load the pointer.
+    // `lane.cancel` / `cancel_mask` are written before opening the lane and only read
+    // after `job_epoch` Acquire, so Relaxed suffices to load them.
     let cancel_ptr = lane.cancel.load(Ordering::Relaxed);
+    let cancel_mask = lane.cancel_mask.load(Ordering::Relaxed);
     if !cancel_ptr.is_null() {
         // SAFETY: `cancel_ptr` stays valid until `LaneCloseGuard::drop` drains
         // all `LaneReader`s, and workers/helpers hold a reader throughout `run_shard`.
-        if unsafe { &*cancel_ptr }.load(Ordering::Acquire) {
+        if unsafe { ComputeExecutor::load_raw_cancel(cancel_ptr, cancel_mask) } {
             lane.preempted.store(true, Ordering::Release);
             let _ = lane.completed.fetch_add(1, Ordering::Release);
             if worker.is_some() {
@@ -1632,7 +1678,7 @@ fn run_shard(
     let total = shards * lane.stages_relaxed();
     let preempted = if !cancel_ptr.is_null() {
         // SAFETY: same `LaneReader` lifetime invariant as above.
-        let hit = unsafe { &*cancel_ptr }.load(Ordering::Acquire);
+        let hit = unsafe { ComputeExecutor::load_raw_cancel(cancel_ptr, cancel_mask) };
         if hit {
             lane.preempted.store(true, Ordering::Release);
         }

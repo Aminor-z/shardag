@@ -623,7 +623,10 @@ fn compile_run_owned_supports_non_clone_and_try_run_owned_preserves_error() {
 
 #[test]
 fn facade_reexports_preemption_and_subprocess_items() {
+    use std::sync::atomic::AtomicBool;
+
     let _reason = PreemptReason::Compute;
+    let _stop_mask = PREEMPT_STOP_MASK;
     let _cfg = SubprocessConfig::new("/bin/true");
     let _req = SubprocessRequest::new(vec![1u8, 2u8]);
     let _resp = SubprocessResponse { bytes: vec![3u8] };
@@ -632,5 +635,138 @@ fn facade_reexports_preemption_and_subprocess_items() {
     let _loop_fn: fn(HandlerFn) -> std::io::Result<()> = run_subprocess_worker_loop;
     let _limit_fn: fn(usize, HandlerFn) -> std::io::Result<()> =
         run_subprocess_worker_loop_with_limit;
-    let _ = (_reason, _cfg, _req, _resp, _ctor, _loop_fn, _limit_fn);
+    type MuxHandlerFn = fn(&[u8], &AtomicBool) -> Result<Vec<u8>, String>;
+    let _mux_fn: fn(usize, MuxHandlerFn) -> std::io::Result<()> =
+        run_subprocess_multiplexed_worker_loop;
+    let _mux_limit_fn: fn(usize, usize, MuxHandlerFn) -> std::io::Result<()> =
+        run_subprocess_multiplexed_worker_loop_with_limit;
+    let _aligned = AlignedAtomicU64::new(1);
+    let _ = (
+        _reason,
+        _stop_mask,
+        _cfg,
+        _req,
+        _resp,
+        _ctor,
+        _loop_fn,
+        _limit_fn,
+        _mux_fn,
+        _mux_limit_fn,
+        _aligned,
+        core::any::type_name::<PreemptToken>(),
+        core::any::type_name::<dyn CancelSignal>(),
+        core::any::type_name::<DagTaskGroup>(),
+        core::any::type_name::<DataHandle<u32>>(),
+    );
+}
+
+#[test]
+fn dag_graph_vec_input_zero_clone_and_shared_parity() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CLONES: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Counted(u32);
+
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            CLONES.fetch_add(1, Ordering::Relaxed);
+            Self(self.0)
+        }
+    }
+
+    let mut g = DagGraph::<Vec<Counted>>::new("zero_clone");
+    let data = g.input("items").expect("input");
+    let sum = g
+        .register_with_deps("sum", &[data.task()], move |ctx| {
+            let cols = ctx.get::<ShardColumns<Counted>>(data.task())?;
+            let total: u32 = cols.values().iter().map(|c| c.0).sum();
+            Ok(TaskOutputs::single(total))
+        })
+        .expect("sum");
+    let run = g.compile_run(2, Output::<u32>::new(sum)).expect("compile");
+
+    CLONES.store(0, Ordering::Relaxed);
+    assert_eq!(
+        run.run(vec![Counted(1), Counted(2), Counted(3)]).unwrap(),
+        6
+    );
+    assert_eq!(
+        CLONES.load(Ordering::Relaxed),
+        0,
+        "run() must be zero-clone"
+    );
+
+    CLONES.store(0, Ordering::Relaxed);
+    assert_eq!(run.run_owned(vec![Counted(4), Counted(5)]).unwrap(), 9);
+    assert_eq!(
+        CLONES.load(Ordering::Relaxed),
+        0,
+        "run_owned() must be zero-clone"
+    );
+
+    CLONES.store(0, Ordering::Relaxed);
+    let rep = run.run_report(vec![Counted(7), Counted(8)]).unwrap();
+    assert_eq!(*rep.get::<u32>(sum).unwrap(), 15);
+    assert_eq!(
+        CLONES.load(Ordering::Relaxed),
+        0,
+        "run_report() must be zero-clone"
+    );
+
+    CLONES.store(0, Ordering::Relaxed);
+    assert_eq!(
+        run.run_slice(&[Counted(2), Counted(3), Counted(4)])
+            .unwrap(),
+        9
+    );
+    assert_eq!(
+        CLONES.load(Ordering::Relaxed),
+        3,
+        "run_slice() must clone each element exactly once"
+    );
+
+    // Parity methods on GraphRun<Vec<T>, O, E>.
+    let shared_rep = run
+        .run_shared_report(Arc::new(vec![Counted(10), Counted(20)]))
+        .unwrap();
+    assert_eq!(*shared_rep.get::<u32>(sum).unwrap(), 30);
+    assert_eq!(
+        run.run_shared_owned(Arc::new(vec![Counted(5), Counted(6)]))
+            .unwrap(),
+        11
+    );
+    assert_eq!(
+        run.try_run_shared_owned(Arc::new(vec![Counted(8), Counted(9)]))
+            .unwrap()
+            .unwrap(),
+        17
+    );
+
+    struct Mult(u32);
+    let mut ge = DagGraph::<Vec<u32>, Mult>::with_env("shared_env_parity");
+    let di = ge.input("items").expect("input");
+    let prod = ge
+        .register_with_env("prod", &[di.task()], move |ctx, m| {
+            let cols = ctx.get::<ShardColumns<u32>>(di.task())?;
+            Ok(cols.values().iter().copied().sum::<u32>() * m.0)
+        })
+        .expect("prod");
+    let rune = ge.compile_run(2, prod).expect("compile");
+    let er = rune
+        .run_shared_report_with_env(Arc::new(vec![2, 3]), Arc::new(Mult(4)))
+        .unwrap();
+    assert_eq!(*er.get::<u32>(prod.task()).unwrap(), 20);
+    assert_eq!(
+        rune.run_shared_owned_with_env(Arc::new(vec![3, 4]), Arc::new(Mult(2)))
+            .unwrap(),
+        14
+    );
+    assert_eq!(
+        rune.try_run_shared_owned_with_env(Arc::new(vec![1, 5]), Arc::new(Mult(5)))
+            .unwrap()
+            .unwrap(),
+        30
+    );
 }
