@@ -122,6 +122,8 @@ pub(crate) fn write_xml_escaped(out: &mut String, text: &str) {
             b'>' => "&gt;",
             b'"' => "&quot;",
             b'\'' => "&apos;",
+            // Drop illegal XML 1.0 C0 control characters (keep tab/LF/CR).
+            0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f => "",
             _ => continue,
         };
         if last < i {
@@ -148,7 +150,8 @@ pub(crate) fn short_label(name: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let leaf = name.rsplit('/').next().unwrap_or(name);
+    let trimmed = name.trim_end_matches('/');
+    let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed);
     let mut iter = leaf.char_indices();
     if let Some((cut_idx, _)) = iter.nth(max_chars.saturating_sub(1)) {
         if iter.next().is_some() {
@@ -173,19 +176,12 @@ pub(crate) fn svg_time(duration: Duration) -> String {
     } else if nanos < 999_999_500 {
         if nanos < 999_500 {
             let us = (nanos as f64) / 1_000.0;
-            if us < 999.9995 {
-                return format!("{us:.3}µs");
-            }
-            "1.000ms".to_string()
+            format!("{us:.3}µs")
         } else {
             let ms = (nanos as f64) / 1_000_000.0;
-            if ms < 999.9995 {
-                format!("{ms:.3}ms")
-            } else {
-                "1.000s".to_string()
-            }
+            format!("{ms:.3}ms")
         }
-    } else if nanos < 59_999_500_000 {
+    } else if nanos < 60_000_000_000 {
         let s = (nanos as f64) / 1_000_000_000.0;
         if s < 59.9995 {
             format!("{s:.3}s")
@@ -384,6 +380,9 @@ mod tests {
         assert_eq!(svg_time(Duration::from_millis(1_500)), "1.500s");
         assert_eq!(svg_time(Duration::from_secs(65)), "1m 5s");
         assert_eq!(svg_time(Duration::from_millis(65_250)), "1m 5.250s");
+        assert_eq!(svg_time(Duration::from_nanos(59_999_500_000)), "1m 0s");
+        assert_eq!(short_label("foo/", 5), "foo");
+        assert_eq!(xml_escape("a\x00b\x07c&d"), "abc&amp;d");
     }
 
     #[test]

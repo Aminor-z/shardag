@@ -506,6 +506,7 @@ impl DagRegistry {
     ) -> Result<Output<Op::Resp>, RegistryError>
     where
         Op: ExternalOp,
+        Op::Req: Sync,
         F: Fn(&TaskContext) -> Result<Op::Req, TaskError> + Send + Sync + 'static,
     {
         let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
@@ -608,6 +609,9 @@ impl DagRegistry {
         })?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
         self.register_data_task_with_deps(name, deps, move |_ctx| {
+            if items.is_empty() {
+                return Ok(ShardColumns::new(layout));
+            }
             let entries = items
                 .iter()
                 .enumerate()
@@ -649,6 +653,9 @@ impl DagRegistry {
         })?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
         self.register_data_task_with_deps(name, deps, move |_ctx| {
+            if items.is_empty() {
+                return Ok(ShardColumns::new(layout));
+            }
             let entries = items
                 .iter()
                 .enumerate()
@@ -786,6 +793,9 @@ impl DagRegistry {
             let total = u32::try_from(items.len())
                 .map_err(|_| TaskError::new("dynamic input has more than u32::MAX items"))?;
             let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
+            if items.is_empty() {
+                return Ok(ShardColumns::new(layout));
+            }
             let entries = items
                 .iter()
                 .enumerate()
@@ -815,6 +825,9 @@ impl DagRegistry {
         let total = u32::try_from(items.len())
             .map_err(|_| TaskError::new("dynamic input has more than u32::MAX items"))?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
+        if items.is_empty() {
+            return Ok(ShardColumns::new(layout));
+        }
         let entries = items
             .iter()
             .enumerate()
@@ -829,6 +842,9 @@ impl DagRegistry {
         let total = u32::try_from(items.len())
             .map_err(|_| TaskError::new("dynamic input has more than u32::MAX items"))?;
         let layout = ShardLayout::auto_shards(total, DEFAULT_SHARD_TASKS as u32);
+        if items.is_empty() {
+            return Ok(ShardColumns::new(layout));
+        }
         let entries = items
             .into_iter()
             .enumerate()

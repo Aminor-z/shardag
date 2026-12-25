@@ -256,6 +256,47 @@ fn from_dag_owned_matches_compile_and_exposes_precomputed_metadata() {
 }
 
 #[test]
+fn phase2_dynamic_limits_deferred_counting_and_id_output_edges() {
+    assert!(matches!(
+        DynamicGraphs::new(4, 0),
+        Err(DynamicError::InvalidLimit { max_graphs: 0 })
+    ));
+
+    let mut b = DagBuilder::new();
+    let a = b.add_id_task("a", &[], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 1u32))
+    });
+    b.add_id_task("c", &[a.default], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 2u32))
+    });
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+    assert_eq!(compiled.diagnostics().output_edges, 1);
+
+    let mut dg = DynamicGraphs::new(8, 1).unwrap();
+    dg.begin_step(1);
+    dg.register(GraphKey::new("g1"), Arc::clone(&compiled), 1)
+        .unwrap();
+    dg.register(GraphKey::new("g2"), Arc::clone(&compiled), 1)
+        .unwrap();
+    assert_eq!(dg.activate_due().len(), 1);
+    assert_eq!(dg.deferred(), 1);
+
+    // Registering another due graph in the same step and re-activating counts it once.
+    dg.register(GraphKey::new("g3"), Arc::clone(&compiled), 1)
+        .unwrap();
+    assert!(dg.activate_due().is_empty());
+    assert_eq!(dg.deferred(), 2);
+
+    dg.end_boundary();
+    assert!(matches!(
+        dg.try_activate_due(),
+        Err(DynamicError::NotAtStepBoundary)
+    ));
+}
+
+#[test]
 fn dynamic_graphs_respect_activation_step_and_key_order_with_quota() {
     let mut b = DagBuilder::new();
     b.add("t", |_| Ok(output(1u32)));

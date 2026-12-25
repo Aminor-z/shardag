@@ -8,7 +8,7 @@
 //! - Activation is governed by logical `activation_step` and bounded by
 //!   `max_registrations_per_step`, deferring excess entries in sorted key order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::compile::CompiledDag;
@@ -112,23 +112,31 @@ pub struct DynamicGraphs {
     free: Vec<u32>,
     live: HashMap<GraphKey, GraphHandle>,
     pending: BTreeMap<(u64, GraphKey), Arc<CompiledDag>>,
-    pending_keys: HashMap<GraphKey, u64>,
+    pending_keys: HashSet<GraphKey>,
     step: u64,
     at_boundary: bool,
     deferred: usize,
     budget_step: Option<u64>,
     step_budget_remaining: usize,
-    deferred_counted_step: Option<u64>,
+    /// Pending entries with `activation_step <= self.step` already counted as
+    /// deferred for the current step (prevents double counting AND O(K^2) scans).
+    deferred_counted_keys: HashSet<(u64, GraphKey)>,
 }
 
 impl DynamicGraphs {
     /// Construct a new registry.
     ///
     /// # Errors
-    /// Returns [`DynamicError::InvalidLimit`] when `max_graphs == 0` or exceeds `u32::MAX`.
+    /// Returns [`DynamicError::InvalidLimit`] when `max_graphs == 0`,
+    /// `max_graphs > u32::MAX`, or `max_registrations_per_step == 0`.
     pub fn new(max_graphs: usize, max_registrations_per_step: usize) -> Result<Self, DynamicError> {
         if max_graphs == 0 || max_graphs > u32::MAX as usize {
             return Err(DynamicError::InvalidLimit { max_graphs });
+        }
+        if max_registrations_per_step == 0 {
+            return Err(DynamicError::InvalidLimit {
+                max_graphs: max_registrations_per_step,
+            });
         }
         Ok(DynamicGraphs {
             max_graphs,
@@ -137,13 +145,13 @@ impl DynamicGraphs {
             free: Vec::new(),
             live: HashMap::new(),
             pending: BTreeMap::new(),
-            pending_keys: HashMap::new(),
+            pending_keys: HashSet::new(),
             step: 0,
             at_boundary: true,
             deferred: 0,
             budget_step: None,
             step_budget_remaining: max_registrations_per_step,
-            deferred_counted_step: None,
+            deferred_counted_keys: HashSet::new(),
         })
     }
 
@@ -178,6 +186,9 @@ impl DynamicGraphs {
     /// Enter the step boundary for logical `step`.
     pub fn begin_step(&mut self, step: u64) {
         assert!(step >= self.step, "step must be monotonic");
+        if step > self.step {
+            self.deferred_counted_keys.clear();
+        }
         self.step = step;
         self.at_boundary = true;
     }
@@ -199,20 +210,24 @@ impl DynamicGraphs {
             return Err(DynamicError::NotAtStepBoundary);
         }
         if let Some(handle) = self.live.get(&key).copied() {
-            let slot = &self.slots[handle.id.0 as usize];
-            if slot.generation != handle.generation || !slot.live {
-                self.live.remove(&key);
-            } else if slot
-                .compiled
-                .as_ref()
-                .is_none_or(|existing| !Arc::ptr_eq(existing, &compiled))
-            {
-                return Err(DynamicError::KeyConflict { key });
-            } else {
-                return Ok(Some(handle));
+            let slot_opt = self.slots.get(handle.id.0 as usize);
+            match slot_opt {
+                Some(slot) if slot.generation == handle.generation && slot.live => {
+                    if slot
+                        .compiled
+                        .as_ref()
+                        .is_none_or(|existing| !Arc::ptr_eq(existing, &compiled))
+                    {
+                        return Err(DynamicError::KeyConflict { key });
+                    }
+                    return Ok(Some(handle));
+                }
+                _ => {
+                    self.live.remove(&key);
+                }
             }
         }
-        if self.pending_keys.contains_key(&key) {
+        if self.pending_keys.contains(&key) {
             return Err(DynamicError::KeyConflict { key });
         }
         if self.live.len() + self.pending.len() >= self.max_graphs {
@@ -220,9 +235,18 @@ impl DynamicGraphs {
                 limit: self.max_graphs,
             });
         }
-        self.pending_keys.insert(key.clone(), activation_step);
+        self.pending_keys.insert(key.clone());
         self.pending.insert((activation_step, key), compiled);
         Ok(None)
+    }
+
+    /// Fallible variant of [`Self::activate_due`] returning
+    /// [`DynamicError::NotAtStepBoundary`] instead of panicking.
+    pub fn try_activate_due(&mut self) -> Result<Vec<(GraphKey, GraphHandle)>, DynamicError> {
+        if !self.at_boundary {
+            return Err(DynamicError::NotAtStepBoundary);
+        }
+        Ok(self.activate_due_inner())
     }
 
     /// Activate pending graphs whose `activation_step <= self.step()`, ordered
@@ -233,6 +257,10 @@ impl DynamicGraphs {
             self.at_boundary,
             "dynamic graph activation must happen at a step boundary"
         );
+        self.activate_due_inner()
+    }
+
+    fn activate_due_inner(&mut self) -> Vec<(GraphKey, GraphHandle)> {
         if self.budget_step != Some(self.step) {
             self.budget_step = Some(self.step);
             self.step_budget_remaining = self.max_registrations_per_step;
@@ -243,17 +271,18 @@ impl DynamicGraphs {
                 break;
             }
             if self.step_budget_remaining == 0 {
-                if self.deferred_counted_step != Some(self.step) {
-                    self.deferred_counted_step = Some(self.step);
-                    self.deferred += self
-                        .pending
-                        .keys()
-                        .take_while(|(step, _)| *step <= self.step)
-                        .count();
+                for key in self.pending.keys() {
+                    if key.0 > self.step {
+                        break;
+                    }
+                    if self.deferred_counted_keys.insert(key.clone()) {
+                        self.deferred += 1;
+                    }
                 }
                 break;
             }
-            let ((_, key), compiled) = first_entry.remove_entry();
+            let ((step, key), compiled) = first_entry.remove_entry();
+            self.deferred_counted_keys.remove(&(step, key.clone()));
             self.pending_keys.remove(&key);
             let (slot_id, generation) = if let Some(id) = self.free.pop() {
                 let slot = &mut self.slots[id as usize];

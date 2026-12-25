@@ -59,6 +59,23 @@ pub struct GraphRun<I, O, E = ()> {
 impl<I, O, E> GraphRun<I, O, E>
 where
     I: Any + Send + Sync + 'static,
+    O: Any + Send + Sync + 'static,
+{
+    /// Execute one run and move the registered `!Clone` output out directly.
+    #[inline]
+    pub fn run_owned(&self, input: I) -> Result<O, DagError> {
+        let mut report = self.graph.run(input).map_err(DagError::Run)?;
+        report.take_output_owned(self.output).map_err(|_| {
+            DagError::Run(shardag_exec::RunError::MissingOutput {
+                task: self.output.task(),
+            })
+        })
+    }
+}
+
+impl<I, O, E> GraphRun<I, O, E>
+where
+    I: Any + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
 {
     /// Execute one run and return the registered output directly.
@@ -298,6 +315,7 @@ where
     ) -> Result<Output<Op::Resp>, DagError>
     where
         Op: ExternalOp,
+        Op::Req: Sync,
         F: Fn(&TaskContext) -> Result<Op::Req, TaskError> + Send + Sync + 'static,
     {
         self.registry
@@ -356,6 +374,16 @@ where
             .retain_output(task, shardag_graph::DEFAULT_OUTPUT);
     }
 
+    /// Pin a task's named output so reference-count reclamation keeps it readable in [`RunReport`].
+    pub fn retain_named_output(&mut self, task: TaskId, output: &str) {
+        self.registry.retain_output(task, output);
+    }
+
+    /// Pin an [`OutputHandle`] so reference-count reclamation keeps it readable in [`RunReport`].
+    pub fn retain_id_output(&mut self, handle: shardag_graph::OutputHandle) {
+        self.registry.retain_id_output(handle);
+    }
+
     /// Pin a strongly-typed output handle so it remains readable in [`RunReport`].
     pub fn retain_typed_output<T>(&mut self, output: TypedOutput<T>) {
         self.registry.retain_typed_output(output);
@@ -392,22 +420,28 @@ where
     }
 
     /// Compile a single-output graph: `graph.run(input)` returns `O` directly.
+    ///
+    /// Automatically retains `output` (so non-leaf outputs are never reclaimed)
+    /// and validates `output` before spawning worker threads.
     pub fn compile_run<O>(
-        self,
+        mut self,
         workers: usize,
         output: Output<O>,
     ) -> Result<GraphRun<I, O, E>, DagError>
     where
         O: Any + Clone + Send + Sync + 'static,
     {
-        let graph = self.compile_with_workers(workers)?;
-        if output.task().index() >= graph.dag().len() {
+        self.retain_output(output);
+        let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
+        if output.task().index() >= dag.len() {
             return Err(DagError::Registry(shardag_graph::RegistryError::Graph(
                 shardag_graph::GraphError::MissingTask {
                     task: output.task(),
                 },
             )));
         }
+        let runner = DagRunner::new(workers).map_err(DagError::Runner)?;
+        let graph = CompiledGraph::new(dag, runner);
         Ok(GraphRun { graph, output })
     }
 

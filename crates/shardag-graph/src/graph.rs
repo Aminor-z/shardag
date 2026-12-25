@@ -137,7 +137,11 @@ impl RangedScope {
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.key == other.key && self.start < other.end && other.start < self.end
+        !self.is_empty()
+            && !other.is_empty()
+            && self.key == other.key
+            && self.start < other.end
+            && other.start < self.end
     }
 
     fn label(&self) -> String {
@@ -650,6 +654,7 @@ pub struct DagBuilder {
     id_defaults: Vec<OutputId>,
     id_outputs: Vec<Vec<OutputId>>,
     id_deps: Vec<Vec<OutputId>>,
+    id_input_handles: Vec<(TaskId, OutputHandle)>,
     retained_ids: BTreeSet<OutputId>,
     task_keys: Vec<String>,
     task_phases: Vec<Option<TaskPhase>>,
@@ -1005,6 +1010,9 @@ impl DagBuilder {
 
         let mut dep_ids = Vec::new();
         let mut id_deps = Vec::new();
+        for handle in inputs {
+            self.id_input_handles.push((id, *handle));
+        }
         if inputs.len() > 8 {
             let mut dep_seen = HashSet::with_capacity(inputs.len());
             let mut id_seen = HashSet::with_capacity(inputs.len());
@@ -1397,6 +1405,7 @@ impl DagBuilder {
             id_defaults,
             id_outputs,
             id_deps,
+            id_input_handles,
             retained_ids,
             task_keys,
             task_phases,
@@ -1455,6 +1464,24 @@ impl DagBuilder {
                 if id.index() >= id_names.len() {
                     return Err(GraphError::MissingOutputId { id });
                 }
+            }
+        }
+        for (task, handle) in id_input_handles {
+            let producer = handle.producer();
+            let oid = handle.id();
+            if producer.index() >= n {
+                return Err(GraphError::MissingDependency {
+                    task,
+                    dependency: producer,
+                });
+            }
+            if oid.index() >= id_names.len() {
+                return Err(GraphError::MissingOutputId { id: oid });
+            }
+            let owned =
+                id_defaults[producer.index()] == oid || id_outputs[producer.index()].contains(&oid);
+            if !owned {
+                return Err(GraphError::MissingOutputId { id: oid });
             }
         }
         let mut dep_stamp = vec![0u32; n];
@@ -1651,8 +1678,9 @@ impl DagBuilder {
             }
         }
 
-        // Pipe: order same-resource tasks by (priority desc, task_key asc).
+        // Pipe: order same-resource tasks by (phase rank if phased, priority desc, task_key asc).
         if pipe_resources {
+            let has_phases = task_phases.iter().any(Option::is_some);
             let mut resource_users: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
             for (task_idx, task_resources) in resources.iter().enumerate() {
                 let task = TaskId::new(task_idx);
@@ -1665,14 +1693,28 @@ impl DagBuilder {
             }
             for mut users in resource_users.into_values() {
                 users.sort_by(|&a, &b| {
-                    priorities[b.index()]
-                        .cmp(&priorities[a.index()])
+                    let phase_ord = if has_phases {
+                        task_phases[a.index()]
+                            .map_or(u8::MAX, TaskPhase::rank)
+                            .cmp(&task_phases[b.index()].map_or(u8::MAX, TaskPhase::rank))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    };
+                    phase_ord
+                        .then_with(|| priorities[b.index()].cmp(&priorities[a.index()]))
                         .then_with(|| task_keys[a.index()].cmp(&task_keys[b.index()]))
                 });
                 for pair in users.windows(2) {
                     let (before, after) = (pair[0], pair[1]);
-                    if before != after && !deps[after.index()].contains(&before) {
-                        deps[after.index()].push(before);
+                    if before != after {
+                        dep_gen = dep_gen.wrapping_add(1).max(1);
+                        let mark = dep_gen;
+                        for &d in &deps[after.index()] {
+                            dep_stamp[d.index()] = mark;
+                        }
+                        if dep_stamp[before.index()] != mark {
+                            deps[after.index()].push(before);
+                        }
                     }
                 }
             }
@@ -2020,8 +2062,8 @@ impl DagBuilder {
                 }
 
                 // Collect non-empty ranged writes sorted by `start` for sweep-line overlap checks.
-                let mut ranged_writers_by_key: HashMap<&str, Vec<(TaskId, &RangedScope)>> =
-                    HashMap::new();
+                let mut ranged_writers_by_key: BTreeMap<&str, Vec<(TaskId, &RangedScope)>> =
+                    BTreeMap::new();
                 for (task_idx, ranges) in range_writes.iter().enumerate() {
                     let task = TaskId::new(task_idx);
                     for range in ranges {

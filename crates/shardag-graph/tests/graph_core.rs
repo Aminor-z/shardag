@@ -150,6 +150,63 @@ fn local_dispatch_active_suppresses_self_preemption() {
     assert!(!ctx.preempt_requested());
     set_local_dispatch_active(prev);
     assert!(ctx.preempt_requested());
+
+    let _guard = LocalDispatchGuard::enter();
+    assert!(local_dispatch_active());
+    drop(_guard);
+    assert!(!local_dispatch_active());
+}
+
+#[test]
+fn phase2_graph_validation_empty_data_and_non_sync_external_op() {
+    // Empty range never overlaps.
+    assert!(!RangedScope::new("buf", 5, 5).overlaps(&RangedScope::new("buf", 0, 10)));
+
+    // Forged OutputHandle pointing at wrong producer is rejected.
+    let mut b = DagBuilder::new();
+    let a = b.add_id_task("a", &[], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 1u32))
+    });
+    let b_task = b.add_id_task("b", &[], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 2u32))
+    });
+    let forged = OutputHandle::new(b_task.default.id(), a.task);
+    b.add_id_task("c", &[forged], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 3u32))
+    });
+    assert!(matches!(b.build(), Err(GraphError::MissingOutputId { .. })));
+
+    // Empty EventStore / clear / len and EventBus invalid capacity + monotonic step.
+    let mut store = EventStore::new();
+    assert!(store.is_empty());
+    store.insert("e", "k", TaskId::new(0), Arc::new(1u32));
+    assert_eq!(store.len(), 1);
+    store.clear();
+    assert!(store.is_empty());
+    let mut bus = EventBus::new(4, 4, 2).unwrap();
+    bus.begin_step(5);
+    bus.begin_step(3);
+    assert_eq!(bus.step(), 5);
+
+    // Empty data registration succeeds without returning ShardLayoutError::Empty.
+    let mut reg = DagRegistry::new("phase2");
+    let _empty = reg.register_data::<u32, _>("empty", Vec::new()).unwrap();
+
+    // `!Sync` request payload can implement ExternalOp and use `register_external_op_owned`.
+    struct NonSyncOp;
+    impl ExternalOp for NonSyncOp {
+        type Req = std::cell::RefCell<u32>;
+        type Resp = u32;
+        const CLASS: DeviceClass = DeviceClass::Gpu;
+    }
+    let _out = reg
+        .register_external_op_owned::<NonSyncOp, _>("op", &[], &[], None, |_| {
+            Ok(std::cell::RefCell::new(7u32))
+        })
+        .unwrap();
 }
 
 #[test]

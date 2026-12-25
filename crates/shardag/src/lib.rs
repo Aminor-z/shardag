@@ -41,12 +41,13 @@ pub use graph_builder::{DagGraph, GraphRun};
 
 // Layer 1: shardag-graph
 pub use shardag_graph::{
-    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DeviceClass, DynExternalJob, EnvKey,
-    EventBus, EventBusError, EventTopic, ExecKind, ExternalOp, ExternalPayload,
-    ExternalSubmitRequest, Output, OutputHandle, OutputId, OutputKey, OwnedReq, PruneReason,
-    RegistryError, ResourceId, ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded,
-    SkipPolicy, StageAccess, StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId,
-    TaskOutputs, TaskResult, TypedOutput, TypedSymbol, local_dispatch_active, named_output, output,
+    DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DagTaskGroup, DataHandle, DataInput,
+    DeviceClass, DynExternalJob, EnvKey, EventBus, EventBusError, EventTopic, ExecKind, ExternalOp,
+    ExternalPayload, ExternalSubmitRequest, GraphError, LocalDispatchGuard, Output, OutputHandle,
+    OutputId, OutputKey, OwnedReq, PruneReason, RegistryError, ResourceId, ResourceLock, ScopeName,
+    ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess, StageLoad, StagePolicy,
+    SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskPhase, TaskRegistration,
+    TaskResult, TypedOutput, TypedSymbol, WriteScope, local_dispatch_active, named_output, output,
 };
 
 // Layer 2: shardag-plan
@@ -59,10 +60,11 @@ pub use shardag_plan::{
 pub use shardag_exec::{
     AdmissionConfig, CompiledGraph, CompletionSink, ComputeExecutor, ComputeSpan, DagRunner,
     DagRunnerError, DagRunnerMode, ExternalBackend, ExternalCallHandle, ExternalQueue,
-    ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission, FailurePolicy, ForkJoin,
-    GraphEnv, ManualExternalBackend, OrderShim, PipelinedBackend, PipelinedCompletion,
-    PipelinedRequest, RunError, RunOptions, RunReport, TaskTiming, TaskTraceGuard,
-    ThreadedExternalBackend, ThreadedPipelinedBackend, WorkerPhase, WorkerSpan,
+    ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission, Failure, FailurePolicy,
+    ForkJoin, ForkJoinError, GraphEnv, HelpOutcome, ManualExternalBackend, OrderShim,
+    PipelinedBackend, PipelinedCompletion, PipelinedRequest, PrunedTask, RunError, RunOptions,
+    RunReport, SkipReason, SkippedTask, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
+    ThreadedPipelinedBackend, WorkerPhase, WorkerSpan, compute_pool,
 };
 
 // Layer 4: shardag-viz (optional, default-enabled)
@@ -71,7 +73,7 @@ pub use shardag_viz::parallel::{
     ComputeParentStats, DagParallelProfile, DagParallelSample, DagParallelSnapshot,
     DagParallelStats, DagTimeline, DagTimelineSegment, DagTimelineTask, DagWorkerStat,
     ExternalClassStats, ExternalTraceStats, WorkerTraceStats, WorkerTraceWorkerStat,
-    summarize_compute_trace,
+    summarize_compute_trace, summarize_compute_trace_for_job,
 };
 #[cfg(feature = "viz")]
 pub use shardag_viz::profile::{DagGroupStats, DagNodeStats, DagProfile, DagProfileSnapshot};

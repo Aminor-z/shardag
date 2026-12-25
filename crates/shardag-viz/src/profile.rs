@@ -108,7 +108,7 @@ impl DagProfileSnapshot {
             stats.skipped += node.skipped;
             stats.failed += node.failed;
             stats.critical_hits += node.critical_hits;
-            stats.total += node.total;
+            stats.total = stats.total.saturating_add(node.total);
             stats.max = stats.max.max(node.max);
             stats.max_wait = stats.max_wait.max(node.max_wait);
         }
@@ -158,8 +158,8 @@ impl NodeAccumulator {
     #[inline]
     fn record(&mut self, duration: Duration, wait: Duration, capacity: usize) {
         self.runs += 1;
-        self.total += duration;
-        self.total_wait += wait;
+        self.total = self.total.saturating_add(duration);
+        self.total_wait = self.total_wait.saturating_add(wait);
         self.last = duration;
         self.min = Some(self.min.map_or(duration, |current| current.min(duration)));
         self.max = self.max.max(duration);

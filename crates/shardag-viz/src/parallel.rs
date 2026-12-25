@@ -9,7 +9,7 @@
 //! worker spans, and external spans are all empty), so callers can keep the
 //! "statistics disabled" state explicit.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use shardag_exec::{ComputeSpan, ExternalSpan, RunReport, TaskTiming, WorkerPhase, WorkerSpan};
@@ -32,7 +32,24 @@ pub struct ComputeParentStats {
     pub imbalance: f32,
 }
 
+/// Aggregate compute-shard trace spans for a single `job_id`, busiest first.
+pub fn summarize_compute_trace_for_job(
+    spans: &[ComputeSpan],
+    job_id: u64,
+) -> Vec<ComputeParentStats> {
+    let filtered: Vec<ComputeSpan> = spans
+        .iter()
+        .filter(|span| span.job_id == Some(job_id))
+        .cloned()
+        .collect();
+    summarize_compute_trace(&filtered)
+}
+
 /// Aggregate compute-shard trace spans by parent task id, busiest first.
+///
+/// When spans come from multiple concurrent `DagRunner` jobs (`job_id: Some(_)`),
+/// use [`summarize_compute_trace_for_job`] (passing `report.job_id()`) so runs
+/// sharing the same `parent` index are never merged together.
 pub fn summarize_compute_trace(spans: &[ComputeSpan]) -> Vec<ComputeParentStats> {
     struct Acc {
         spans: usize,
@@ -488,8 +505,8 @@ impl DagTimeline {
             external_spans: Vec::new(),
         });
         Some(
-            base.with_worker_spans(&report.worker_spans)
-                .with_external_spans(&report.external_spans),
+            base.with_external_spans(&report.external_spans)
+                .with_worker_spans(&report.worker_spans),
         )
     }
 
@@ -515,33 +532,27 @@ impl DagTimeline {
     /// wider gaps are classified from the surrounding phase and only genuinely
     /// unexplained scheduler holes remain `Unaccounted`.
     pub fn with_worker_spans(mut self, worker_spans: &[WorkerSpan]) -> Self {
-        let has_explicit_tasks = worker_spans
-            .iter()
-            .any(|span| span.phase == WorkerPhase::Task && span.end > span.start);
-        let mut spans = Vec::with_capacity(
-            worker_spans.len()
-                + if has_explicit_tasks {
-                    0
-                } else {
-                    self.tasks.len()
-                },
-        );
+        let mut has_explicit_by_worker: HashSet<usize> = HashSet::new();
+        for span in worker_spans {
+            if span.phase == WorkerPhase::Task && span.end > span.start {
+                has_explicit_by_worker.insert(span.worker);
+            }
+        }
+        let mut spans = Vec::with_capacity(worker_spans.len() + self.tasks.len());
         for span in worker_spans {
             self.elapsed = self.elapsed.max(span.end);
             spans.push(span.clone());
         }
-        if !has_explicit_tasks {
-            for task in &self.tasks {
-                if task.end <= task.start {
-                    continue;
-                }
-                spans.push(WorkerSpan {
-                    worker: task.worker,
-                    phase: WorkerPhase::Task,
-                    start: task.start,
-                    end: task.end,
-                });
+        for task in &self.tasks {
+            if task.end <= task.start || has_explicit_by_worker.contains(&task.worker) {
+                continue;
             }
+            spans.push(WorkerSpan {
+                worker: task.worker,
+                phase: WorkerPhase::Task,
+                start: task.start,
+                end: task.end,
+            });
         }
         if spans.is_empty() {
             self.worker_spans.clear();
@@ -897,28 +908,38 @@ impl DagTimeline {
             let duration = span.end.saturating_sub(span.start);
             let stat = &mut per_worker[span.worker];
             match span.phase {
-                WorkerPhase::Scheduler => stat.scheduler += duration,
-                WorkerPhase::ReadyScan => stat.ready_scan += duration,
-                WorkerPhase::SkipCheck => stat.skip_check += duration,
-                WorkerPhase::Claim => stat.claim += duration,
-                WorkerPhase::Dispatch => stat.dispatch += duration,
-                WorkerPhase::LockWait => stat.lock_wait += duration,
-                WorkerPhase::JobHandoff => stat.job_handoff += duration,
-                WorkerPhase::Wake => stat.wake += duration,
-                WorkerPhase::JobWait => stat.job_wait += duration,
-                WorkerPhase::Parked => stat.parked += duration,
-                WorkerPhase::Compute => stat.compute += duration,
-                WorkerPhase::ComputeProbe => stat.compute_probe += duration,
-                WorkerPhase::ScheduledOut => stat.scheduled_out += duration,
-                WorkerPhase::Skip => stat.skip += duration,
-                WorkerPhase::Task => stat.task += duration,
-                WorkerPhase::Finalize => stat.finalize += duration,
-                WorkerPhase::Lease => stat.lease += duration,
+                WorkerPhase::Scheduler => stat.scheduler = stat.scheduler.saturating_add(duration),
+                WorkerPhase::ReadyScan => {
+                    stat.ready_scan = stat.ready_scan.saturating_add(duration)
+                }
+                WorkerPhase::SkipCheck => {
+                    stat.skip_check = stat.skip_check.saturating_add(duration)
+                }
+                WorkerPhase::Claim => stat.claim = stat.claim.saturating_add(duration),
+                WorkerPhase::Dispatch => stat.dispatch = stat.dispatch.saturating_add(duration),
+                WorkerPhase::LockWait => stat.lock_wait = stat.lock_wait.saturating_add(duration),
+                WorkerPhase::JobHandoff => {
+                    stat.job_handoff = stat.job_handoff.saturating_add(duration)
+                }
+                WorkerPhase::Wake => stat.wake = stat.wake.saturating_add(duration),
+                WorkerPhase::JobWait => stat.job_wait = stat.job_wait.saturating_add(duration),
+                WorkerPhase::Parked => stat.parked = stat.parked.saturating_add(duration),
+                WorkerPhase::Compute => stat.compute = stat.compute.saturating_add(duration),
+                WorkerPhase::ComputeProbe => {
+                    stat.compute_probe = stat.compute_probe.saturating_add(duration)
+                }
+                WorkerPhase::ScheduledOut => {
+                    stat.scheduled_out = stat.scheduled_out.saturating_add(duration)
+                }
+                WorkerPhase::Skip => stat.skip = stat.skip.saturating_add(duration),
+                WorkerPhase::Task => stat.task = stat.task.saturating_add(duration),
+                WorkerPhase::Finalize => stat.finalize = stat.finalize.saturating_add(duration),
+                WorkerPhase::Lease => stat.lease = stat.lease.saturating_add(duration),
                 WorkerPhase::Unaccounted => {
-                    stat.unaccounted += duration;
+                    stat.unaccounted = stat.unaccounted.saturating_add(duration);
                     stat.unaccounted_spans += 1;
                     stat.longest_unaccounted = stat.longest_unaccounted.max(duration);
-                    total_unaccounted += duration;
+                    total_unaccounted = total_unaccounted.saturating_add(duration);
                     total_unaccounted_spans += 1;
                 }
             }
@@ -1518,5 +1539,21 @@ mod compute_trace_tests {
         assert_eq!(stats[1].wall, Duration::from_millis(4));
         assert_eq!(stats[1].longest_shard, Duration::from_millis(4));
         assert!((stats[1].imbalance - 4.0 / 3.0).abs() < 0.001);
+
+        let mixed = vec![
+            ComputeSpan {
+                job_id: Some(1),
+                ..span(3, 0, 0, 4)
+            },
+            ComputeSpan {
+                job_id: Some(2),
+                ..span(3, 0, 10, 50)
+            },
+        ];
+        let only_1 = summarize_compute_trace_for_job(&mixed, 1);
+        assert_eq!(only_1.len(), 1);
+        assert_eq!(only_1[0].spans, 1);
+        assert_eq!(only_1[0].busy, Duration::from_millis(4));
+        assert_eq!(only_1[0].wall, Duration::from_millis(4));
     }
 }

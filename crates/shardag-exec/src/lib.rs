@@ -11,7 +11,7 @@ pub use compiled_graph::{CompiledGraph, GraphEnv};
 pub use compute::{
     ComputeExecutor, ComputeSpan, HelpOutcome, TaskTraceGuard, compute_pool, local_dispatch_active,
 };
-pub use forkjoin::ForkJoin;
+pub use forkjoin::{ForkJoin, ForkJoinError};
 pub use hetero::{
     CompletionSink, ExternalBackend, ExternalCallHandle, ExternalQueue, ExternalResult,
     ExternalRouter, ExternalSubmission, ManualExternalBackend, PipelinedBackend,

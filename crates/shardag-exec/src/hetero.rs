@@ -396,6 +396,7 @@ impl ThreadedExternalBackend {
     pub fn for_op<Op, F>(workers: usize, queue_capacity: usize, handler: F) -> Result<Self, String>
     where
         Op: ExternalOp,
+        Op::Req: Sync,
         F: Fn(&Op::Req) -> Result<Op::Resp, TaskError> + Send + Sync + 'static,
     {
         Self::new(workers, queue_capacity, move |submission| {

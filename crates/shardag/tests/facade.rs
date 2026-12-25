@@ -515,3 +515,39 @@ fn task_context_take_output_moves_unique_handle() {
         .expect("run");
     assert_eq!(report.get_output(dst).as_deref(), Some(&100u64));
 }
+
+#[test]
+fn compile_run_retains_non_leaf_output_and_validates_before_spawning() {
+    let mut g = DagGraph::<u32>::new("non_leaf");
+    let inp = g
+        .register("in", |ctx| {
+            let v = *ctx.env::<u32>().expect("u32 input");
+            Ok(TaskOutputs::single(v))
+        })
+        .expect("input");
+    let mid_id = g
+        .register_with_deps("mid", &[inp], move |ctx| {
+            Ok(TaskOutputs::single(*ctx.get::<u32>(inp)? + 10))
+        })
+        .expect("mid");
+    let mid = Output::<u32>::new(mid_id);
+    let _sink = g
+        .register_with_deps("sink", &[mid.task()], move |ctx| {
+            Ok(TaskOutputs::single(*ctx.get_output(mid)? + 1))
+        })
+        .expect("sink");
+    let run = g.compile_run(1, mid).expect("compile_run non-leaf");
+    assert_eq!(run.run(5).expect("run"), 15);
+
+    let g_bad = DagGraph::<u32>::new("bad_out");
+    let err = g_bad
+        .compile_run(0, Output::<u32>::new(TaskId::new(99)))
+        .err()
+        .expect("missing task before runner spawn");
+    assert!(matches!(
+        err,
+        DagError::Registry(RegistryError::Graph(
+            shardag::GraphError::MissingTask { .. }
+        ))
+    ));
+}

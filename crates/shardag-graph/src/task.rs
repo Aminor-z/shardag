@@ -233,7 +233,7 @@ impl<E> std::hash::Hash for EnvKey<E> {
 
 /// Typed description of a heterogeneous external operation (GPU, disk, network, custom).
 pub trait ExternalOp: Send + Sync + 'static {
-    type Req: Send + Sync + 'static;
+    type Req: Send + 'static;
     type Resp: Send + Sync + 'static;
     const CLASS: DeviceClass;
     /// Optional human-readable operation name (defaults to `""` since `type_name`
@@ -256,6 +256,27 @@ thread_local! {
 #[inline]
 pub fn local_dispatch_active() -> bool {
     LOCAL_DISPATCH_ACTIVE.with(Cell::get)
+}
+
+/// RAII guard restoring the per-thread `local_dispatch_active` flag even on unwind.
+pub struct LocalDispatchGuard {
+    prev: bool,
+}
+
+impl LocalDispatchGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        Self {
+            prev: set_local_dispatch_active(true),
+        }
+    }
+}
+
+impl Drop for LocalDispatchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        set_local_dispatch_active(self.prev);
+    }
 }
 
 /// Plumbing for `shardag-exec`: sets the per-thread nested compute dispatch flag.
@@ -965,6 +986,17 @@ impl OutputLayout {
             "output id {id} out of bounds for layout ({})",
             self.id_slots.len()
         );
+        assert!(
+            self.id_slots[index].is_none()
+                || self.id_slots[index] == Some(OutputSlot::Default(task)),
+            "output id {id} already bound to {:?}",
+            self.id_slots[index]
+        );
+        assert!(
+            self.id_producers[index].is_none() || self.id_producers[index] == Some(task),
+            "output id {id} already owned by task {:?}",
+            self.id_producers[index]
+        );
         self.id_slots[index] = Some(OutputSlot::Default(task));
         self.id_producers[index] = Some(task);
     }
@@ -1200,12 +1232,17 @@ pub fn validate_task_outputs(
             return Err(TaskError::new(format!("unknown output id {output_id}")));
         }
         match layout.producer_of_id(*output_id) {
-            Some(producer) if producer != task => {
+            Some(producer) if producer == task => {}
+            Some(producer) => {
                 return Err(TaskError::new(format!(
                     "task {task} attempted to write output {output_id} owned by task {producer}"
                 )));
             }
-            _ => {}
+            None => {
+                return Err(TaskError::new(format!(
+                    "task {task} attempted to write unbound output id {output_id}"
+                )));
+            }
         }
         let duplicate = if use_set {
             !large.insert(*output_id)

@@ -20,6 +20,8 @@ pub use crate::{
 #[cfg(feature = "viz")]
 pub use crate::{
     ComputeParentStats, DagGroupStats, DagNodeStats, DagParallelProfile, DagParallelSnapshot,
-    DagParallelStats, DagProfile, DagProfileSnapshot, DagTimeline, ExternalClassStats,
-    ExternalTraceStats, SvgOptions, render_run_svg, render_timeline_svg, summarize_compute_trace,
+    DagParallelStats, DagProfile, DagProfileSnapshot, DagTimeline, DagTimelineSegment,
+    DagTimelineTask, DagWorkerStat, ExternalClassStats, ExternalTraceStats, SvgOptions,
+    WorkerTraceStats, WorkerTraceWorkerStat, render_run_svg, render_timeline_svg,
+    summarize_compute_trace, summarize_compute_trace_for_job,
 };

@@ -117,6 +117,27 @@ impl EventStore {
     pub fn get(&self, event: &str, key: &str) -> Option<&BTreeMap<TaskId, TaskOutput>> {
         self.values.get(event)?.get(key)
     }
+
+    /// Clear all stored events so a reused `EventStore` does not grow unboundedly.
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    /// Total number of `(event, key, producer)` entries currently stored.
+    pub fn len(&self) -> usize {
+        self.values
+            .values()
+            .flat_map(HashMap::values)
+            .map(BTreeMap::len)
+            .sum()
+    }
+
+    /// Returns `true` when no event payloads are stored.
+    pub fn is_empty(&self) -> bool {
+        self.values
+            .values()
+            .all(|by_key| by_key.values().all(BTreeMap::is_empty))
+    }
 }
 
 /// Generation-checked handle for a dynamically interned event key.
@@ -279,7 +300,7 @@ impl EventBus {
         max_new_keys_per_step: usize,
         ttl_steps: u64,
     ) -> Result<Self, EventBusError> {
-        if capacity == 0 {
+        if capacity == 0 || capacity > u32::MAX as usize {
             return Err(EventBusError::InvalidCapacity);
         }
         Ok(EventBus {
@@ -353,6 +374,9 @@ impl EventBus {
     /// Advance to `step`, clear previous payloads, and reap expired keys in
     /// deterministic id order.
     pub fn begin_step(&mut self, step: u64) {
+        if step < self.step {
+            return;
+        }
         self.step = step;
         self.new_this_step = 0;
         self.clear_payloads();

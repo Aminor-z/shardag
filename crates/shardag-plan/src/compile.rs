@@ -629,11 +629,12 @@ impl CompiledPlan {
                     .expect("layout allocated all declared dependency outputs")
                 {
                     OutputSlot::Default(producer) => {
-                        default_consumer_counts[producer.index()] += 1;
+                        default_consumer_counts[producer.index()] =
+                            default_consumer_counts[producer.index()].saturating_add(1);
                         dep_default[task].push(producer);
                     }
                     OutputSlot::Named(slot) => {
-                        named_consumer_counts[slot] += 1;
+                        named_consumer_counts[slot] = named_consumer_counts[slot].saturating_add(1);
                         dep_named[task].push(slot);
                     }
                 }
@@ -663,12 +664,18 @@ impl CompiledPlan {
         let mut id_dep_slots = vec![Vec::new(); n];
         for (task, ids) in parts.id_deps.iter().enumerate() {
             for &id in ids {
+                output_edges = output_edges.saturating_add(1);
                 let slot = layout
                     .slot_for_id(id)
                     .expect("layout allocated all dependency ids");
                 match slot {
-                    OutputSlot::Default(task) => default_consumer_counts[task.index()] += 1,
-                    OutputSlot::Named(slot) => named_consumer_counts[slot] += 1,
+                    OutputSlot::Default(task) => {
+                        default_consumer_counts[task.index()] =
+                            default_consumer_counts[task.index()].saturating_add(1);
+                    }
+                    OutputSlot::Named(slot) => {
+                        named_consumer_counts[slot] = named_consumer_counts[slot].saturating_add(1);
+                    }
                 }
                 id_dep_slots[task].push(slot);
             }

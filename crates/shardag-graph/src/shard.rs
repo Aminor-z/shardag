@@ -316,21 +316,21 @@ impl ShardClaimer {
 
     #[inline]
     pub fn spec(&self) -> ShardLayout {
-        Self::unpack(self.spec.load(Ordering::Relaxed))
+        Self::unpack(self.spec.load(Ordering::Acquire))
     }
 
     /// Install a new layout and restart the claim sequence at a step boundary.
     #[inline]
     pub fn reset(&self, spec: ShardLayout) {
-        self.spec.store(Self::pack(spec), Ordering::Relaxed);
-        self.next.0.store(0, Ordering::Relaxed);
+        self.next.0.store(0, Ordering::Release);
+        self.spec.store(Self::pack(spec), Ordering::Release);
     }
 
     /// Claim the next shard. `None` means every shard has been claimed.
     #[inline]
     pub fn claim(&self) -> Option<ShardRange> {
         let spec = self.spec();
-        let index = self.next.0.fetch_add(1, Ordering::Relaxed);
+        let index = self.next.0.fetch_add(1, Ordering::AcqRel);
         if index > u64::from(u32::MAX) {
             return None;
         }
@@ -428,7 +428,9 @@ impl<T> ShardColumns<T> {
                 is_sorted = false;
             }
             prev_key = Some(key);
-            counts[index as usize] += 1;
+            counts[index as usize] = counts[index as usize]
+                .checked_add(1)
+                .ok_or(ShardLayoutError::Overflow)?;
             records.push((index, ordinal, value));
         }
         if u32::try_from(records.len()).is_err() {

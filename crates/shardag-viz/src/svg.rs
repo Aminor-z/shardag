@@ -186,7 +186,12 @@ pub fn render_run_svg(
     title: Option<&str>,
 ) -> Option<String> {
     let timeline = DagTimeline::from_report_for_dag(report, dag)?;
-    let mut options = SvgOptions::from_run(dag, report).with_compute_spans(compute_spans);
+    let job_id = report.job_id();
+    let filtered_compute: Vec<ComputeSpan> = compute_spans
+        .into_iter()
+        .filter(|span| span.job_id.is_none() || span.job_id == Some(job_id))
+        .collect();
+    let mut options = SvgOptions::from_run(dag, report).with_compute_spans(filtered_compute);
     if let Some(title) = title {
         options = options.with_title(title);
     }
@@ -698,11 +703,13 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             .collect()
     };
 
-    let has_worker_compute_phase = trace_stats.per_worker.iter().any(|w| !w.compute.is_zero());
+    let has_worker_compute_phase: Vec<bool> = trace_stats
+        .per_worker
+        .iter()
+        .map(|w| !w.compute.is_zero())
+        .collect();
 
-    let compute_occupied: Vec<Vec<(Duration, Duration)>> = if has_worker_compute_phase {
-        Vec::new()
-    } else {
+    let compute_occupied: Vec<Vec<(Duration, Duration)>> = {
         let mut by_worker = vec![Vec::new(); workers];
         for span in &options.compute_spans {
             if span.end <= span.start {
@@ -715,6 +722,10 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             });
             if let Some(worker) = worker
                 && worker < workers
+                && !has_worker_compute_phase
+                    .get(worker)
+                    .copied()
+                    .unwrap_or(false)
             {
                 by_worker[worker].push((span.start, span.end));
             }
@@ -735,15 +746,19 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             ) else {
                 continue;
             };
+            let source_name = source.name.as_deref().unwrap_or("<unnamed>");
+            let target_name = target.name.as_deref().unwrap_or("<unnamed>");
+            let is_critical = if use_critical_ids {
+                critical_edge_ids.contains(&(dependency, dependent))
+            } else {
+                critical_edge_names.contains(&(source_name, target_name))
+            };
+            // Always retain critical-path edges (even on overlap or when another dep ended later).
+            if is_critical && seen.insert((dependency, dependent)) {
+                kept.push((dependency, dependent));
+            }
             if target.start < source.end {
                 continue;
-            }
-            // Always retain critical-path edges even if another dep finished later.
-            if use_critical_ids
-                && critical_edge_ids.contains(&(dependency, dependent))
-                && seen.insert((dependency, dependent))
-            {
-                kept.push((dependency, dependent));
             }
             match latest.get_mut(&dependent) {
                 Some((source_id, end))
@@ -1050,55 +1065,56 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         }
     }
 
-    // Borrowed compute intervals on DAG worker lanes (prefer WorkerPhase::Compute when present).
-    if !has_worker_compute_phase {
-        for (worker, intervals) in compute_occupied.iter().enumerate() {
-            let y = top + worker as f64 * LANE + 1.0;
-            for &(start, end) in intervals {
-                let x1 = x_at(start).clamp(LEFT, LEFT + plot_width);
-                let x2 = x_at(end).max(x1 + 1.0).min(LEFT + plot_width);
-                writeln!(
-                    svg,
-                    r#"<rect x="{x1:.1}" y="{y:.1}" width="{:.1}" height="{:.0}" class="borrowed"><title>worker {worker} borrowed by compute&#10;start={} end={}</title></rect>"#,
-                    (x2 - x1).max(1.0),
-                    LANE - 2.0,
-                    svg_time(start),
-                    svg_time(end)
-                )
-                .expect("string write");
-            }
-        }
-    } else {
-        for span in &timeline.worker_spans {
-            if span.phase != WorkerPhase::Compute
-                || span.worker >= workers
-                || span.end <= span.start
-            {
-                continue;
-            }
-            let y = top + span.worker as f64 * LANE + 1.0;
-            let x1 = x_at(span.start).clamp(LEFT, LEFT + plot_width);
-            let x2 = x_at(span.end).max(x1 + 1.0).min(LEFT + plot_width);
-            let w = (x2 - x1).max(1.0);
+    // Borrowed compute intervals on DAG worker lanes (prefer WorkerPhase::Compute per worker).
+    for (worker, intervals) in compute_occupied.iter().enumerate() {
+        let y = top + worker as f64 * LANE + 1.0;
+        for &(start, end) in intervals {
+            let x1 = x_at(start).clamp(LEFT, LEFT + plot_width);
+            let x2 = x_at(end).max(x1 + 1.0).min(LEFT + plot_width);
             writeln!(
                 svg,
-                r#"<rect x="{x1:.1}" y="{y:.1}" width="{w:.1}" height="{:.0}" class="borrowed"><title>worker {} compute&#10;start={} end={} duration={}</title></rect>"#,
+                r#"<rect x="{x1:.1}" y="{y:.1}" width="{:.1}" height="{:.0}" class="borrowed"><title>worker {worker} borrowed by compute&#10;start={} end={}</title></rect>"#,
+                (x2 - x1).max(1.0),
                 LANE - 2.0,
-                span.worker,
-                svg_time(span.start),
-                svg_time(span.end),
-                svg_time(span.end.saturating_sub(span.start))
+                svg_time(start),
+                svg_time(end)
             )
             .expect("string write");
-            if w > 40.0 {
-                writeln!(
-                    svg,
-                    r#"<text x="{:.1}" y="{:.1}" class="phase-label">compute</text>"#,
-                    x1 + 3.0,
-                    y + 11.0
-                )
-                .expect("string write");
-            }
+        }
+    }
+    for span in &timeline.worker_spans {
+        if span.phase != WorkerPhase::Compute
+            || span.worker >= workers
+            || span.end <= span.start
+            || !has_worker_compute_phase
+                .get(span.worker)
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let y = top + span.worker as f64 * LANE + 1.0;
+        let x1 = x_at(span.start).clamp(LEFT, LEFT + plot_width);
+        let x2 = x_at(span.end).max(x1 + 1.0).min(LEFT + plot_width);
+        let w = (x2 - x1).max(1.0);
+        writeln!(
+            svg,
+            r#"<rect x="{x1:.1}" y="{y:.1}" width="{w:.1}" height="{:.0}" class="borrowed"><title>worker {} compute&#10;start={} end={} duration={}</title></rect>"#,
+            LANE - 2.0,
+            span.worker,
+            svg_time(span.start),
+            svg_time(span.end),
+            svg_time(span.end.saturating_sub(span.start))
+        )
+        .expect("string write");
+        if w > 40.0 {
+            writeln!(
+                svg,
+                r#"<text x="{:.1}" y="{:.1}" class="phase-label">compute</text>"#,
+                x1 + 3.0,
+                y + 11.0
+            )
+            .expect("string write");
         }
     }
 
