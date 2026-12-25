@@ -672,16 +672,26 @@ impl CompiledPlan {
         let mut id_dep_slots = vec![Vec::new(); n];
         for (task, ids) in parts.id_deps.iter().enumerate() {
             let consumer = TaskId::new(task);
+            let default_set: Option<std::collections::HashSet<TaskId>> =
+                if ids.len() > 8 && dep_default[task].len() > 8 {
+                    Some(dep_default[task].iter().copied().collect())
+                } else {
+                    None
+                };
             for &id in ids {
                 let slot = layout
                     .slot_for_id(id)
                     .expect("layout allocated all dependency ids");
                 // Deduplicate DEFAULT_OUTPUT aliasing when the same task also
                 // references `(producer, DEFAULT_OUTPUT)` via `dep_outputs`.
-                if let OutputSlot::Default(producer) = slot
-                    && dep_default[task].contains(&producer)
-                {
-                    continue;
+                if let OutputSlot::Default(producer) = slot {
+                    let already = match &default_set {
+                        Some(set) => set.contains(&producer),
+                        None => dep_default[task].contains(&producer),
+                    };
+                    if already {
+                        continue;
+                    }
                 }
                 output_edges = output_edges.saturating_add(1);
                 match slot {

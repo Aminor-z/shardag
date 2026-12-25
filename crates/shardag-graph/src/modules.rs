@@ -139,9 +139,10 @@ impl ModuleRegistry<'_> {
     }
 
     pub fn tag_task(&mut self, task: TaskId, tags: &[&str]) {
-        let prefixed: Vec<String> = tags.iter().map(|tag| self.key(tag)).collect();
-        let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
-        self.registry.tag_task(task, &refs);
+        for tag in tags {
+            let full = self.key(tag);
+            self.registry.tag_task(task, &[full.as_str()]);
+        }
     }
 
     pub fn tag_task_global(&mut self, task: TaskId, tags: &[&str]) {
@@ -149,9 +150,10 @@ impl ModuleRegistry<'_> {
     }
 
     pub fn tag_output(&mut self, task: TaskId, output: &str, tags: &[&str]) {
-        let prefixed: Vec<String> = tags.iter().map(|tag| self.key(tag)).collect();
-        let refs: Vec<&str> = prefixed.iter().map(String::as_str).collect();
-        self.registry.tag_output(task, output, &refs);
+        for tag in tags {
+            let full = self.key(tag);
+            self.registry.tag_output(task, output, &[full.as_str()]);
+        }
     }
 
     pub fn tag_output_global(&mut self, task: TaskId, output: &str, tags: &[&str]) {
@@ -184,10 +186,12 @@ impl ModuleRegistry<'_> {
         self.registry.set_phase(task, phase);
     }
 
+    /// Note: mutates the global [`DagRegistry`] phase-barrier flag across all modules.
     pub fn enforce_phase_barriers(&mut self) {
         self.registry.enforce_phase_barriers();
     }
 
+    /// Note: mutates the global [`DagRegistry`] conflict-phase-barrier flag across all modules.
     pub fn enforce_conflict_phase_barriers(&mut self) {
         self.registry.enforce_conflict_phase_barriers();
     }
@@ -254,14 +258,14 @@ impl DagModules {
                 RegistryError::InvalidGraph(format!("duplicate module name {name:?}")).into(),
             );
         }
-        let snapshot = registry.clone();
+        let checkpoint = registry.checkpoint();
         let before = registry.task_count();
         let mut scope = ModuleRegistry {
             registry,
             module: name.to_string(),
         };
         if let Err(err) = build(&mut scope) {
-            *registry = snapshot;
+            scope.registry.rollback(checkpoint);
             return Err(err);
         }
         let tasks = registry.task_count() - before;
@@ -304,6 +308,8 @@ impl DagRegistry {
         } else {
             key
         };
-        local.split_once('/').map(|(module, _)| module)
+        local
+            .split_once('/')
+            .and_then(|(module, _)| (!module.is_empty()).then_some(module))
     }
 }

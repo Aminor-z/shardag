@@ -36,7 +36,9 @@ fn phase_barriers_order_prepare_arbitrate_run_commit() {
     assert!(dag.phase_barriers());
     assert_eq!(dag.task_phase(prepare), Some(TaskPhase::Prepare));
     assert_eq!(dag.task_phase(commit), Some(TaskPhase::Commit));
-    assert_eq!(dag.dependencies(commit), &[prepare, arbitrate, run]);
+    assert_eq!(dag.dependencies(arbitrate), &[prepare]);
+    assert_eq!(dag.dependencies(run), &[arbitrate]);
+    assert_eq!(dag.dependencies(commit), &[run]);
     assert!(dag.dependency_outputs(commit).is_empty());
 
     let compiled = CompiledDag::compile(&dag);

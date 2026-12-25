@@ -98,7 +98,10 @@ impl DagProfileSnapshot {
                 && !node
                     .name
                     .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('.'))
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    })
             {
                 continue;
             }

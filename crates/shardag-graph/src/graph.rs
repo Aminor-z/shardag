@@ -681,7 +681,140 @@ pub struct DagBuilder {
     duplicate: Option<(TaskId, TaskId)>,
 }
 
+/// Lightweight snapshot allowing [`crate::DagModules`] to roll back a failed
+/// module registration without cloning task closures or strings.
+pub(crate) struct BuilderCheckpoint {
+    tasks_len: usize,
+    id_names_len: usize,
+    id_input_handles_len: usize,
+    retained_id_handles_len: usize,
+    output_tags_len: usize,
+    task_vec_lens: Vec<[usize; 14]>,
+    priorities: Vec<u8>,
+    priority_explicit: Vec<bool>,
+    task_phases: Vec<Option<TaskPhase>>,
+    external_inputs: BTreeSet<String>,
+    retained_outputs: BTreeSet<(TaskId, String)>,
+    retained_ids: BTreeSet<OutputId>,
+    event_modes: BTreeMap<String, EventMode>,
+    phase_barriers: bool,
+    conflict_phase_barriers: bool,
+    auto_priority: bool,
+    pipe_resources: bool,
+    next_output_id: OutputId,
+    output_capacity_exceeded: bool,
+    invalid_task: Option<TaskId>,
+    invalid_dependency: Option<(TaskId, TaskId)>,
+}
+
 impl DagBuilder {
+    pub(crate) fn checkpoint(&self) -> BuilderCheckpoint {
+        let tasks_len = self.tasks.len();
+        let mut task_vec_lens = Vec::with_capacity(tasks_len);
+        for i in 0..tasks_len {
+            task_vec_lens.push([
+                self.deps[i].len(),
+                self.dep_outputs[i].len(),
+                self.resources[i].len(),
+                self.resource_inputs[i].len(),
+                self.writes[i].len(),
+                self.reads[i].len(),
+                self.range_writes[i].len(),
+                self.range_reads[i].len(),
+                self.task_tags[i].len(),
+                self.after_task_tags[i].len(),
+                self.join_output_tags[i].len(),
+                self.event_emits[i].len(),
+                self.event_joins[i].len(),
+                self.id_deps[i].len(),
+            ]);
+        }
+        BuilderCheckpoint {
+            tasks_len,
+            id_names_len: self.id_names.len(),
+            id_input_handles_len: self.id_input_handles.len(),
+            retained_id_handles_len: self.retained_id_handles.len(),
+            output_tags_len: self.output_tags.len(),
+            task_vec_lens,
+            priorities: self.priorities.clone(),
+            priority_explicit: self.priority_explicit.clone(),
+            task_phases: self.task_phases.clone(),
+            external_inputs: self.external_inputs.clone(),
+            retained_outputs: self.retained_outputs.clone(),
+            retained_ids: self.retained_ids.clone(),
+            event_modes: self.event_modes.clone(),
+            phase_barriers: self.phase_barriers,
+            conflict_phase_barriers: self.conflict_phase_barriers,
+            auto_priority: self.auto_priority,
+            pipe_resources: self.pipe_resources,
+            next_output_id: self.next_output_id,
+            output_capacity_exceeded: self.output_capacity_exceeded,
+            invalid_task: self.invalid_task,
+            invalid_dependency: self.invalid_dependency,
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, cp: BuilderCheckpoint) {
+        let n = cp.tasks_len;
+        self.tasks.truncate(n);
+        self.deps.truncate(n);
+        self.dep_outputs.truncate(n);
+        self.resources.truncate(n);
+        self.resource_inputs.truncate(n);
+        self.declared_outputs.truncate(n);
+        self.output_names.truncate(n);
+        self.id_defaults.truncate(n);
+        self.id_outputs.truncate(n);
+        self.id_deps.truncate(n);
+        self.task_keys.truncate(n);
+        self.writes.truncate(n);
+        self.reads.truncate(n);
+        self.range_writes.truncate(n);
+        self.range_reads.truncate(n);
+        self.skip.truncate(n);
+        self.task_tags.truncate(n);
+        self.after_task_tags.truncate(n);
+        self.join_output_tags.truncate(n);
+        self.event_emits.truncate(n);
+        self.event_joins.truncate(n);
+        for (i, lens) in cp.task_vec_lens.into_iter().enumerate() {
+            self.deps[i].truncate(lens[0]);
+            self.dep_outputs[i].truncate(lens[1]);
+            self.resources[i].truncate(lens[2]);
+            self.resource_inputs[i].truncate(lens[3]);
+            self.writes[i].truncate(lens[4]);
+            self.reads[i].truncate(lens[5]);
+            self.range_writes[i].truncate(lens[6]);
+            self.range_reads[i].truncate(lens[7]);
+            self.task_tags[i].truncate(lens[8]);
+            self.after_task_tags[i].truncate(lens[9]);
+            self.join_output_tags[i].truncate(lens[10]);
+            self.event_emits[i].truncate(lens[11]);
+            self.event_joins[i].truncate(lens[12]);
+            self.id_deps[i].truncate(lens[13]);
+        }
+        self.id_names.truncate(cp.id_names_len);
+        self.id_input_handles.truncate(cp.id_input_handles_len);
+        self.retained_id_handles
+            .truncate(cp.retained_id_handles_len);
+        self.output_tags.truncate(cp.output_tags_len);
+        self.priorities = cp.priorities;
+        self.priority_explicit = cp.priority_explicit;
+        self.task_phases = cp.task_phases;
+        self.external_inputs = cp.external_inputs;
+        self.retained_outputs = cp.retained_outputs;
+        self.retained_ids = cp.retained_ids;
+        self.event_modes = cp.event_modes;
+        self.phase_barriers = cp.phase_barriers;
+        self.conflict_phase_barriers = cp.conflict_phase_barriers;
+        self.auto_priority = cp.auto_priority;
+        self.pipe_resources = cp.pipe_resources;
+        self.next_output_id = cp.next_output_id;
+        self.output_capacity_exceeded = cp.output_capacity_exceeded;
+        self.invalid_task = cp.invalid_task;
+        self.invalid_dependency = cp.invalid_dependency;
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1452,15 +1585,18 @@ impl DagBuilder {
                 }
             }
         }
-        for &id in &retained_ids {
-            if id.index() >= id_names.len() {
-                return Err(GraphError::MissingOutputId { id });
+        // Build O(1) owner table for output-id handle validation.
+        let mut output_owner = vec![TaskId::MAX; id_names.len()];
+        for (task_idx, &default_id) in id_defaults.iter().enumerate() {
+            if let Some(slot) = output_owner.get_mut(default_id.index()) {
+                *slot = TaskId::new(task_idx);
             }
         }
-        for ids in &id_deps {
-            for &id in ids {
-                if id.index() >= id_names.len() {
-                    return Err(GraphError::MissingOutputId { id });
+        for (task_idx, ids) in id_outputs.iter().enumerate() {
+            let task = TaskId::new(task_idx);
+            for &oid in ids {
+                if let Some(slot) = output_owner.get_mut(oid.index()) {
+                    *slot = task;
                 }
             }
         }
@@ -1473,12 +1609,7 @@ impl DagBuilder {
                     dependency: producer,
                 });
             }
-            if oid.index() >= id_names.len() {
-                return Err(GraphError::MissingOutputId { id: oid });
-            }
-            let owned =
-                id_defaults[producer.index()] == oid || id_outputs[producer.index()].contains(&oid);
-            if !owned {
+            if output_owner.get(oid.index()).copied() != Some(producer) {
                 return Err(GraphError::MissingOutputId { id: oid });
             }
         }
@@ -1488,12 +1619,7 @@ impl DagBuilder {
             if producer.index() >= n {
                 return Err(GraphError::MissingTask { task: producer });
             }
-            if oid.index() >= id_names.len() {
-                return Err(GraphError::MissingOutputId { id: oid });
-            }
-            let owned =
-                id_defaults[producer.index()] == oid || id_outputs[producer.index()].contains(&oid);
-            if !owned {
+            if output_owner.get(oid.index()).copied() != Some(producer) {
                 return Err(GraphError::MissingOutputId { id: oid });
             }
         }
@@ -1526,10 +1652,7 @@ impl DagBuilder {
                 match producers.get(resource.as_str()) {
                     Some(&producer) => {
                         if producer == task {
-                            return Err(GraphError::MissingProducer {
-                                task,
-                                resource: resource.clone(),
-                            });
+                            return Err(GraphError::Cycle { nodes: vec![task] });
                         }
                         if dep_stamp[producer.index()] != mark {
                             dep_stamp[producer.index()] = mark;
@@ -1782,7 +1905,13 @@ impl DagBuilder {
                         continue;
                     }
                     let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
-                    for earlier in by_phase.iter().take(rank) {
+                    // Link only to the nearest preceding non-empty phase; earlier
+                    // phases are ordered transitively without redundant edges.
+                    if let Some(earlier) = by_phase[..rank]
+                        .iter()
+                        .rev()
+                        .find(|members| !members.is_empty())
+                    {
                         for &dependency in earlier {
                             if dependency != task && dep_stamp[dependency.index()] != mark {
                                 dep_stamp[dependency.index()] = mark;
@@ -2048,6 +2177,10 @@ impl DagBuilder {
                 }
             }
 
+            // Collect non-empty ranged writes outside the branch so ranged_reads
+            // are always checked against plain writes even when `!has_ranged_writes`.
+            let mut ranged_writers_by_key: BTreeMap<&str, Vec<(TaskId, &RangedScope)>> =
+                BTreeMap::new();
             if has_ranged_writes {
                 for (task_idx, ranges) in range_writes.iter().enumerate() {
                     if ranges.is_empty() {
@@ -2061,9 +2194,6 @@ impl DagBuilder {
                     }
                 }
 
-                // Collect non-empty ranged writes sorted by `start` for sweep-line overlap checks.
-                let mut ranged_writers_by_key: BTreeMap<&str, Vec<(TaskId, &RangedScope)>> =
-                    BTreeMap::new();
                 for (task_idx, ranges) in range_writes.iter().enumerate() {
                     let task = TaskId::new(task_idx);
                     for range in ranges {
@@ -2128,75 +2258,72 @@ impl DagBuilder {
                         }
                     }
                 }
+            }
 
-                // Ranged read vs plain/ranged write.
-                for (reader_idx, ranges) in range_reads.iter().enumerate() {
-                    if ranges.is_empty() {
+            // Ranged read vs plain/ranged write (runs even when `!has_ranged_writes`).
+            for (reader_idx, ranges) in range_reads.iter().enumerate() {
+                if ranges.is_empty() {
+                    continue;
+                }
+                let reader = TaskId::new(reader_idx);
+                for range in ranges {
+                    if range.is_empty() {
                         continue;
                     }
-                    let reader = TaskId::new(reader_idx);
-                    for range in ranges {
-                        if range.is_empty() {
-                            continue;
-                        }
-                        let key = range.key();
-                        if let Some(plain_writers) = writer_by_scope.get(key) {
-                            for &writer in plain_writers {
-                                if writer != reader
-                                    && !reach.ordered(reader, writer, &deps, &topo_pos)
-                                {
-                                    return Err(GraphError::ReadWriteConflict {
-                                        reader,
-                                        writer,
-                                        scope: range.label(),
-                                    });
-                                }
+                    let key = range.key();
+                    if let Some(plain_writers) = writer_by_scope.get(key) {
+                        for &writer in plain_writers {
+                            if writer != reader && !reach.ordered(reader, writer, &deps, &topo_pos)
+                            {
+                                return Err(GraphError::ReadWriteConflict {
+                                    reader,
+                                    writer,
+                                    scope: range.label(),
+                                });
                             }
                         }
-                        if let Some(other_ranged) = ranged_writers_by_key.get(key) {
-                            let start = range.start();
-                            let end = range.end();
-                            for &(writer, other_range) in other_ranged {
-                                if other_range.start() >= end {
-                                    break;
-                                }
-                                if other_range.end() <= start || writer == reader {
-                                    continue;
-                                }
-                                if !reach.ordered(reader, writer, &deps, &topo_pos) {
-                                    return Err(GraphError::ReadWriteConflict {
-                                        reader,
-                                        writer,
-                                        scope: range.label(),
-                                    });
-                                }
+                    }
+                    if let Some(other_ranged) = ranged_writers_by_key.get(key) {
+                        let start = range.start();
+                        let end = range.end();
+                        for &(writer, other_range) in other_ranged {
+                            if other_range.start() >= end {
+                                break;
+                            }
+                            if other_range.end() <= start || writer == reader {
+                                continue;
+                            }
+                            if !reach.ordered(reader, writer, &deps, &topo_pos) {
+                                return Err(GraphError::ReadWriteConflict {
+                                    reader,
+                                    writer,
+                                    scope: range.label(),
+                                });
                             }
                         }
                     }
                 }
+            }
 
-                // Plain read vs ranged write.
-                if !ranged_writers_by_key.is_empty() {
-                    for (reader_idx, task_reads) in reads.iter().enumerate() {
-                        if task_reads.is_empty() {
+            // Plain read vs ranged write.
+            if !ranged_writers_by_key.is_empty() {
+                for (reader_idx, task_reads) in reads.iter().enumerate() {
+                    if task_reads.is_empty() {
+                        continue;
+                    }
+                    let reader = TaskId::new(reader_idx);
+                    for scope in task_reads {
+                        let Some(other_ranged) = ranged_writers_by_key.get(scope.as_str()) else {
                             continue;
-                        }
-                        let reader = TaskId::new(reader_idx);
-                        for scope in task_reads {
-                            let Some(other_ranged) = ranged_writers_by_key.get(scope.as_str())
-                            else {
-                                continue;
-                            };
-                            for &(writer, range) in other_ranged {
-                                if writer != reader
-                                    && !reach.ordered(reader, writer, &deps, &topo_pos)
-                                {
-                                    return Err(GraphError::ReadWriteConflict {
-                                        reader,
-                                        writer,
-                                        scope: range.label(),
-                                    });
-                                }
+                        };
+                        for &(writer, range) in other_ranged {
+                            if writer != reader && !reach.ordered(reader, writer, &deps, &topo_pos)
+                            {
+                                return Err(GraphError::ReadWriteConflict {
+                                    reader,
+                                    writer,
+                                    scope: range.label(),
+                                });
                             }
                         }
                     }
@@ -2327,7 +2454,7 @@ impl<'a> Reachability<'a> {
         } else {
             return false;
         };
-        if self.ancestors.is_none() {
+        if self.ancestors.is_none() && (32..=8192).contains(&self.topo_order.len()) {
             self.queries += 1;
             self.ensure_bitset(deps);
         }
@@ -2400,10 +2527,12 @@ fn validate_with_topo(
             dependents[dep.index()].push(task);
         }
     }
-    let mut ready: Vec<TaskId> = (0..n)
-        .filter(|&i| indegree[i] == 0)
-        .map(TaskId::new)
-        .collect();
+    let mut ready: Vec<TaskId> = Vec::with_capacity(n);
+    for (i, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(TaskId::new(i));
+        }
+    }
     let mut cursor = 0usize;
     while cursor < ready.len() {
         let id = ready[cursor];

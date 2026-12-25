@@ -691,3 +691,81 @@ fn audit2_batch2_parent_overlap_mixed_job_id_inverted_span_and_yield_segments() 
     assert_eq!(yield_tl.active_workers_at(Duration::from_millis(2)), &[0]);
     assert_eq!(yield_tl.active_workers_at(Duration::from_millis(7)), &[1]);
 }
+
+#[test]
+fn audit3a_partial_explicit_subtraction_imbalance_f64_and_inverted_external() {
+    use shardag_viz::summarize_compute_trace;
+
+    // 1. Partial explicit Task span [2, 4] inside [0, 10] preserves [0, 2] and [4, 10].
+    let tl = DagTimeline::from_timings(
+        &[timing(TaskId::new(0), 0, 0, 10)],
+        Duration::from_millis(10),
+    )
+    .expect("tl")
+    .with_worker_spans(&[WorkerSpan {
+        worker: 0,
+        phase: WorkerPhase::Task,
+        start: Duration::from_millis(2),
+        end: Duration::from_millis(4),
+    }]);
+    assert_eq!(tl.worker_trace_stats().unaccounted_spans, 0);
+
+    // 2. ComputeParentStats::imbalance uses f64 mean instead of truncating to 1ns.
+    let imb = summarize_compute_trace(&[
+        ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_nanos(0),
+            end: Duration::from_nanos(1),
+        },
+        ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 1,
+            worker: Some(1),
+            start: Duration::from_nanos(0),
+            end: Duration::from_nanos(2),
+        },
+    ]);
+    assert!((imb[0].imbalance - (2.0 / 1.5)).abs() < 1e-4, "{imb:?}");
+
+    // 3. Inverted ExternalSpan timestamps normalize additively without panicking.
+    let ext_tl = DagTimeline::from_timings(
+        &[timing(TaskId::new(0), 0, 0, 10)],
+        Duration::from_millis(10),
+    )
+    .expect("tl")
+    .with_external_spans(&[ExternalSpan {
+        task: TaskId::new(0),
+        class: DeviceClass::Gpu,
+        submitted_at: Duration::from_millis(5),
+        started_at: Some(Duration::from_millis(10)),
+        completed_at: Duration::from_millis(8),
+        woken_at: Duration::from_millis(8),
+        succeeded: true,
+    }]);
+    let ext_stats = ext_tl.external_trace_stats();
+    assert_eq!(
+        ext_stats.total_queue_wait + ext_stats.total_device_service + ext_stats.total_wake_delay,
+        ext_stats.total_duration
+    );
+
+    // 4. Track 2 skips inverted ComputeSpan (end <= start).
+    let svg = render_timeline_svg(
+        &tl,
+        &SvgOptions::new().with_compute_spans(vec![ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_millis(8),
+            end: Duration::from_millis(3),
+        }]),
+    );
+    assert!(!svg.contains("start=8.000ms end=3.000ms"));
+}

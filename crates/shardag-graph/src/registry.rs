@@ -413,6 +413,20 @@ impl DagRegistry {
         &self.namespace
     }
 
+    pub(crate) fn checkpoint(&self) -> crate::graph::BuilderCheckpoint {
+        self.builder.checkpoint()
+    }
+
+    pub(crate) fn rollback(&mut self, cp: crate::graph::BuilderCheckpoint) {
+        let before = self.builder.len();
+        self.builder.rollback(cp);
+        let after = self.builder.len();
+        if after < before {
+            self.names.retain(|_, id| id.index() < after);
+            self.data_names.retain(|_, slot| slot.task.index() < after);
+        }
+    }
+
     fn qualified(&self, name: &str) -> String {
         crate::graph::qualify_name(&self.namespace, name)
     }
@@ -616,7 +630,7 @@ impl DagRegistry {
         items: I,
     ) -> Result<DataHandle<ShardColumns<T>>, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         I: IntoIterator<Item = T>,
     {
         self.register_data_with_deps(name, &[], items)
@@ -629,9 +643,10 @@ impl DagRegistry {
         items: I,
     ) -> Result<DataHandle<ShardColumns<T>>, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         I: IntoIterator<Item = T>,
     {
+        self.check_name(name)?;
         let items: Vec<T> = items.into_iter().collect();
         let total = u32::try_from(items.len()).map_err(|_| {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
@@ -669,9 +684,9 @@ impl DagRegistry {
         slot_of: K,
     ) -> Result<DataHandle<ShardColumns<T>>, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         I: IntoIterator<Item = T>,
-        K: Fn(&T) -> u32 + Send + Sync + 'static,
+        K: Fn(&T) -> u32,
     {
         self.register_data_with_key_and_deps(name, &[], items, slot_of)
     }
@@ -684,10 +699,11 @@ impl DagRegistry {
         slot_of: K,
     ) -> Result<DataHandle<ShardColumns<T>>, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         I: IntoIterator<Item = T>,
-        K: Fn(&T) -> u32 + Send + Sync + 'static,
+        K: Fn(&T) -> u32,
     {
+        self.check_name(name)?;
         let items: Vec<T> = items.into_iter().collect();
         let total = u32::try_from(items.len()).map_err(|_| {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
@@ -1469,12 +1485,12 @@ impl DagRegistry {
                 let mut parts = Vec::with_capacity(tasks.len());
                 let mut total = 0usize;
                 for id in tasks {
-                    let part = match ctx.take::<Vec<T>>(*id) {
-                        Ok(vec) => {
+                    let part = match ctx.try_take::<Vec<T>>(*id)? {
+                        Some(vec) => {
                             total += vec.len();
                             Part::Owned(vec)
                         }
-                        Err(_) => {
+                        None => {
                             let shared = ctx.get::<Vec<T>>(*id)?;
                             total += shared.len();
                             Part::Shared(shared)
@@ -1482,7 +1498,32 @@ impl DagRegistry {
                     };
                     parts.push(part);
                 }
-                let mut merged = Vec::with_capacity(total);
+                // Reuse the first non-empty owned buffer when no preceding part has items.
+                let reuse_idx = {
+                    let mut all_prev_empty = true;
+                    let mut found = None;
+                    for (i, part) in parts.iter().enumerate() {
+                        match part {
+                            Part::Owned(vec) if !vec.is_empty() && all_prev_empty => {
+                                found = Some(i);
+                                break;
+                            }
+                            Part::Owned(vec) => all_prev_empty &= vec.is_empty(),
+                            Part::Shared(shared) => all_prev_empty &= shared.is_empty(),
+                        }
+                    }
+                    found
+                };
+                let mut merged = if let Some(idx) = reuse_idx {
+                    let Part::Owned(mut base) = parts.remove(idx) else {
+                        unreachable!();
+                    };
+                    base.reserve(total.saturating_sub(base.len()));
+                    parts.drain(..idx);
+                    base
+                } else {
+                    Vec::with_capacity(total)
+                };
                 for part in parts {
                     match part {
                         Part::Owned(vec) => merged.extend(vec),
@@ -1573,13 +1614,22 @@ impl DagRegistry {
             },
             move |ctx, task_ids| {
                 let spec = merge_claimer.spec();
-                let mut parts = ShardParts::new(spec);
+                let mut parts =
+                    ShardParts::try_new(spec).map_err(|error| TaskError::new(error.to_string()))?;
                 for id in task_ids {
-                    let produced = ctx.get::<Vec<ShardPart<T>>>(*id)?;
-                    for part in produced.iter().cloned() {
-                        parts
-                            .insert(part)
-                            .map_err(|error| TaskError::new(error.to_string()))?;
+                    if let Some(produced) = ctx.try_take::<Vec<ShardPart<T>>>(*id)? {
+                        for part in produced {
+                            parts
+                                .insert(part)
+                                .map_err(|error| TaskError::new(error.to_string()))?;
+                        }
+                    } else {
+                        let produced = ctx.get::<Vec<ShardPart<T>>>(*id)?;
+                        for part in produced.iter().cloned() {
+                            parts
+                                .insert(part)
+                                .map_err(|error| TaskError::new(error.to_string()))?;
+                        }
                     }
                 }
                 let merged = parts

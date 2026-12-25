@@ -5,7 +5,7 @@
 //! Everything in this module is derived from existing [`TaskTiming`],
 //! [`WorkerSpan`], [`ComputeSpan`], and [`ExternalSpan`] records. No timer or
 //! counter is added to the `Fast` execution path. [`DagParallelStats::from_report`]
-//! [`DagTimeline::from_report`] return `None` for a `Fast` run (when timings,
+//! and [`DagTimeline::from_report`] return `None` for a `Fast` run (when timings,
 //! worker spans, and external spans are all empty), so callers can keep the
 //! "statistics disabled" state explicit.
 
@@ -21,7 +21,8 @@ use shardag_plan::CompiledDag;
 /// `parent` is the scheduler task id reported by [`ComputeSpan::parent`].
 /// `imbalance` is `longest_shard / mean_shard`; values near 1 mean the task's
 /// internal shards finished together, larger values mean one shard dominated.
-/// `wall` is the union span of all shards belonging to that task.
+/// `wall` is the bounding envelope (`max_end - min_start`) of all shards
+/// belonging to that task.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComputeParentStats {
     pub parent: usize,
@@ -84,10 +85,10 @@ fn summarize_compute_trace_iter<'a>(
     let mut stats: Vec<ComputeParentStats> = by_parent
         .into_iter()
         .map(|(parent, acc)| {
-            let mean = if acc.spans == 0 {
-                Duration::ZERO
+            let imbalance = if acc.spans == 0 || acc.busy.is_zero() {
+                0.0
             } else {
-                div_duration_u64(acc.busy, acc.spans as u64)
+                ((acc.longest.as_secs_f64() * acc.spans as f64) / acc.busy.as_secs_f64()) as f32
             };
             ComputeParentStats {
                 parent,
@@ -95,7 +96,7 @@ fn summarize_compute_trace_iter<'a>(
                 busy: acc.busy,
                 wall: acc.end.saturating_sub(acc.start),
                 longest_shard: acc.longest,
-                imbalance: ratio(acc.longest, mean),
+                imbalance,
             }
         })
         .collect();
@@ -127,26 +128,34 @@ pub struct ExternalTraceStats {
     pub by_class: Vec<ExternalClassStats>,
 }
 
+/// Normalize potentially skewed timestamps of an [`ExternalSpan`] into
+/// monotonic `(submitted, started_opt, completed, woken)`.
+#[inline]
+pub(crate) fn normalize_external_span(
+    span: &ExternalSpan,
+) -> (Duration, Option<Duration>, Duration, Duration) {
+    let submitted = span.submitted_at;
+    let completed = span.completed_at.max(submitted);
+    let started = span.started_at.map(|s| s.clamp(submitted, completed));
+    let woken = span.woken_at.max(completed);
+    (submitted, started, completed, woken)
+}
+
 /// Decompose one [`ExternalSpan`] into `(queue_wait, device_service, wake_delay, total)`.
 #[inline]
 pub(crate) fn external_span_durations(
     span: &ExternalSpan,
 ) -> (Duration, Duration, Duration, Duration) {
-    let (queue_wait, device_service) = match span.started_at {
+    let (submitted, started, completed, woken) = normalize_external_span(span);
+    let (queue_wait, device_service) = match started {
         Some(started) => (
-            started.saturating_sub(span.submitted_at),
-            span.completed_at.saturating_sub(started),
+            started.saturating_sub(submitted),
+            completed.saturating_sub(started),
         ),
-        None => (
-            Duration::ZERO,
-            span.completed_at.saturating_sub(span.submitted_at),
-        ),
+        None => (Duration::ZERO, completed.saturating_sub(submitted)),
     };
-    let wake_delay = span.woken_at.saturating_sub(span.completed_at);
-    let total = span
-        .woken_at
-        .max(span.completed_at)
-        .saturating_sub(span.submitted_at);
+    let wake_delay = woken.saturating_sub(completed);
+    let total = woken.saturating_sub(submitted);
     (queue_wait, device_service, wake_delay, total)
 }
 
@@ -161,7 +170,8 @@ pub struct DagWorkerStat {
     /// Longest contiguous gap with no task on this worker, including the
     /// periods before the first and after the last task of the run.
     pub longest_idle: Duration,
-    /// Number of gaps longer than zero between active intervals.
+    /// Number of gaps longer than zero (including leading and trailing gaps)
+    /// between active intervals.
     pub idle_segments: usize,
 }
 
@@ -559,28 +569,54 @@ impl DagTimeline {
             }
             *intervals = merged;
         }
-        let overlaps_explicit = |worker: usize, start: Duration, end: Duration| -> bool {
-            let Some(intervals) = explicit_by_worker.get(&worker) else {
-                return false;
-            };
-            let idx = intervals.partition_point(|&(_, iv_end)| iv_end <= start);
-            idx < intervals.len() && intervals[idx].0 < end
-        };
         let mut spans = Vec::with_capacity(worker_spans.len() + self.tasks.len());
         for span in worker_spans {
-            self.elapsed = self.elapsed.max(span.end);
+            if span.end > span.start {
+                self.elapsed = self.elapsed.max(span.end);
+            }
             spans.push(span.clone());
         }
         for task in &self.tasks {
-            if task.end <= task.start || overlaps_explicit(task.worker, task.start, task.end) {
+            if task.end <= task.start {
                 continue;
             }
-            spans.push(WorkerSpan {
-                worker: task.worker,
-                phase: WorkerPhase::Task,
-                start: task.start,
-                end: task.end,
-            });
+            let Some(excluded) = explicit_by_worker.get(&task.worker) else {
+                spans.push(WorkerSpan {
+                    worker: task.worker,
+                    phase: WorkerPhase::Task,
+                    start: task.start,
+                    end: task.end,
+                });
+                continue;
+            };
+            // Subtract explicit `WorkerPhase::Task` intervals instead of dropping
+            // the entire fallback task span when only part of it is covered.
+            let mut cursor = task.start;
+            let mut idx = excluded.partition_point(|&(_, iv_end)| iv_end <= cursor);
+            while idx < excluded.len() && excluded[idx].0 < task.end {
+                let (iv_start, iv_end) = excluded[idx];
+                if iv_start > cursor {
+                    spans.push(WorkerSpan {
+                        worker: task.worker,
+                        phase: WorkerPhase::Task,
+                        start: cursor,
+                        end: iv_start,
+                    });
+                }
+                cursor = cursor.max(iv_end);
+                if cursor >= task.end {
+                    break;
+                }
+                idx += 1;
+            }
+            if cursor < task.end {
+                spans.push(WorkerSpan {
+                    worker: task.worker,
+                    phase: WorkerPhase::Task,
+                    start: cursor,
+                    end: task.end,
+                });
+            }
         }
         if spans.is_empty() {
             self.worker_spans.clear();
@@ -636,9 +672,12 @@ impl DagTimeline {
                     Some(WorkerPhase::Wake) | Some(WorkerPhase::Compute) => {
                         WorkerPhase::ScheduledOut
                     }
+                    Some(WorkerPhase::Task) | Some(WorkerPhase::Finalize) => {
+                        WorkerPhase::JobHandoff
+                    }
                     Some(WorkerPhase::Parked) | None => WorkerPhase::Parked,
                     Some(WorkerPhase::JobWait) => WorkerPhase::JobWait,
-                    _ => WorkerPhase::JobHandoff,
+                    _ => WorkerPhase::Unaccounted,
                 };
                 gaps.push(WorkerSpan {
                     worker,
@@ -921,7 +960,7 @@ impl DagTimeline {
             .map(|task| task.worker)
             .chain(self.worker_spans.iter().map(|span| span.worker))
             .max()
-            .map(|worker| worker + 1)
+            .map(|worker| worker.saturating_add(1))
             .unwrap_or(0);
         let mut per_worker = vec![WorkerTraceWorkerStat::default(); workers];
         for (worker, stat) in per_worker.iter_mut().enumerate() {
@@ -972,7 +1011,12 @@ impl DagTimeline {
                 }
             }
         }
-        let elapsed = self.elapsed;
+        let elapsed = self
+            .worker_spans
+            .iter()
+            .filter(|span| span.end > span.start)
+            .map(|span| span.end)
+            .fold(self.elapsed, Duration::max);
         for stat in &mut per_worker {
             stat.unaccounted_ratio = if elapsed.is_zero() {
                 0.0
@@ -982,7 +1026,7 @@ impl DagTimeline {
         }
         let capacity = mul_duration(elapsed, workers);
         WorkerTraceStats {
-            elapsed: self.elapsed,
+            elapsed,
             workers,
             unaccounted: total_unaccounted,
             unaccounted_spans: total_unaccounted_spans,
@@ -1438,8 +1482,10 @@ fn critical_path_duration_sparse(timings: &[TaskTiming], critical_path: &[TaskId
         let entry = durations.entry(timing.id).or_insert(Duration::ZERO);
         *entry = entry.saturating_add(timing.duration);
     }
+    let mut seen = std::collections::HashSet::with_capacity(critical_path.len());
     critical_path
         .iter()
+        .filter(|id| seen.insert(**id))
         .filter_map(|id| durations.get(id).copied())
         .fold(Duration::ZERO, Duration::saturating_add)
 }
@@ -1464,8 +1510,10 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
             durations[timing.id.index()] =
                 durations[timing.id.index()].saturating_add(timing.duration);
         }
+        let mut seen = std::collections::HashSet::with_capacity(critical_path.len());
         critical_path
             .iter()
+            .filter(|id| seen.insert(**id))
             .filter_map(|id| durations.get(id.index()).copied())
             .fold(Duration::ZERO, Duration::saturating_add)
     };

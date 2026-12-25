@@ -116,7 +116,21 @@ where
     }
 
     /// Execute one run with a typed shared environment and move the `!Clone`
-    /// output out directly.
+    /// output out directly, discarding detailed extraction error reasons into
+    /// `RunError::MissingOutput`. Use [`Self::try_run_owned_with_env`] to preserve
+    /// the [`TaskError`].
+    #[inline]
+    pub fn run_owned_with_env(&self, input: I, env: Arc<E>) -> Result<O, DagError> {
+        let mut report = self.graph.run_with_env(input, env).map_err(DagError::Run)?;
+        report.take_output_owned(self.output).map_err(|_| {
+            DagError::Run(shardag_exec::RunError::MissingOutput {
+                task: self.output.task(),
+            })
+        })
+    }
+
+    /// Execute one run with a typed shared environment and move the `!Clone`
+    /// output out directly, preserving the detailed [`TaskError`].
     #[inline]
     pub fn try_run_owned_with_env(
         &self,
@@ -718,7 +732,6 @@ impl<T, O, E> GraphRun<Vec<T>, O, E>
 where
     T: Any + Clone + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
-    E: Any + Send + Sync + 'static,
 {
     /// Run from a borrowed slice; only the shard input is cloned internally.
     #[inline]
@@ -740,7 +753,14 @@ where
             })
         })
     }
+}
 
+impl<T, O, E> GraphRun<Vec<T>, O, E>
+where
+    T: Any + Clone + Send + Sync + 'static,
+    O: Any + Clone + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
+{
     /// Run from shared input paired with a shared environment (`GraphEnv<Vec<T>, E>`)
     /// without cloning the underlying vector.
     #[inline]

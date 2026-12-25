@@ -202,7 +202,7 @@ impl<'a, T> RangeSlice<'a, T> {
                 Self {
                     // SAFETY: non-empty subrange inside `slice`, disjoint by construction.
                     ptr: unsafe { std::ptr::NonNull::new_unchecked(base.add(start)) },
-                    len: end.saturating_sub(start),
+                    len: end - start,
                     range: clamped,
                     _marker: std::marker::PhantomData,
                 }
@@ -247,7 +247,7 @@ impl<T> std::fmt::Debug for RangeSlice<'_, T> {
     }
 }
 
-/// Saturating shard cursor for work-stealing claims.
+/// Monotonic `u64`-backed shard cursor for work-stealing claims.
 #[derive(Debug)]
 pub struct ShardCursor {
     spec: ShardLayout,
@@ -323,7 +323,7 @@ impl ShardClaimer {
     ///
     /// Callers must synchronize `reset` against concurrent `claim` calls (for
     /// example via a step barrier); calling both simultaneously can pair the
-    /// previous layout with shard index `0`.
+    /// previous layout with newly reset shard indices (`0, 1, ...`).
     #[inline]
     pub fn reset(&self, spec: ShardLayout) {
         self.next.0.store(0, Ordering::Release);
@@ -402,9 +402,7 @@ impl<T> ShardColumns<T> {
             shard_count <= MAX_SHARD_TABLE_LEN,
             "shard_count {shard_count} exceeds allocation limit {MAX_SHARD_TABLE_LEN}"
         );
-        let offsets_len = shard_count
-            .checked_add(1)
-            .expect("shard_count + 1 overflows usize");
+        let offsets_len = shard_count + 1;
         let offsets = vec![0; offsets_len];
         Self {
             layout,
@@ -428,18 +426,20 @@ impl<T> ShardColumns<T> {
         if shard_count_usize > MAX_SHARD_TABLE_LEN {
             return Err(ShardLayoutError::Overflow);
         }
-        let offsets_len = shard_count_usize
-            .checked_add(1)
-            .ok_or(ShardLayoutError::Overflow)?;
+        let offsets_len = shard_count_usize + 1;
         let shard_len = layout.shard_len();
         let total = layout.total();
         let last_shard = shard_count - 1;
         let iter = entries.into_iter();
-        let (lower, _) = iter.size_hint();
+        let cap = iter.size_hint().0.min(1 << 20);
         let mut counts = vec![0u32; shard_count_usize];
-        let mut ordinals = Vec::with_capacity(lower);
-        let mut values = Vec::with_capacity(lower);
-        let mut buckets: Option<Vec<Vec<(u32, T)>>> = None;
+        let mut ordinals = Vec::with_capacity(cap);
+        let mut values = Vec::with_capacity(cap);
+        enum Spill<T> {
+            Buckets(Vec<Vec<(u32, T)>>),
+            Flat(Vec<(u32, u32, T)>),
+        }
+        let mut spill_state: Option<Spill<T>> = None;
         let mut prev_key: Option<(u32, u32)> = None;
         let mut total_items = 0usize;
         for (slot, ordinal, value) in iter {
@@ -451,42 +451,67 @@ impl<T> ShardColumns<T> {
             } else {
                 slot / shard_len
             };
-            counts[index as usize] = counts[index as usize]
-                .checked_add(1)
-                .ok_or(ShardLayoutError::Overflow)?;
+            counts[index as usize] += 1;
             total_items += 1;
-            if let Some(ref mut spill) = buckets {
-                spill[index as usize].push((ordinal, value));
+            if let Some(ref mut spill) = spill_state {
+                match spill {
+                    Spill::Buckets(buckets) => buckets[index as usize].push((ordinal, value)),
+                    Spill::Flat(flat) => flat.push((index, ordinal, value)),
+                }
                 continue;
             }
             let key = (index, ordinal);
             if prev_key.is_some_and(|prev| key < prev) {
-                // First out-of-order item: spill already-sorted prefix into buckets.
-                let mut spill: Vec<Vec<(u32, T)>> =
-                    (0..shard_count_usize).map(|_| Vec::new()).collect();
+                // First out-of-order item: use flat sort when `shard_count` is large
+                // relative to the seen prefix to avoid allocating millions of empty buckets.
+                let use_flat = shard_count_usize > total_items.saturating_mul(4).max(1024);
                 let mut ord_drain = ordinals.drain(..);
                 let mut val_drain = values.drain(..);
-                for (shard_idx, &count) in counts.iter().enumerate() {
-                    let already = if shard_idx == index as usize {
-                        count - 1
-                    } else {
-                        count
-                    } as usize;
-                    if already > 0 {
-                        let bucket = &mut spill[shard_idx];
-                        bucket.reserve(already);
+                if use_flat {
+                    let mut flat = Vec::with_capacity(total_items);
+                    for (shard_idx, &count) in counts.iter().enumerate() {
+                        let already = if shard_idx == index as usize {
+                            count - 1
+                        } else {
+                            count
+                        } as usize;
                         for _ in 0..already {
-                            bucket.push((
+                            flat.push((
+                                shard_idx as u32,
                                 ord_drain.next().expect("ordinals match counts"),
                                 val_drain.next().expect("values match counts"),
                             ));
                         }
                     }
+                    drop(ord_drain);
+                    drop(val_drain);
+                    flat.push((index, ordinal, value));
+                    spill_state = Some(Spill::Flat(flat));
+                } else {
+                    let mut buckets: Vec<Vec<(u32, T)>> =
+                        (0..shard_count_usize).map(|_| Vec::new()).collect();
+                    for (shard_idx, &count) in counts.iter().enumerate() {
+                        let already = if shard_idx == index as usize {
+                            count - 1
+                        } else {
+                            count
+                        } as usize;
+                        if already > 0 {
+                            let bucket = &mut buckets[shard_idx];
+                            bucket.reserve(already);
+                            for _ in 0..already {
+                                bucket.push((
+                                    ord_drain.next().expect("ordinals match counts"),
+                                    val_drain.next().expect("values match counts"),
+                                ));
+                            }
+                        }
+                    }
+                    drop(ord_drain);
+                    drop(val_drain);
+                    buckets[index as usize].push((ordinal, value));
+                    spill_state = Some(Spill::Buckets(buckets));
                 }
-                drop(ord_drain);
-                drop(val_drain);
-                spill[index as usize].push((ordinal, value));
-                buckets = Some(spill);
             } else {
                 prev_key = Some(key);
                 ordinals.push(ordinal);
@@ -498,17 +523,27 @@ impl<T> ShardColumns<T> {
         for (i, &count) in counts.iter().enumerate() {
             offsets[i + 1] = offsets[i] + count;
         }
-        if let Some(buckets) = buckets {
-            // Bucket into shard slices in O(N + S), then sort only unordered shards.
+        if let Some(spill) = spill_state {
             ordinals.reserve(total_items);
             values.reserve(total_items);
-            for mut bucket in buckets {
-                if bucket.len() > 1 && !bucket.is_sorted_by_key(|(ordinal, _)| *ordinal) {
-                    bucket.sort_by_key(|(ordinal, _)| *ordinal);
+            match spill {
+                Spill::Buckets(buckets) => {
+                    for mut bucket in buckets {
+                        if bucket.len() > 1 && !bucket.is_sorted_by_key(|(ordinal, _)| *ordinal) {
+                            bucket.sort_by_key(|(ordinal, _)| *ordinal);
+                        }
+                        for (ordinal, value) in bucket {
+                            ordinals.push(ordinal);
+                            values.push(value);
+                        }
+                    }
                 }
-                for (ordinal, value) in bucket {
-                    ordinals.push(ordinal);
-                    values.push(value);
+                Spill::Flat(mut flat) => {
+                    flat.sort_by_key(|&(shard_idx, ordinal, _)| (shard_idx, ordinal));
+                    for (_, ordinal, value) in flat {
+                        ordinals.push(ordinal);
+                        values.push(value);
+                    }
                 }
             }
         }
@@ -552,8 +587,16 @@ impl<T> ShardColumns<T> {
         }
         let start = self.offsets[index as usize] as usize;
         let end = self.offsets[index as usize + 1] as usize;
+        let range_start = index * self.layout.shard_len();
+        let range_end = range_start
+            .saturating_add(self.layout.shard_len())
+            .min(self.layout.total());
         Some(ShardColumnsView {
-            range: self.layout.range(index)?,
+            range: ShardRange {
+                index,
+                start: range_start,
+                end: range_end,
+            },
             ordinals: &self.ordinals[start..end],
             values: &self.values[start..end],
         })
@@ -634,15 +677,25 @@ pub struct ShardParts<T> {
 
 impl<T> ShardParts<T> {
     pub fn new(spec: ShardLayout) -> Self {
+        Self::try_new(spec).unwrap_or_else(|_| {
+            panic!(
+                "shard_count {} exceeds allocation limit {MAX_SHARD_TABLE_LEN}",
+                spec.shard_count()
+            )
+        })
+    }
+
+    /// Fallible constructor returning [`ShardLayoutError::Overflow`] if
+    /// `spec.shard_count()` exceeds the shard-table allocation limit.
+    pub fn try_new(spec: ShardLayout) -> Result<Self, ShardLayoutError> {
         let shard_count = spec.shard_count() as usize;
-        assert!(
-            shard_count <= MAX_SHARD_TABLE_LEN,
-            "shard_count {shard_count} exceeds allocation limit {MAX_SHARD_TABLE_LEN}"
-        );
-        Self {
+        if shard_count > MAX_SHARD_TABLE_LEN {
+            return Err(ShardLayoutError::Overflow);
+        }
+        Ok(Self {
             spec,
             shards: (0..shard_count).map(|_| None).collect(),
-        }
+        })
     }
 
     #[inline]
@@ -715,7 +768,10 @@ impl std::fmt::Display for ShardLayoutError {
                     "shard {shard} range [{start}..{end}) does not match layout"
                 )
             }
-            Self::Overflow => write!(f, "shard columns exceeded u32::MAX entries"),
+            Self::Overflow => write!(
+                f,
+                "shard layout exceeded allocation limit ({MAX_SHARD_TABLE_LEN} shards) or u32::MAX entries"
+            ),
         }
     }
 }

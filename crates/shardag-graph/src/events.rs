@@ -133,6 +133,7 @@ impl<'a> Borrow<dyn EventKeyRef + 'a> for EventStoreKey {
 #[derive(Default)]
 pub struct EventStore {
     values: HashMap<EventStoreKey, BTreeMap<TaskId, TaskOutput>>,
+    entry_count: usize,
 }
 
 impl EventStore {
@@ -152,7 +153,11 @@ impl EventStore {
         // first-time insert hashes twice because HashMap::entry requires owned keys.
         let lookup: &dyn EventKeyRef = &(event, key);
         if let Some(by_producer) = self.values.get_mut(lookup) {
-            by_producer.insert(producer, value)
+            let prev = by_producer.insert(producer, value);
+            if prev.is_none() {
+                self.entry_count += 1;
+            }
+            prev
         } else {
             let mut by_producer = BTreeMap::new();
             by_producer.insert(producer, value);
@@ -160,6 +165,7 @@ impl EventStore {
                 EventStoreKey(event.to_string(), key.to_string()),
                 by_producer,
             );
+            self.entry_count += 1;
             None
         }
     }
@@ -170,19 +176,23 @@ impl EventStore {
         self.values.get(lookup)
     }
 
-    /// Clear all stored events so a reused `EventStore` does not grow unboundedly.
+    /// Clear all stored events (retaining map capacity for reuse) so a reused
+    /// `EventStore` does not grow unboundedly.
     pub fn clear(&mut self) {
         self.values.clear();
+        self.entry_count = 0;
     }
 
     /// Total number of `(event, key, producer)` entries currently stored.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.values.values().map(BTreeMap::len).sum()
+        self.entry_count
     }
 
     /// Returns `true` when no event payloads are stored.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.values.values().all(BTreeMap::is_empty)
+        self.values.is_empty()
     }
 }
 
@@ -291,7 +301,9 @@ pub enum EventBusError {
 impl std::fmt::Display for EventBusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EventBusError::InvalidCapacity => write!(f, "event bus capacity must be > 0"),
+            EventBusError::InvalidCapacity => {
+                write!(f, "event bus capacity must be within 1..=u32::MAX")
+            }
             EventBusError::CapacityExceeded => write!(f, "event bus capacity exceeded"),
             EventBusError::NewKeyQuotaExceeded => {
                 write!(f, "event bus new-key quota exceeded for this step")
@@ -341,7 +353,7 @@ impl EventBus {
     /// Create a new bounded event bus.
     ///
     /// # Errors
-    /// Returns [`EventBusError::InvalidCapacity`] when `capacity == 0`.
+    /// Returns [`EventBusError::InvalidCapacity`] when `capacity == 0` or `capacity > u32::MAX`.
     pub fn new(
         capacity: usize,
         max_new_keys_per_step: usize,
@@ -421,6 +433,11 @@ impl EventBus {
 
     /// Advance to `step`, clear previous payloads, and reap expired keys in
     /// deterministic id order.
+    ///
+    /// Calling with `step < self.step` is a no-op. Calling with `step == self.step`
+    /// clears transient payloads and resets the per-step new-key quota.
+    /// Reaped slots whose `generation` has reached `u32::MAX` are permanently
+    /// retired so stale handles can never alias a newly interned symbol.
     pub fn begin_step(&mut self, step: u64) {
         if step < self.step {
             return;
@@ -435,29 +452,33 @@ impl EventBus {
         if ttl == u64::MAX {
             return;
         }
-        let mut expired = Vec::new();
-        for &id in &self.live_ids {
-            let entry = &self.keys[id as usize];
-            if entry.live && step.saturating_sub(entry.last_used_step) > ttl {
-                expired.push(id);
+        let keys = &mut self.keys;
+        let symbols = &mut self.symbols;
+        let free = &mut self.free;
+        let reaped = &mut self.reaped;
+        self.live_ids.retain(|&id| {
+            let entry = &mut keys[id as usize];
+            if step.saturating_sub(entry.last_used_step) > ttl {
+                entry.live = false;
+                if let Some(name) = entry.name.take() {
+                    symbols.remove(&name);
+                }
+                if entry.generation != u32::MAX {
+                    entry.generation += 1;
+                    free.push(id);
+                }
+                *reaped += 1;
+                false
+            } else {
+                true
             }
-        }
-        for id in expired {
-            self.live_ids.remove(&id);
-            let entry = &mut self.keys[id as usize];
-            entry.live = false;
-            if let Some(name) = entry.name.take() {
-                self.symbols.remove(&name);
-            }
-            if entry.generation != u32::MAX {
-                entry.generation += 1;
-                self.free.push(id);
-            }
-            self.reaped += 1;
-        }
+        });
     }
 
     /// Intern a dynamic key, enforcing per-step new-key quota and total capacity.
+    ///
+    /// Note: `intern` and `publish` refresh the key's TTL (`last_used_step`);
+    /// `read` does not.
     pub fn intern(&mut self, key: &str) -> Result<SymbolHandle, EventBusError> {
         if let Some(handle) = self.symbols.get(key).copied() {
             self.keys[handle.id as usize].last_used_step = self.step;
@@ -479,7 +500,9 @@ impl EventBus {
             entry.live = true;
             (id, generation)
         } else {
-            let id = self.keys.len() as u32;
+            let Ok(id) = u32::try_from(self.keys.len()) else {
+                return Err(self.defer_capacity());
+            };
             self.keys.push(KeyEntry {
                 name: Some(Arc::clone(&name)),
                 generation: 1,

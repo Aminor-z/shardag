@@ -1049,3 +1049,87 @@ fn audit2_batch2_ranged_scope_forged_retain_and_shared_data_arc() {
         o2.get(DEFAULT_OUTPUT).unwrap()
     ));
 }
+
+#[test]
+fn audit3a_ranged_read_vs_plain_write_and_sparse_spill_and_module_rollback() {
+    // 1. P1: ranged_read vs plain_write MUST conflict even when there are no range_writes.
+    let mut b = DagBuilder::new();
+    let writer = b.add("writer", |_| Ok(output(())));
+    let reader = b.add("reader", |_| Ok(output(())));
+    b.set_phase(writer, TaskPhase::Run);
+    b.set_phase(reader, TaskPhase::Run);
+    b.declare_write(writer, "buf");
+    b.declare_read_range(reader, "buf", 0, 10);
+    assert!(matches!(
+        b.build(),
+        Err(GraphError::ReadWriteConflict { .. })
+    ));
+
+    // 2. Self-cycle resource task reports Cycle instead of MissingProducer.
+    let mut b = DagBuilder::new();
+    let self_task = b.add_resource_task("self", &["x"], &["x"], &[], |_| Ok(output(())));
+    assert!(matches!(
+        b.build(),
+        Err(GraphError::Cycle { nodes }) if nodes == vec![self_task]
+    ));
+
+    // 3. `phase_barriers` links only to nearest preceding non-empty phase.
+    let mut b = DagBuilder::new();
+    let p0 = b.add("p0", |_| Ok(output(())));
+    let p1 = b.add("p1", |_| Ok(output(())));
+    let p2 = b.add("p2", |_| Ok(output(())));
+    b.set_phase(p0, TaskPhase::Prepare);
+    b.set_phase(p1, TaskPhase::Run);
+    b.set_phase(p2, TaskPhase::Commit);
+    b.enforce_phase_barriers();
+    let dag = b.build().unwrap();
+    assert_eq!(dag.dependencies(p2), &[p1]);
+
+    // 4. `ShardColumns::partition` sparse flat spill avoids huge bucket allocation.
+    let sparse = ShardLayout::new(100_000, 1);
+    let cols = ShardColumns::partition(sparse, [(99_999, 1, "b"), (5, 0, "a")]).unwrap();
+    assert_eq!(cols.into_ordered_entries(), vec![(0, "a"), (1, "b")]);
+
+    // 5. `ShardParts::try_new` fails cleanly instead of panicking on huge layout.
+    assert!(matches!(
+        ShardParts::<u32>::try_new(ShardLayout::new(u32::MAX, 1)),
+        Err(ShardLayoutError::Overflow)
+    ));
+
+    // 6. `validate_and_record_outputs_ref` rejects out-of-bounds task id without panicking.
+    let layout = OutputLayout::new(1, 0);
+    let store = RwLock::new(OutputStore::new(1, 0));
+    assert!(
+        validate_and_record_outputs_ref(
+            &layout,
+            &store,
+            TaskId::new(5),
+            true,
+            &[],
+            &[],
+            &[0],
+            &[false],
+            &[],
+            &[],
+            output(1u32),
+        )
+        .is_err()
+    );
+
+    // 7. `DagModules::define` checkpoint rollback restores earlier task metadata too.
+    let mut reg = DagRegistry::new("");
+    let root = reg.register("root", |_| Ok(output(1u32))).unwrap();
+    let mut mods = DagModules::new();
+    let err = mods.define::<RegistryError, _>(&mut reg, "fail", |m| {
+        m.tag_task(root, &["dirty"]);
+        m.set_priority(root, 9);
+        let _child = m.register("child", |_| Ok(output(2u32)))?;
+        Err(RegistryError::InvalidGraph("rollback".to_string()))
+    });
+    assert!(err.is_err());
+    assert_eq!(reg.task_count(), 1);
+    assert!(reg.module_of(root).is_none());
+    let dag = reg.build().unwrap();
+    assert!(dag.task_tags()[root.index()].is_empty());
+    assert_eq!(dag.priorities()[root.index()], 0);
+}

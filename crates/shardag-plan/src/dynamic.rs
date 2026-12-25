@@ -6,7 +6,7 @@
 //! - Handles carry `GraphId + generation`; released handles return
 //!   [`DynamicError::GraphClosed`].
 //! - Activation is governed by logical `activation_step` and bounded by
-//!   `max_registrations_per_step`, deferring excess entries in sorted key order.
+//!   `max_registrations_per_step`, deferring excess entries in `(activation_step, key)` order.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -127,13 +127,13 @@ impl DynamicGraphs {
     /// Construct a new registry.
     ///
     /// # Errors
-    /// Returns [`DynamicError::InvalidLimit`] when `max_graphs == 0`,
-    /// `max_graphs > u32::MAX`, or `max_registrations_per_step == 0`.
+    /// Returns [`DynamicError::InvalidLimit`] when `max_graphs` or
+    /// `max_registrations_per_step` is outside `1..=u32::MAX`.
     pub fn new(max_graphs: usize, max_registrations_per_step: usize) -> Result<Self, DynamicError> {
         if max_graphs == 0 || max_graphs > u32::MAX as usize {
             return Err(DynamicError::InvalidLimit { max_graphs });
         }
-        if max_registrations_per_step == 0 {
+        if max_registrations_per_step == 0 || max_registrations_per_step > u32::MAX as usize {
             return Err(DynamicError::InvalidLimit {
                 max_graphs: max_registrations_per_step,
             });
@@ -276,7 +276,8 @@ impl DynamicGraphs {
                     .keys()
                     .take_while(|(step, _)| *step <= self.step)
                 {
-                    if self.deferred_counted_keys.insert(key.clone()) {
+                    if !self.deferred_counted_keys.contains(key) {
+                        self.deferred_counted_keys.insert(key.clone());
                         self.deferred += 1;
                     }
                 }

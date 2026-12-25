@@ -7,21 +7,21 @@ pub use crate::{
     DynamicError, DynamicGraphs, EnvKey, EventBus, EventBusError, EventTopic, ExecKind,
     ExternalBackend, ExternalCallHandle, ExternalOp, ExternalPayload, ExternalQueue,
     ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission, ExternalSubmitRequest,
-    FailurePolicy, ForkJoin, GraphEnv, GraphHandle, GraphId, GraphKey, GraphRun,
-    ManualExternalBackend, OrderShim, Output, OutputHandle, OutputId, OutputKey, OwnedReq,
-    PipelinedBackend, PipelinedCompletion, PipelinedRequest, PlanDiagnostics, PruneReason,
-    RegistryError, ResourceId, ResourceLock, RunError, RunOptions, RunReport, ScopeName,
-    ShardColumns, ShardLayout, Sharded, SkipPolicy, SymbolHandle, TaskContext, TaskError, TaskId,
-    TaskOutputs, TaskResult, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
-    ThreadedPipelinedBackend, TypedOutput, TypedSymbol, WorkerPhase, WorkerSpan, compile_registry,
-    local_dispatch_active, named_output, output,
+    Failure, FailurePolicy, ForkJoin, ForkJoinError, GraphEnv, GraphError, GraphHandle, GraphId,
+    GraphKey, GraphRun, ManualExternalBackend, OrderShim, Output, OutputHandle, OutputId,
+    OutputKey, OwnedReq, PipelinedBackend, PipelinedCompletion, PipelinedRequest, PlanDiagnostics,
+    PruneReason, RegistryError, ResourceId, ResourceLock, RunError, RunOptions, RunReport,
+    ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, SymbolHandle, TaskContext,
+    TaskError, TaskId, TaskOutputs, TaskResult, TaskTiming, TaskTraceGuard,
+    ThreadedExternalBackend, ThreadedPipelinedBackend, TypedOutput, TypedSymbol, WorkerPhase,
+    WorkerSpan, compile_registry, local_dispatch_active, named_output, output,
 };
 
 #[cfg(feature = "viz")]
 pub use crate::{
-    ComputeParentStats, DagGroupStats, DagNodeStats, DagParallelProfile, DagParallelSnapshot,
-    DagParallelStats, DagProfile, DagProfileSnapshot, DagTimeline, DagTimelineSegment,
-    DagTimelineTask, DagWorkerStat, ExternalClassStats, ExternalTraceStats, SvgOptions,
-    WorkerTraceStats, WorkerTraceWorkerStat, render_run_svg, render_timeline_svg,
+    ComputeParentStats, DagGroupStats, DagNodeStats, DagParallelProfile, DagParallelSample,
+    DagParallelSnapshot, DagParallelStats, DagProfile, DagProfileSnapshot, DagTimeline,
+    DagTimelineSegment, DagTimelineTask, DagWorkerStat, ExternalClassStats, ExternalTraceStats,
+    SvgOptions, WorkerTraceStats, WorkerTraceWorkerStat, render_run_svg, render_timeline_svg,
     summarize_compute_trace, summarize_compute_trace_for_job,
 };
