@@ -341,14 +341,12 @@ fn default_output_aliased_via_dep_outputs_and_id_deps_counts_one_consumer() {
         let out = reg.default;
         move |_| Ok(TaskOutputs::new().with_id(out.id(), 99u32))
     });
-    let mut cons_reg = b.add_id_task("cons", &[prod.default], &[], &[], |reg| {
+    let cons_reg = b.add_id_task("cons", &[prod.default], &[], &[], |reg| {
         let out = reg.default;
         move |_| Ok(TaskOutputs::new().with_id(out.id(), 1u32))
     });
     // Add the same producer's default output via named output dep too.
     b.add_output_dependency(cons_reg.task, prod.task, shardag_graph::DEFAULT_OUTPUT);
-    let _ = cons_reg.outputs.len();
-    cons_reg.output_names.clear();
     let compiled = CompiledDag::compile(&b.build().unwrap());
     assert_eq!(
         compiled.plan().default_consumer_counts()[prod.task.index()],

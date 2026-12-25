@@ -1288,12 +1288,18 @@ fn direct_call_cancel_resolves_promptly_and_reports_mismatch_on_non_closure_back
 fn threaded_external_backend_skips_expired_queued_requests() {
     use shardag_exec::{CompletionSink, ExternalBackend, ExternalSubmission};
     use shardag_graph::TaskId;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     let ran = Arc::new(AtomicBool::new(false));
     let ran_cb = Arc::clone(&ran);
+    let gate = Arc::new(Barrier::new(2));
+    let gate_w = Arc::clone(&gate);
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_w = Arc::clone(&entered);
     let backend = ThreadedExternalBackend::new(1, 4, move |sub| {
         if sub.request_id == 777_001 {
-            std::thread::sleep(Duration::from_millis(80));
+            entered_w.store(true, Ordering::Release);
+            gate_w.wait();
             Ok(output(1u32))
         } else {
             ran_cb.store(true, Ordering::SeqCst);
@@ -1316,6 +1322,11 @@ fn threaded_external_backend_skips_expired_queued_requests() {
             sink1,
         )
         .expect("submit blocker");
+    let wait_start = Instant::now();
+    while !entered.load(Ordering::Acquire) {
+        assert!(wait_start.elapsed() < Duration::from_secs(2));
+        thread::yield_now();
+    }
 
     let (tx, rx) = std::sync::mpsc::channel();
     let sink2 = CompletionSink::new(move |res| {
@@ -1334,6 +1345,8 @@ fn threaded_external_backend_skips_expired_queued_requests() {
             sink2,
         )
         .expect("submit expiring");
+    std::thread::sleep(Duration::from_millis(25));
+    gate.wait();
 
     let res = rx.recv_timeout(Duration::from_secs(2)).expect("completion");
     assert_eq!(
@@ -1613,4 +1626,127 @@ fn audit4_router_cancel_panic_pipelined_shutdown_and_expired_queue_eviction() {
         .unwrap_err();
     assert_eq!(err.code(), Some("external_timeout"));
     shardag_exec::ExternalBackend::shutdown(&backend);
+}
+
+#[test]
+fn audit5_router_panic_isolation_and_threaded_shutdown_drains_queued() {
+    use shardag_exec::{CompletionSink, ExternalBackend, ExternalRouter, ExternalSubmission};
+    use shardag_graph::TaskId;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    // 1. ExternalRouter::cancel and shutdown still reach subsequent backends if the first panics.
+    struct PanicAll;
+    impl ExternalBackend for PanicAll {
+        fn submit(&self, _req: ExternalSubmission, _sink: CompletionSink) -> Result<(), TaskError> {
+            Ok(())
+        }
+        fn cancel(&self, _request_id: u64) {
+            panic!("cancel boom");
+        }
+        fn shutdown(&self) {
+            panic!("shutdown boom");
+        }
+    }
+    struct RecordAll(AtomicBool, AtomicBool);
+    impl ExternalBackend for RecordAll {
+        fn submit(&self, _req: ExternalSubmission, _sink: CompletionSink) -> Result<(), TaskError> {
+            Ok(())
+        }
+        fn cancel(&self, _request_id: u64) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn shutdown(&self) {
+            self.1.store(true, Ordering::Release);
+        }
+    }
+    let rec = Arc::new(RecordAll(AtomicBool::new(false), AtomicBool::new(false)));
+    let mut router = ExternalRouter::new();
+    router.register(DeviceClass::Gpu, Arc::new(PanicAll));
+    router.register(
+        DeviceClass::DiskIo,
+        Arc::clone(&rec) as Arc<dyn ExternalBackend>,
+    );
+    router.cancel(1);
+    router.shutdown();
+    assert!(
+        rec.0.load(Ordering::Acquire),
+        "second backend cancel must run"
+    );
+    assert!(
+        rec.1.load(Ordering::Acquire),
+        "second backend shutdown must run"
+    );
+
+    // 2. ThreadedExternalBackend::shutdown immediately fails unstarted queued requests.
+    let gate = Arc::new(Barrier::new(2));
+    let gate_w = Arc::clone(&gate);
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_w = Arc::clone(&entered);
+    let ran_queued = Arc::new(AtomicBool::new(false));
+    let ran_queued_w = Arc::clone(&ran_queued);
+    let backend = Arc::new(
+        ThreadedExternalBackend::new(1, 2, move |sub| {
+            if sub.request_id == 950_001 {
+                entered_w.store(true, Ordering::Release);
+                gate_w.wait();
+            } else {
+                ran_queued_w.store(true, Ordering::Release);
+            }
+            Ok(TaskOutputs::new())
+        })
+        .expect("backend"),
+    );
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 950_001,
+                generation: 1,
+                task: TaskId::new(0),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: None,
+            },
+            CompletionSink::new(move |r| {
+                let _ = tx1.send(r);
+            }),
+        )
+        .unwrap();
+    let start = Instant::now();
+    while !entered.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::yield_now();
+    }
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 950_002,
+                generation: 1,
+                task: TaskId::new(1),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: None,
+            },
+            CompletionSink::new(move |r| {
+                let _ = tx2.send(r);
+            }),
+        )
+        .unwrap();
+    let b_sh = Arc::clone(&backend);
+    let sh = thread::spawn(move || b_sh.shutdown());
+    let r2 = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("drained error");
+    assert_eq!(r2.outcome.unwrap_err().code(), Some("external_shutdown"));
+    assert!(!ran_queued.load(Ordering::Acquire));
+    gate.wait();
+    sh.join().unwrap();
+    assert!(
+        rx1.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
 }

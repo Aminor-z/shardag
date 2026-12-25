@@ -22,6 +22,7 @@ pub use crate::{
     ComputeParentStats, DagGroupStats, DagNodeStats, DagParallelProfile, DagParallelSample,
     DagParallelSnapshot, DagParallelStats, DagProfile, DagProfileSnapshot, DagTimeline,
     DagTimelineSegment, DagTimelineTask, DagWorkerStat, ExternalClassStats, ExternalTraceStats,
-    SvgOptions, WorkerTraceStats, WorkerTraceWorkerStat, render_run_svg, render_timeline_svg,
-    summarize_compute_trace, summarize_compute_trace_for_job,
+    SvgOptions, WorkerTraceStats, WorkerTraceWorkerStat, render_run_svg,
+    render_run_svg_with_workers, render_timeline_svg, summarize_compute_trace,
+    summarize_compute_trace_for_job,
 };

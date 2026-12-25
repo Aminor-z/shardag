@@ -78,4 +78,6 @@ pub use shardag_viz::parallel::{
 #[cfg(feature = "viz")]
 pub use shardag_viz::profile::{DagGroupStats, DagNodeStats, DagProfile, DagProfileSnapshot};
 #[cfg(feature = "viz")]
-pub use shardag_viz::svg::{SvgOptions, render_run_svg, render_timeline_svg};
+pub use shardag_viz::svg::{
+    SvgOptions, render_run_svg, render_run_svg_with_workers, render_timeline_svg,
+};

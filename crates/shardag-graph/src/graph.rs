@@ -1519,9 +1519,6 @@ impl DagBuilder {
         if self.output_capacity_exceeded {
             return Err(GraphError::OutputCapacityExceeded);
         }
-        if let Some((task, dependency)) = self.duplicate {
-            return Err(GraphError::DuplicateDependency { task, dependency });
-        }
 
         let DagBuilder {
             namespace: _,
@@ -1588,6 +1585,9 @@ impl DagBuilder {
                 }
             }
         }
+        if let Some((task, dependency)) = self.duplicate {
+            return Err(GraphError::DuplicateDependency { task, dependency });
+        }
         // Build O(1) owner table for output-id handle validation.
         let mut output_owner = vec![TaskId::MAX; id_names.len()];
         for (task_idx, &default_id) in id_defaults.iter().enumerate() {
@@ -1653,7 +1653,7 @@ impl DagBuilder {
             let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
             let existing_outputs = &dep_outputs[task_idx];
             let mut seen_outputs: Option<HashSet<(TaskId, &str)>> =
-                if inputs.len() > 8 && existing_outputs.len() > 8 {
+                if inputs.len() + existing_outputs.len() > 8 {
                     Some(
                         existing_outputs
                             .iter()
@@ -2154,6 +2154,9 @@ impl DagBuilder {
             let mut writer_by_scope: BTreeMap<&str, Vec<TaskId>> = BTreeMap::new();
             if has_plain_writes {
                 for (task_idx, task_writes) in writes.iter().enumerate() {
+                    if task_writes.is_empty() {
+                        continue;
+                    }
                     let task = TaskId::new(task_idx);
                     let phase = task_phases[task_idx].ok_or(GraphError::MissingPhase { task })?;
                     if matches!(phase, TaskPhase::Prepare | TaskPhase::Arbitrate)

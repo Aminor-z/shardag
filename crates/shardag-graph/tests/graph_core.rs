@@ -1148,3 +1148,36 @@ fn audit4_module_rollback_clears_duplicate_error_state() {
     reg.build()
         .expect("rollback must clear recorded duplicate dep");
 }
+
+#[test]
+fn audit5_missing_phase_blames_writer_and_oob_beats_duplicate() {
+    // 1. MissingPhase must blame the writer task (t1), not earlier read-only t0.
+    let mut b = DagBuilder::new();
+    let _t0 = b.add("t0", |_| Ok(output(())));
+    let t1 = b.add("t1", |_| Ok(output(())));
+    b.declare_write(t1, "buf");
+    assert_eq!(
+        b.build().unwrap_err(),
+        GraphError::MissingPhase { task: t1 }
+    );
+
+    // 2. Duplicate out-of-bounds dep reports MissingDependency, not DuplicateDependency.
+    let mut b = DagBuilder::new();
+    let bad = TaskId::new(99);
+    let t = b.add_with_resources("t", &[bad, bad], &[], |_| Ok(output(())));
+    assert_eq!(
+        b.build().unwrap_err(),
+        GraphError::MissingDependency {
+            task: t,
+            dependency: bad,
+        }
+    );
+
+    // 3. Large resource_inputs fan-in with empty existing dep_outputs deduplicates cleanly.
+    let mut b = DagBuilder::new();
+    let prod = b.add_resource_task("prod", &[], &["r0"], &[], |_| Ok(output(1u32)));
+    let inputs = vec!["r0"; 17];
+    let cons = b.add_resource_task("cons", &inputs, &["out"], &[], |_| Ok(output(2u32)));
+    let dag = b.build().unwrap();
+    assert_eq!(dag.dependencies(cons), &[prod]);
+}

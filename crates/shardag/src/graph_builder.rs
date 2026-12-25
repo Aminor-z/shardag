@@ -539,7 +539,7 @@ where
         items: It,
     ) -> Result<DataHandle<ShardColumns<T>>, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         It: IntoIterator<Item = T>,
     {
         self.registry
@@ -554,7 +554,7 @@ where
         items: It,
     ) -> Result<DataHandle<ShardColumns<T>>, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         It: IntoIterator<Item = T>,
     {
         self.registry
@@ -569,9 +569,9 @@ where
         slot_of: K,
     ) -> Result<DataHandle<ShardColumns<T>>, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         It: IntoIterator<Item = T>,
-        K: Fn(&T) -> u32 + Send + Sync + 'static,
+        K: Fn(&T) -> u32,
     {
         self.registry
             .register_data_with_key(name, items, slot_of)
@@ -586,7 +586,7 @@ where
         body: F,
     ) -> Result<Output<Vec<O>>, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         In: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -603,7 +603,7 @@ where
         body: F,
     ) -> Result<Output<Vec<O>>, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         In: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Vec<O> + Send + Sync + 'static,
@@ -639,7 +639,7 @@ where
         body: F,
     ) -> Result<DagTaskGroup, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         In: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -695,7 +695,7 @@ where
         body: F,
     ) -> Result<DagTaskGroup, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         In: DataInput<T>,
         F: for<'a> Fn(&TaskContext, &'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -719,7 +719,7 @@ where
         body: F,
     ) -> Result<DagTaskGroup, DagError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         In: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -740,7 +740,13 @@ where
     pub fn run_slice(&self, input: &[T]) -> Result<O, DagError> {
         self.run(input.to_vec())
     }
+}
 
+impl<T, O, E> GraphRun<Vec<T>, O, E>
+where
+    T: Any + Send + Sync + 'static,
+    O: Any + Clone + Send + Sync + 'static,
+{
     /// Run from shared input without cloning the underlying vector.
     #[inline]
     pub fn run_shared(&self, input: Arc<Vec<T>>) -> Result<O, DagError> {
@@ -759,7 +765,7 @@ where
 
 impl<T, O, E> GraphRun<Vec<T>, O, E>
 where
-    T: Any + Clone + Send + Sync + 'static,
+    T: Any + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
     E: Any + Send + Sync + 'static,
 {

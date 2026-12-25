@@ -20,9 +20,8 @@ use shardag_graph::{DeviceClass, TaskId};
 use shardag_plan::CompiledDag;
 
 use crate::parallel::{
-    DagParallelStats, DagTimeline, DagTimelineTask, ExternalClassStats, ExternalTraceStats,
-    div_duration_u64, external_span_durations, mul_duration, normalize_external_span,
-    summarize_compute_trace,
+    DagParallelStats, DagTimeline, DagTimelineTask, ExternalClassStats, div_duration_u64,
+    external_span_durations, mul_duration, normalize_external_span, summarize_compute_trace,
 };
 use crate::svg_helpers::{
     LegendItem, SVG_DEFS, TIMELINE_STYLE_CSS, nice_tick_step, phase_color, short_label, svg_time,
@@ -190,6 +189,9 @@ impl SvgOptions {
 /// [`CompiledDag`] as a standalone 3-lane Gantt SVG.
 ///
 /// Returns `None` when the report has no timings, worker spans, or external spans.
+///
+/// Prefer [`render_run_svg_with_workers`] when the worker pool size is known so
+/// idle workers are included in lanes and utilization metrics.
 pub fn render_run_svg(
     report: &RunReport,
     dag: &CompiledDag,
@@ -407,15 +409,18 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         .chain(timeline.worker_spans.iter().map(|span| span.worker))
         .max()
         .map(|w| w.saturating_add(1))
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(options.stats.as_ref().map_or(1, |s| s.workers));
 
     let mut compute_spans_by_row: HashMap<Option<usize>, Vec<&ComputeSpan>> = HashMap::new();
+    let mut valid_compute_spans = 0usize;
     for span in &options.compute_spans {
         if span.end > span.start {
             compute_spans_by_row
                 .entry(span.worker)
                 .or_default()
                 .push(span);
+            valid_compute_spans += 1;
         }
     }
     let compute_rows: Vec<Option<usize>> = if compute_spans_by_row.is_empty() {
@@ -455,7 +460,6 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         ExternalClassStats,
     );
     let mut external_by_class: BTreeMap<DeviceClass, ExternalClassBucket<'_>> = BTreeMap::new();
-    let mut external_stats = ExternalTraceStats::default();
     for span in &timeline.external_spans {
         let durs = external_span_durations(span);
         let entry = external_by_class.entry(span.class).or_insert_with(|| {
@@ -479,13 +483,6 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         entry.1.push(durs);
         entry.2 = entry.2.max(durs.3);
 
-        external_stats.total_spans += 1;
-        external_stats.total_queue_wait = external_stats.total_queue_wait.saturating_add(durs.0);
-        external_stats.total_device_service =
-            external_stats.total_device_service.saturating_add(durs.1);
-        external_stats.total_wake_delay = external_stats.total_wake_delay.saturating_add(durs.2);
-        external_stats.total_duration = external_stats.total_duration.saturating_add(durs.3);
-
         let stat = &mut entry.3;
         stat.count += 1;
         if span.succeeded {
@@ -498,10 +495,6 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         stat.wake_delay = stat.wake_delay.saturating_add(durs.2);
         stat.total = stat.total.saturating_add(durs.3);
     }
-    external_stats.by_class = external_by_class
-        .values()
-        .map(|(_, _, _, stat)| stat.clone())
-        .collect();
     let external_classes: Vec<DeviceClass> = external_by_class.keys().copied().collect();
 
     let mut ext_layouts: Vec<(Vec<usize>, usize, f64)> = Vec::with_capacity(external_classes.len());
@@ -526,7 +519,8 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     let legend_panel_y = if options.stats.is_some() { 72.0 } else { 54.0 };
     let mut legend_buf = String::new();
     let row1_items: Vec<LegendItem> = [
-        ("busy", "task", "busy"),
+        ("bar", "task", "bar"),
+        ("busy", "busy", "busy"),
         ("critical", "critical", "critical"),
         ("borrowed", "compute", "borrowed"),
         ("compute-0", "compute-0", "compute-0"),
@@ -705,39 +699,33 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     }
 
     let mut wrapped_external_lines: Vec<String> = Vec::new();
-    if !external_stats.by_class.is_empty() {
-        for stat in &external_stats.by_class {
-            let avg_total = if stat.count == 0 {
-                Duration::ZERO
-            } else {
-                div_duration_u64(stat.total, stat.count as u64)
-            };
-            let max_total = external_by_class
-                .get(&stat.class)
-                .map(|(_, _, max, _)| *max)
-                .unwrap_or(Duration::ZERO);
-            let pct_elapsed = format_pct(stat.total, max_elapsed);
-            let prefix = device_class_label(stat.class);
-            let entries = vec![
-                format!(
-                    "{} spans ({} ok / {} failed)",
-                    stat.count, stat.succeeded, stat.failed
-                ),
-                format!("queue {}", svg_time(stat.queue_wait)),
-                format!("service {}", svg_time(stat.device_service)),
-                format!("wake {}", svg_time(stat.wake_delay)),
-                format!(
-                    "sum {} (avg {}, max {}, {pct_elapsed:.1}% elapsed)",
-                    svg_time(stat.total),
-                    svg_time(avg_total),
-                    svg_time(max_total)
-                ),
-            ];
-            wrapped_external_lines.extend(wrap_phase_entries(&prefix, &entries, max_summary_chars));
-        }
+    for (_, _, max_total, stat) in external_by_class.values() {
+        let avg_total = if stat.count == 0 {
+            Duration::ZERO
+        } else {
+            div_duration_u64(stat.total, stat.count as u64)
+        };
+        let pct_elapsed = format_pct(stat.total, max_elapsed);
+        let prefix = device_class_label(stat.class);
+        let entries = vec![
+            format!(
+                "{} spans ({} ok / {} failed)",
+                stat.count, stat.succeeded, stat.failed
+            ),
+            format!("queue {}", svg_time(stat.queue_wait)),
+            format!("service {}", svg_time(stat.device_service)),
+            format!("wake {}", svg_time(stat.wake_delay)),
+            format!(
+                "sum {} (avg {}, max {}, {pct_elapsed:.1}% elapsed)",
+                svg_time(stat.total),
+                svg_time(avg_total),
+                svg_time(*max_total)
+            ),
+        ];
+        wrapped_external_lines.extend(wrap_phase_entries(&prefix, &entries, max_summary_chars));
     }
 
-    let trace_section_height = if timeline.worker_spans.is_empty() {
+    let trace_section_height = if wrapped_worker_lines.is_empty() {
         0.0
     } else {
         26.0 + wrapped_worker_lines.len() as f64 * 13.0
@@ -894,7 +882,20 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     };
 
     let dependency_edges: Cow<'_, [(TaskId, TaskId)]> = if options.all_dependencies {
-        Cow::Borrowed(&options.dependencies)
+        Cow::Owned(
+            options
+                .dependencies
+                .iter()
+                .copied()
+                .filter(|&(dependency, dependent)| {
+                    matches!(
+                        (task_attempts.get(&dependency), task_attempts.get(&dependent)),
+                        (Some((_, source)), Some((target, _)))
+                            if source.worker < workers && target.worker < workers
+                    )
+                })
+                .collect(),
+        )
     } else {
         let mut latest: BTreeMap<TaskId, (TaskId, Duration)> = BTreeMap::new();
         let mut kept: Vec<(TaskId, TaskId)> = Vec::new();
@@ -977,7 +978,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         workers,
         logical_task_count,
         attempt_span_count,
-        options.compute_spans.len(),
+        valid_compute_spans,
         timeline.external_spans.len(),
         unaccounted_count,
         svg_time(unaccounted_time),
@@ -1040,7 +1041,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 hints.push(format!("unaccounted {unacc_pct:.1}%"));
             }
         }
-        for ext in &external_stats.by_class {
+        for (_, _, _, ext) in external_by_class.values() {
             if ext.queue_wait > ext.device_service {
                 hints.push(format!("{} queue>svc", device_class_label(ext.class)));
             }
@@ -1670,7 +1671,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         summary_cursor += external_summary_height;
     }
 
-    if !timeline.worker_spans.is_empty() {
+    if !wrapped_worker_lines.is_empty() {
         writeln!(
             svg,
             r#"<text x="16" y="{summary_cursor:.1}" class="section">Worker phase totals</text>"#

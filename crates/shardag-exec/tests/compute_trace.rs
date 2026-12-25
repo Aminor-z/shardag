@@ -73,13 +73,18 @@ fn replacing_wake_hook_targets_rebuilt_scheduler() {
 
 #[test]
 fn fair_claim_visits_each_helper_before_second_round() {
-    // Cooperative helping uses greedy `fetch_add` (not strict round-robin); wait
-    // until work is actually published and run single-shard `try_help_one` per
-    // turn with enough shard work so all 4 helpers reliably participate.
+    // Cooperative helping uses greedy `fetch_add` (not strict round-robin).
+    // Hold the caller inside its first shard until all 4 helpers have claimed
+    // one shard each (with a bounded wait timeout) so the test is deterministic
+    // and deadlock-free without relying on wall-clock sleeps.
+    use std::sync::{Condvar, Mutex};
+
     let executor = Arc::new(ComputeExecutor::try_new_external(8).expect("lane-only executor"));
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
     let start_gate = Arc::new(std::sync::Barrier::new(5));
+    let seen_helpers = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let caller_id = std::thread::current().id();
     let mut helpers = Vec::new();
     for worker in 0..4 {
         let executor = Arc::clone(&executor);
@@ -100,7 +105,27 @@ fn fair_claim_visits_each_helper_before_second_round() {
         }));
     }
     start_gate.wait();
-    executor.run(8, |_| std::thread::sleep(Duration::from_millis(5)));
+    let seen_ref = Arc::clone(&seen_helpers);
+    executor.run(8, move |_| {
+        if std::thread::current().id() == caller_id {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut count = seen_ref.0.lock().unwrap();
+            while *count < 4 {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next, _) = seen_ref.1.wait_timeout(count, deadline - now).unwrap();
+                count = next;
+            }
+        } else {
+            let mut count = seen_ref.0.lock().unwrap();
+            *count += 1;
+            if *count >= 4 {
+                seen_ref.1.notify_all();
+            }
+        }
+    });
     stop.store(true, Ordering::Release);
     for helper in helpers {
         helper.join().unwrap();
@@ -116,12 +141,15 @@ fn external_workers_can_help_compute_lanes() {
     let executor = Arc::new(ComputeExecutor::try_new_external(2).expect("lane-only executor"));
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new((0..2).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+    let start_gate = Arc::new(std::sync::Barrier::new(3));
     let mut helpers = Vec::new();
     for worker in 0..2 {
         let executor = Arc::clone(&executor);
         let stop = Arc::clone(&stop);
         let hits = Arc::clone(&hits);
+        let start_gate = Arc::clone(&start_gate);
         helpers.push(std::thread::spawn(move || {
+            start_gate.wait();
             while !stop.load(Ordering::Acquire) {
                 if executor.try_help(worker) {
                     hits[worker].fetch_add(1, Ordering::Relaxed);
@@ -131,6 +159,7 @@ fn external_workers_can_help_compute_lanes() {
             }
         }));
     }
+    start_gate.wait();
     executor.run(8, |_| std::thread::sleep(Duration::from_millis(1)));
     stop.store(true, Ordering::Release);
     for helper in helpers {

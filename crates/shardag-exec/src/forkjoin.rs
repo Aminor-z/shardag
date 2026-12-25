@@ -53,10 +53,8 @@ const PARTS_MASK: u64 = (1 << PARTS_BITS) - 1;
 /// `run_parts` 能编码的最大 epoch（高 48 位）。
 ///
 /// 第 `2^48` 次派发时 `epoch << PARTS_BITS` 会丢掉最高位，worker 的
-/// `run_parts >> PARTS_BITS == epoch` 校验将永远不成立（主线程永久等待）。
-/// 到达上限时 [`ForkJoin::try_run_staged`] 先发布一次 `epoch=0, parts=0`
-/// 的空派发把所有 worker 的 `seen` 归零，再从 1 重新计数；空派发不会被
-/// 任何 worker 执行（`w < 0` 恒假）。
+/// `run_parts >> PARTS_BITS == epoch` 校验将永远不成立。到达上限时
+/// [`ForkJoin::try_run_staged`] 会将 `epoch` 回绕到 1（实际运行中几乎不可达）。
 const MAX_EPOCH: u64 = 1 << (64 - PARTS_BITS);
 
 #[repr(align(64))]
@@ -125,9 +123,6 @@ pub struct ForkJoin {
     compute: Option<Arc<ComputeExecutor>>,
 }
 
-unsafe impl Send for ForkJoin {}
-unsafe impl Sync for ForkJoin {}
-
 /// 池子不可用时返回的错误（spawn 失败、worker 死亡）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkJoinError {
@@ -139,7 +134,9 @@ pub enum ForkJoinError {
 impl std::fmt::Display for ForkJoinError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ForkJoinError::InvalidParts => write!(f, "ForkJoin 至少需要 1 个 worker"),
+            ForkJoinError::InvalidParts => {
+                write!(f, "ForkJoin worker 数必须在 1..={PARTS_MASK} 之间")
+            }
             ForkJoinError::Spawn { message } => write!(f, "spawn fj worker 失败: {message}"),
             ForkJoinError::WorkerDied { worker, parts } => write!(
                 f,
@@ -228,9 +225,10 @@ impl ForkJoin {
     /// owns the worker lifetime; this object must not outlive it.
     ///
     /// Unlike an owned [`ForkJoin`], this adapter delegates to
-    /// `ComputeExecutor::run_secondary_staged` (which supports re-entrancy and
-    /// shard auto-chunking), and `alive_workers` / `worker_is_dead` reflect the
-    /// executor's configured part count rather than per-worker exit flags.
+    /// `ComputeExecutor::run_secondary_staged` (which supports re-entrancy,
+    /// shard auto-chunking, and `stages <= 16`), and `alive_workers` /
+    /// `worker_is_dead` reflect the executor's configured part count rather
+    /// than per-worker exit flags.
     pub fn from_executor(executor: Arc<ComputeExecutor>) -> Self {
         Self {
             shared: None,

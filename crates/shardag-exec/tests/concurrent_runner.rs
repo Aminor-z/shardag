@@ -883,3 +883,44 @@ fn audit3b_u64_max_quota_and_env_drop_reentrancy() {
     finish.open();
     assert!(wait_until(Duration::from_secs(2), || dropped.load(Ordering::SeqCst)));
 }
+
+#[test]
+fn audit5_concurrent_attach_compute_executor_preserves_active_preempt() {
+    use shardag_exec::ComputeExecutor;
+    use std::sync::Barrier;
+
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    let exec_a = Arc::new(ComputeExecutor::try_new_external(2).unwrap());
+    let exec_b = Arc::new(ComputeExecutor::try_new_external(2).unwrap());
+    let exec_c = Arc::new(ComputeExecutor::try_new_external(2).unwrap());
+
+    runner.attach_compute_executor(Arc::clone(&exec_a));
+    let gate = Arc::new(Barrier::new(2));
+    let gate_w = Arc::clone(&gate);
+    let exec_b_w = Arc::clone(&exec_b);
+    let exec_c_w = Arc::clone(&exec_c);
+    let r1 = Arc::clone(&runner);
+    let r2 = Arc::clone(&runner);
+
+    let t1 = thread::spawn(move || {
+        gate_w.wait();
+        for _ in 0..20 {
+            r1.attach_compute_executor(Arc::clone(&exec_b_w));
+        }
+    });
+    let t2 = thread::spawn(move || {
+        gate.wait();
+        for _ in 0..20 {
+            r2.attach_compute_executor(Arc::clone(&exec_c_w));
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    // Smoke-check a subsequent compute-assisted run completes cleanly with no deadlock.
+    let mut b = DagBuilder::new();
+    let t = b.add("ok", |_| Ok(output(7u32)));
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let report = runner.run_compiled(&compiled).unwrap();
+    assert_eq!(*report.get::<u32>(t).unwrap(), 7);
+}

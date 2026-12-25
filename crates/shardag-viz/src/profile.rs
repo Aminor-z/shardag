@@ -88,15 +88,15 @@ impl DagProfileSnapshot {
     /// intentionally node-sum based; use it for shard load diagnostics, not as
     /// wall-clock latency.
     pub fn group(&self, name: &str) -> Option<DagGroupStats> {
+        if name.is_empty() {
+            return None;
+        }
         let mut stats = DagGroupStats {
             name: name.to_string(),
             ..DagGroupStats::default()
         };
         let mut matched = false;
         for node in &self.nodes {
-            if name.is_empty() {
-                return None;
-            }
             if node.name != name
                 && !node
                     .name
@@ -207,8 +207,8 @@ impl NodeAccumulator {
         } else {
             let mut samples = self.samples.clone();
             let len = samples.len();
-            let p50_idx = (len * 50 / 100).min(len - 1);
-            let p99_idx = (len * 99 / 100).min(len - 1);
+            let p50_idx = ((len as u128 * 50) / 100) as usize;
+            let p99_idx = (((len as u128 * 99) / 100) as usize).min(len - 1);
             let (_, p50_val, right) = samples.select_nth_unstable(p50_idx);
             let p50 = *p50_val;
             let p99 = if p99_idx == p50_idx {

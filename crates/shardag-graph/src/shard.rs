@@ -471,12 +471,19 @@ impl<T> ShardColumns<T> {
                 let mut val_drain = values.drain(..);
                 if use_flat {
                     let mut flat = Vec::with_capacity(total_items);
+                    let mut remaining = total_items - 1;
                     for (shard_idx, &count) in offsets[1..].iter().enumerate() {
+                        if remaining == 0 {
+                            break;
+                        }
                         let already = if shard_idx == index as usize {
                             count - 1
                         } else {
                             count
                         } as usize;
+                        if already == 0 {
+                            continue;
+                        }
                         for _ in 0..already {
                             flat.push((
                                 shard_idx as u32,
@@ -484,6 +491,7 @@ impl<T> ShardColumns<T> {
                                 val_drain.next().expect("values match counts"),
                             ));
                         }
+                        remaining -= already;
                     }
                     drop(ord_drain);
                     drop(val_drain);
@@ -492,7 +500,11 @@ impl<T> ShardColumns<T> {
                 } else {
                     let mut buckets: Vec<Vec<(u32, T)>> =
                         (0..shard_count_usize).map(|_| Vec::new()).collect();
+                    let mut remaining = total_items - 1;
                     for (shard_idx, &count) in offsets[1..].iter().enumerate() {
+                        if remaining == 0 {
+                            break;
+                        }
                         let already = if shard_idx == index as usize {
                             count - 1
                         } else {
@@ -507,6 +519,7 @@ impl<T> ShardColumns<T> {
                                     val_drain.next().expect("values match counts"),
                                 ));
                             }
+                            remaining -= already;
                         }
                     }
                     drop(ord_drain);
@@ -548,6 +561,38 @@ impl<T> ShardColumns<T> {
                 }
             }
         }
+        Ok(Self {
+            layout,
+            ordinals,
+            values,
+            offsets,
+        })
+    }
+
+    /// Build columns directly from values already ordered `0..layout.total()`
+    /// without allocating a second backing vector.
+    pub(crate) fn from_sequential(
+        layout: ShardLayout,
+        values: Vec<T>,
+    ) -> Result<Self, ShardLayoutError> {
+        let total = values.len();
+        if total != layout.total() as usize {
+            return Err(ShardLayoutError::OutOfRange {
+                shard: total.min(u32::MAX as usize) as u32,
+                total: layout.total(),
+            });
+        }
+        let shard_count = layout.shard_count() as usize;
+        if shard_count == 0 {
+            return Ok(Self::new(layout));
+        }
+        let shard_len = layout.shard_len() as usize;
+        let mut offsets = Vec::with_capacity(shard_count + 1);
+        offsets.push(0u32);
+        for i in 0..shard_count {
+            offsets.push((i + 1).saturating_mul(shard_len).min(total) as u32);
+        }
+        let ordinals = (0..total as u32).collect();
         Ok(Self {
             layout,
             ordinals,

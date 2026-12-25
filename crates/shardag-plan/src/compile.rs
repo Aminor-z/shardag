@@ -744,8 +744,12 @@ impl CompiledPlan {
         let mut levels: Vec<Vec<TaskId>> = Vec::new();
         let mut topo_order = Vec::with_capacity(n);
         let mut max_ready_width = 0u32;
+        let mut first_wave = true;
         while !current.is_empty() {
-            current.sort_unstable();
+            if !first_wave {
+                current.sort_unstable();
+            }
+            first_wave = false;
             max_ready_width = max_ready_width.max(u32::try_from(current.len()).unwrap_or(u32::MAX));
             let mut next = Vec::new();
             for &id in &current {
@@ -764,7 +768,7 @@ impl CompiledPlan {
         for &id in topo_order.iter().rev() {
             for &next in &dependents[id.index()] {
                 bottom_levels[id.index()] =
-                    bottom_levels[id.index()].max(bottom_levels[next.index()] + 1);
+                    bottom_levels[id.index()].max(bottom_levels[next.index()].saturating_add(1));
             }
         }
         let critical_path = bottom_levels.iter().copied().max().unwrap_or(0);

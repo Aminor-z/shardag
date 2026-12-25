@@ -238,9 +238,9 @@ impl Lane {
             return 0;
         }
         let stages = self.stages().min(POOL_MAX_STAGES);
-        let completed = self.completed.load(Ordering::Acquire);
-        // Check `aborted` AFTER `completed` (Acquire) so any panic that
-        // bumped `completed` past a stage boundary is guaranteed visible here.
+        let completed = self.completed.load(Ordering::SeqCst);
+        // Check `aborted` AFTER `completed` (SeqCst pairs with `run_shard`
+        // `completed.fetch_add(Release)` + `fence(SeqCst)` + `pool_waiters.load(SeqCst)`).
         if self.aborted.load(Ordering::Acquire) {
             return 0;
         }
@@ -496,7 +496,8 @@ fn wake_external_shared(shared: &PoolShared) {
             return;
         }
     }
-    if !shared.has_wakers.load(Ordering::Acquire) {
+    // SeqCst pairs with `register_waker` storing `true` with SeqCst.
+    if !shared.has_wakers.load(Ordering::SeqCst) {
         return;
     }
     let wakers = pool_lock(&shared.wakers);
@@ -792,7 +793,7 @@ impl ComputeExecutor {
         let mut wakers = pool_lock(&self.shared.wakers);
         if !wakers.iter().any(|waker| waker.id() == thread.id()) {
             wakers.push(thread);
-            self.shared.has_wakers.store(true, Ordering::Release);
+            self.shared.has_wakers.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1118,6 +1119,7 @@ impl ComputeExecutor {
             // SAFETY: `_reader` was acquired and `closed`/`job_epoch` rechecked
             // with SeqCst Dekker ordering before materializing `&PoolJob`.
             let job = unsafe { &*(raw as *const PoolJob) };
+            let _lane_guard = DispatchDepthGuard::enter(exec_id, lane_index);
             let slot = shared_slot(&self.shared, Some(worker));
             let mut local_trace = Vec::new();
             let mut ran = false;
@@ -1496,14 +1498,10 @@ fn run_shard(
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
-    let _lane_guard = worker
-        .is_some()
-        .then(|| DispatchDepthGuard::enter(shared as *const PoolShared as usize, lane_index));
     let _ = catch_unwind(AssertUnwindSafe(|| f(shard, stage))).map_err(|payload| {
         panicked = true;
         record_panic(lane, payload);
     });
-    drop(_lane_guard);
     if let (Some(trace), Some(start)) = (job.trace, trace_start) {
         record_compute_span(trace, lane_index, shard, worker, start, local_trace);
     }
@@ -1592,6 +1590,7 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
             // SAFETY: `_reader` was acquired and `closed`/`job_epoch` rechecked
             // with SeqCst Dekker ordering before materializing `&PoolJob`.
             let job = unsafe { &*(raw as *const PoolJob) };
+            let _lane_guard = DispatchDepthGuard::enter(executor_id(&sh), index);
             let mut claimed_any = false;
             while let Some((shard, stage)) = lane.claim() {
                 if lane.closed.load(Ordering::Acquire) {

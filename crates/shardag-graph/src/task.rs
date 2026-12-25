@@ -1322,27 +1322,11 @@ pub fn validate_task_outputs(
     let mut small = [OutputId::from_u32(0); 8];
     let mut small_len = 0usize;
     let mut large = BTreeSet::new();
-    let has_named = values.named.as_ref().is_some_and(|m| !m.is_empty());
     let has_default = values.default.is_some();
-    let check_slots = !id_pairs.is_empty() && has_named;
-    let mut written_slots: BTreeSet<OutputSlot> = BTreeSet::new();
-    if check_slots {
-        if has_default {
-            written_slots.insert(OutputSlot::Default(task));
-        }
-        if let Some(named) = values.named.as_ref() {
-            for name in named.keys() {
-                if let Some(slot) = layout.slot(task, name)
-                    && !written_slots.insert(slot)
-                {
-                    return Err(TaskError::new(format!(
-                        "task {task} wrote output slot {slot:?} more than once"
-                    )));
-                }
-            }
-        }
-    }
-    let check_default_collision = !id_pairs.is_empty() && has_default && !check_slots;
+    // `OutputLayout` never aliases an `OutputId` onto a named slot (only
+    // `bind_default_id` shares `OutputSlot::Default(task)`), so the only
+    // possible cross-tier collision is `default` vs a default-bound id.
+    let check_default_collision = !id_pairs.is_empty() && has_default;
     for (output_id, _) in id_pairs {
         if !layout.knows_id(*output_id) {
             return Err(TaskError::new(format!("unknown output id {output_id}")));
@@ -1372,14 +1356,6 @@ pub fn validate_task_outputs(
         if duplicate {
             return Err(TaskError::new(format!(
                 "task {task} wrote output {output_id} more than once"
-            )));
-        }
-        if check_slots
-            && let Some(slot) = layout.slot_for_id(*output_id)
-            && !written_slots.insert(slot)
-        {
-            return Err(TaskError::new(format!(
-                "task {task} wrote output {output_id} colliding with another output tier"
             )));
         }
         if check_default_collision
@@ -1490,13 +1466,13 @@ pub fn validate_and_record_outputs_ref(
             None
         }
     });
-    let slots_cap = by_id.len() + named.as_ref().map_or(0, BTreeMap::len);
+    let mut remaining = by_id.len() + named.as_ref().map_or(0, BTreeMap::len);
     let mut store_slots: Vec<(OutputSlot, TaskOutput)> = Vec::new();
     for (output_id, value) in by_id {
         match layout.slot_for_id(output_id) {
             Some(slot) if keep_slot(slot) => {
-                if store_slots.is_empty() && slots_cap > 1 {
-                    store_slots.reserve(slots_cap);
+                if store_slots.is_empty() && remaining > 1 {
+                    store_slots.reserve(remaining);
                 }
                 store_slots.push((slot, value));
             }
@@ -1505,13 +1481,14 @@ pub fn validate_and_record_outputs_ref(
                 drop(value);
             }
         }
+        remaining -= 1;
     }
     if let Some(named) = named {
         for (name, value) in named {
             match layout.slot(task, &name) {
                 Some(slot) if keep_slot(slot) => {
-                    if store_slots.is_empty() && slots_cap > 1 {
-                        store_slots.reserve(slots_cap);
+                    if store_slots.is_empty() && remaining > 1 {
+                        store_slots.reserve(remaining);
                     }
                     store_slots.push((slot, value));
                 }
@@ -1520,6 +1497,7 @@ pub fn validate_and_record_outputs_ref(
                     drop(value);
                 }
             }
+            remaining -= 1;
         }
     }
     if keep_default.is_none() && store_slots.is_empty() {
@@ -1644,6 +1622,7 @@ impl TaskContext {
         self.shared
             .env
             .as_ref()
+            .filter(|env| env.is::<T>())
             .and_then(|env| Arc::clone(env).downcast::<T>().ok())
     }
 
@@ -1690,8 +1669,9 @@ impl TaskContext {
 
     /// Attempt a zero-allocation sole-consumer move of a dependency's default output.
     ///
-    /// Returns `Ok(None)` when the output is shared, retained, or currently held
-    /// by another reader; returns `Err` only for missing output, type mismatch,
+    /// Returns `Ok(None)` when not the sole declared consumer (checked before
+    /// presence/type/lock), or when the output is shared, retained, or currently
+    /// held by another reader; returns `Err` for missing output, type mismatch,
     /// or poisoned locks.
     #[inline]
     pub fn try_take<T: Any + Send + Sync>(&self, id: TaskId) -> Result<Option<T>, TaskError> {

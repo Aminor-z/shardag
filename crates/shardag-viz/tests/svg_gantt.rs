@@ -803,7 +803,8 @@ fn audit4_utilization_merges_overlaps_inverted_track2_omitted_and_wake_tooltip_n
             end: Duration::from_millis(3),
         }]),
     );
-    assert!(!svg_inv.contains("Track 2"));
+    assert!(!svg_inv.contains("Compute shards"));
+    assert!(svg_inv.contains("0 compute shards"));
 
     // 3. Track 3 wake_delay tooltip formats normalized completed/woken timestamps.
     let ext_tl = tl.with_external_spans(&[ExternalSpan {
@@ -820,4 +821,53 @@ fn audit4_utilization_merges_overlaps_inverted_track2_omitted_and_wake_tooltip_n
         ext_svg.contains("completed=5.000ms woken=8.000ms delay=3.000ms"),
         "wake_delay tooltip must use normalized completed/woken timestamps: {ext_svg}"
     );
+}
+
+#[test]
+fn audit5_parallel_profile_uses_merged_cpu_busy_and_svg_includes_idle_workers() {
+    use shardag_viz::{DagParallelProfile, render_run_svg_with_workers};
+
+    // 1. Overlapping tasks on worker 0: DagParallelProfile::snapshot() matches DagParallelStats.
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 0, 0, 10),
+        timing(TaskId::new(2), 1, 0, 10),
+    ];
+    let stats = DagParallelStats::from_timings(&timings, &[], Duration::from_millis(10), 3, 3)
+        .expect("stats");
+    let mut profile = DagParallelProfile::new(8);
+    profile.record_stats(&stats);
+    let snap = profile.snapshot();
+    assert!(
+        (snap.worker_utilization - stats.worker_utilization).abs() < 1e-6,
+        "snapshot util {} != stats util {}",
+        snap.worker_utilization,
+        stats.worker_utilization
+    );
+    assert!(
+        (snap.serial_fraction - stats.serial_fraction).abs() < 1e-6,
+        "snapshot serial {} != stats serial {}",
+        snap.serial_fraction,
+        stats.serial_fraction
+    );
+    let sum = snap.worker_utilization + snap.scheduler_idle_ratio + snap.low_parallelism_ratio;
+    assert!((sum - 1.0).abs() < 1e-5, "ratios must sum to 1.0: {sum}");
+
+    // 2. render_run_svg_with_workers renders idle worker lanes matching stats.workers.
+    let mut builder = DagBuilder::new();
+    builder.add("solo", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::profiled(1).unwrap();
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .expect("run");
+    let svg = render_run_svg_with_workers(&report, &compiled, 4, Vec::new(), None).expect("svg");
+    assert!(svg.contains("4 DAG workers"), "header must show 4 workers");
+    assert!(svg.contains("worker 3"), "idle worker 3 lane must render");
 }

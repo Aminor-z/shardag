@@ -5,9 +5,9 @@
 //! Everything in this module is derived from existing [`TaskTiming`],
 //! [`WorkerSpan`], [`ComputeSpan`], and [`ExternalSpan`] records. No timer or
 //! counter is added to the `Fast` execution path. [`DagParallelStats::from_report`]
-//! and [`DagTimeline::from_report`] return `None` for a `Fast` run (when timings,
-//! worker spans, and external spans are all empty), so callers can keep the
-//! "statistics disabled" state explicit.
+//! returns `None` when `report.timings` is empty; [`DagTimeline::from_report`]
+//! returns `None` only when timings, worker spans, and external spans are all
+//! empty. This keeps the "statistics disabled" state explicit.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
@@ -189,7 +189,8 @@ pub struct DagParallelStats {
     pub active_workers: usize,
     /// `busy / elapsed`; average number of concurrently executing tasks.
     pub mean_concurrency: f32,
-    /// `busy / (workers * elapsed)`; fraction of worker capacity used.
+    /// `cpu_busy / (workers * elapsed)`; fraction of worker capacity used (using
+    /// merged per-worker busy intervals).
     pub worker_utilization: f32,
     /// `critical_path / elapsed`; how close wall time is to the DAG lower bound.
     pub critical_path_utilization: f32,
@@ -214,7 +215,7 @@ pub struct DagParallelStats {
     pub scheduler_idle_ratio: f32,
     /// `low_parallelism_capacity / (workers * elapsed)`.
     pub low_parallelism_ratio: f32,
-    /// Measured Amdahl serial fraction implied by `speedup = busy / elapsed`:
+    /// Measured Amdahl serial fraction implied by `speedup = cpu_busy / elapsed`:
     /// `s = (workers / speedup - 1) / (workers - 1)`, clamped to `0..=1`.
     pub serial_fraction: f32,
     /// Exact active-task concurrency histogram `(level, duration)`.
@@ -316,7 +317,7 @@ impl DagParallelStats {
             })
             .collect();
 
-        let critical_path = critical_path_duration(timings, critical_path);
+        let critical_path = critical_path_duration(timings, critical_path, busy);
         let cpu_busy = per_worker
             .iter()
             .fold(Duration::ZERO, |acc, w| acc.saturating_add(w.busy));
@@ -627,7 +628,14 @@ impl DagTimeline {
             self.worker_spans.clear();
             return self;
         }
-        spans.sort_unstable_by_key(|span| (span.worker, span.start, span.end));
+        spans.sort_unstable_by_key(|span| {
+            (
+                span.worker,
+                span.start,
+                span.end,
+                worker_phase_sort_rank(span.phase),
+            )
+        });
         let mut gaps: Vec<WorkerSpan> = Vec::new();
         let mut group_start = 0;
         while group_start < spans.len() {
@@ -1152,6 +1160,7 @@ pub struct DagParallelProfile {
     workers: usize,
     total_elapsed: Duration,
     total_busy: Duration,
+    total_cpu_busy: Duration,
     total_critical_path: Duration,
     total_wait: Duration,
     total_capacity: Duration,
@@ -1173,6 +1182,7 @@ impl DagParallelProfile {
             workers: 1,
             total_elapsed: Duration::ZERO,
             total_busy: Duration::ZERO,
+            total_cpu_busy: Duration::ZERO,
             total_critical_path: Duration::ZERO,
             total_wait: Duration::ZERO,
             total_capacity: Duration::ZERO,
@@ -1203,6 +1213,7 @@ impl DagParallelProfile {
         self.samples.clear();
         self.total_elapsed = Duration::ZERO;
         self.total_busy = Duration::ZERO;
+        self.total_cpu_busy = Duration::ZERO;
         self.total_critical_path = Duration::ZERO;
         self.total_wait = Duration::ZERO;
         self.total_capacity = Duration::ZERO;
@@ -1229,6 +1240,15 @@ impl DagParallelProfile {
         }
         self.total_elapsed = self.total_elapsed.saturating_add(stats.elapsed);
         self.total_busy = self.total_busy.saturating_add(stats.busy);
+        let run_cpu_busy = if stats.per_worker.is_empty() {
+            stats.busy
+        } else {
+            stats
+                .per_worker
+                .iter()
+                .fold(Duration::ZERO, |acc, w| acc.saturating_add(w.busy))
+        };
+        self.total_cpu_busy = self.total_cpu_busy.saturating_add(run_cpu_busy);
         self.total_critical_path = self.total_critical_path.saturating_add(stats.critical_path);
         self.total_wait = self.total_wait.saturating_add(stats.total_wait);
         self.total_capacity = self
@@ -1271,6 +1291,7 @@ impl DagParallelProfile {
         self.idle_runs = 0;
         self.total_elapsed = Duration::ZERO;
         self.total_busy = Duration::ZERO;
+        self.total_cpu_busy = Duration::ZERO;
         self.total_critical_path = Duration::ZERO;
         self.total_wait = Duration::ZERO;
         self.total_capacity = Duration::ZERO;
@@ -1322,7 +1343,7 @@ impl DagParallelProfile {
             total_busy: self.total_busy,
             total_critical_path: self.total_critical_path,
             total_wait: self.total_wait,
-            worker_utilization: ratio(self.total_busy, self.total_capacity).clamp(0.0, 1.0),
+            worker_utilization: ratio(self.total_cpu_busy, self.total_capacity).clamp(0.0, 1.0),
             critical_path_utilization: ratio(self.total_critical_path, self.total_elapsed)
                 .clamp(0.0, 1.0),
             mean_concurrency: ratio(self.total_busy, self.total_elapsed),
@@ -1348,7 +1369,7 @@ impl DagParallelProfile {
                 .clamp(0.0, 1.0),
             low_parallelism_ratio: ratio(self.total_low_parallelism_capacity, self.total_capacity)
                 .clamp(0.0, 1.0),
-            serial_fraction: serial_fraction(self.workers, self.total_elapsed, self.total_busy),
+            serial_fraction: serial_fraction(self.workers, self.total_elapsed, self.total_cpu_busy),
             concurrency_histogram: self
                 .total_histogram
                 .iter()
@@ -1371,7 +1392,8 @@ pub struct DagParallelSnapshot {
     pub total_busy: Duration,
     pub total_critical_path: Duration,
     pub total_wait: Duration,
-    /// `total_busy / total_capacity`; aggregate ratio, not mean of per-run ratios.
+    /// `total_cpu_busy / total_capacity`; aggregate ratio using merged per-worker busy,
+    /// not mean of per-run ratios.
     pub worker_utilization: f32,
     pub critical_path_utilization: f32,
     pub mean_concurrency: f32,
@@ -1481,15 +1503,17 @@ fn critical_path_duration_sparse(timings: &[TaskTiming], critical_path: &[TaskId
         let entry = durations.entry(timing.id).or_insert(Duration::ZERO);
         *entry = entry.saturating_add(timing.duration);
     }
-    let mut seen = std::collections::HashSet::with_capacity(critical_path.len());
     critical_path
         .iter()
-        .filter(|id| seen.insert(**id))
-        .filter_map(|id| durations.get(id).copied())
+        .filter_map(|id| durations.remove(id))
         .fold(Duration::ZERO, Duration::saturating_add)
 }
 
-fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> Duration {
+fn critical_path_duration(
+    timings: &[TaskTiming],
+    critical_path: &[TaskId],
+    total_busy: Duration,
+) -> Duration {
     if critical_path.is_empty() {
         return Duration::ZERO;
     }
@@ -1498,9 +1522,6 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
         .map(|timing| timing.id.index())
         .max()
         .unwrap_or(0);
-    let total_busy = timings.iter().fold(Duration::ZERO, |total, timing| {
-        total.saturating_add(timing.duration)
-    });
     let raw = if max_id > timings.len().saturating_mul(4) {
         critical_path_duration_sparse(timings, critical_path)
     } else {
@@ -1509,11 +1530,9 @@ fn critical_path_duration(timings: &[TaskTiming], critical_path: &[TaskId]) -> D
             durations[timing.id.index()] =
                 durations[timing.id.index()].saturating_add(timing.duration);
         }
-        let mut seen = std::collections::HashSet::with_capacity(critical_path.len());
         critical_path
             .iter()
-            .filter(|id| seen.insert(**id))
-            .filter_map(|id| durations.get(id.index()).copied())
+            .filter_map(|id| durations.get_mut(id.index()).map(std::mem::take))
             .fold(Duration::ZERO, Duration::saturating_add)
     };
     raw.min(total_busy)
@@ -1558,13 +1577,37 @@ pub(crate) fn mul_duration(value: Duration, factor: usize) -> Duration {
         return Duration::ZERO;
     }
     let nanos = value.as_nanos().saturating_mul(factor as u128);
-    let secs = (nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
-    let subsec = if secs == u64::MAX {
-        999_999_999
-    } else {
-        (nanos % 1_000_000_000) as u32
-    };
-    Duration::new(secs, subsec)
+    if nanos >= Duration::MAX.as_nanos() {
+        return Duration::MAX;
+    }
+    Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    )
+}
+
+#[inline]
+fn worker_phase_sort_rank(phase: WorkerPhase) -> u8 {
+    match phase {
+        WorkerPhase::Parked => 0,
+        WorkerPhase::Wake => 1,
+        WorkerPhase::ReadyScan => 2,
+        WorkerPhase::SkipCheck => 3,
+        WorkerPhase::Claim => 4,
+        WorkerPhase::Dispatch => 5,
+        WorkerPhase::LockWait => 6,
+        WorkerPhase::JobWait => 7,
+        WorkerPhase::JobHandoff => 8,
+        WorkerPhase::ComputeProbe => 9,
+        WorkerPhase::Compute => 10,
+        WorkerPhase::Task => 11,
+        WorkerPhase::Skip => 12,
+        WorkerPhase::Finalize => 13,
+        WorkerPhase::Lease => 14,
+        WorkerPhase::ScheduledOut => 15,
+        WorkerPhase::Scheduler => 16,
+        WorkerPhase::Unaccounted => 17,
+    }
 }
 
 #[inline]

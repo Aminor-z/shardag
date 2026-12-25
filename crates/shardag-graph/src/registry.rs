@@ -523,9 +523,14 @@ impl DagRegistry {
         T: Any + Send + Sync + 'static,
         F: Fn(&TaskContext) -> Result<ExternalSubmitRequest, TaskError> + Send + Sync + 'static,
     {
-        let task = self.register_external(name, class, deps, prepare)?;
+        let full_name = self.check_name_qualified(name)?;
+        let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
+        let task = self
+            .builder
+            .add_external_full(name, class, &outputs, &[], Arc::new(prepare));
+        self.names.insert(full_name.clone(), task);
         self.data_names.insert(
-            self.qualified(name),
+            full_name,
             DataSlot {
                 task,
                 type_id: TypeId::of::<T>(),
@@ -655,11 +660,7 @@ impl DagRegistry {
         let columns = if items.is_empty() {
             ShardColumns::new(layout)
         } else {
-            let entries = items
-                .into_iter()
-                .enumerate()
-                .map(|(ordinal, item)| (ordinal as u32, ordinal as u32, item));
-            ShardColumns::partition(layout, entries)
+            ShardColumns::from_sequential(layout, items)
                 .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
         };
         let columns: crate::task::TaskOutput = Arc::new(columns);
@@ -914,7 +915,7 @@ impl DagRegistry {
 
     fn input_columns<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
     {
         let total = u32::try_from(items.len())
             .map_err(|_| TaskError::new("dynamic input has more than u32::MAX items"))?;
@@ -922,11 +923,8 @@ impl DagRegistry {
         if items.is_empty() {
             return Ok(ShardColumns::new(layout));
         }
-        let entries = items
-            .into_iter()
-            .enumerate()
-            .map(|(ordinal, item)| (ordinal as u32, ordinal as u32, item));
-        ShardColumns::partition(layout, entries).map_err(|error| TaskError::new(error.to_string()))
+        ShardColumns::from_sequential(layout, items)
+            .map_err(|error| TaskError::new(error.to_string()))
     }
 
     pub fn register_data_task<T, F>(
@@ -951,9 +949,12 @@ impl DagRegistry {
         T: Any + Send + Sync + 'static,
         F: Fn(&TaskContext) -> Result<T, TaskError> + Send + Sync + 'static,
     {
-        let task = self.register_with_deps(name, deps, move |ctx| f(ctx).map(output))?;
+        let full_name = self.check_name_qualified(name)?;
+        let task = self.register_with_deps_unchecked(full_name.clone(), name, deps, move |ctx| {
+            f(ctx).map(output)
+        });
         self.data_names.insert(
-            self.qualified(name),
+            full_name,
             DataSlot {
                 task,
                 type_id: TypeId::of::<T>(),
@@ -1509,7 +1510,11 @@ impl DagRegistry {
                                 break;
                             }
                             Part::Owned(vec) => all_prev_empty &= vec.is_empty(),
-                            Part::Shared(shared) => all_prev_empty &= shared.is_empty(),
+                            Part::Shared(shared) => {
+                                if !shared.is_empty() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     found

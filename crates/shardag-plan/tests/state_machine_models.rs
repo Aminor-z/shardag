@@ -158,7 +158,7 @@ fn dynamic_graphs_matches_reference_model_across_seeded_sequences() {
                 }
                 // release live handle
                 8 => {
-                    if let Some(key_str) = ref_live.keys().next().cloned() {
+                    if let Some(key_str) = ref_live.keys().min().cloned() {
                         let (handle, _) = ref_live[&key_str].clone();
                         let res = dg.release(handle);
                         if !ref_at_boundary {

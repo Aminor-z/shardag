@@ -278,7 +278,7 @@ impl DynamicGraphs {
                 {
                     if !self.deferred_counted_keys.contains(key) {
                         self.deferred_counted_keys.insert(key.clone());
-                        self.deferred += 1;
+                        self.deferred = self.deferred.saturating_add(1);
                     }
                 }
                 break;

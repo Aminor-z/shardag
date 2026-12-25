@@ -10,7 +10,7 @@ use shardag_exec::compute::ComputeExecutor;
 use shardag_exec::forkjoin::{ForkJoin, ForkJoinError};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -206,6 +206,4 @@ fn compute_adapter_staged_barrier_and_abort_semantics() {
         4,
         "panic 之后 adapter 必须可复用，stage 1 应被 4 个参与者执行"
     );
-
-    let _ = AtomicBool::new(true);
 }
