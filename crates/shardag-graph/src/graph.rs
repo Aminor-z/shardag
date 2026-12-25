@@ -1674,21 +1674,18 @@ impl DagBuilder {
                             dep_stamp[producer.index()] = mark;
                             deps[task_idx].push(producer);
                         }
-                        let already = match &seen_outputs {
-                            Some(set) => set.contains(&(producer, resource.as_str())),
+                        let is_new = match seen_outputs.as_mut() {
+                            Some(set) => set.insert((producer, resource.as_str())),
                             None => {
-                                existing_outputs
+                                !existing_outputs
                                     .iter()
                                     .any(|(p, r)| *p == producer && r == resource)
-                                    || added_outputs
+                                    && !added_outputs
                                         .iter()
                                         .any(|(p, r)| *p == producer && r == resource)
                             }
                         };
-                        if !already {
-                            if let Some(set) = seen_outputs.as_mut() {
-                                set.insert((producer, resource.as_str()));
-                            }
+                        if is_new {
                             added_outputs.push((producer, resource.clone()));
                         }
                     }
@@ -1873,12 +1870,8 @@ impl DagBuilder {
                 });
                 for pair in users.windows(2) {
                     let (before, after) = (pair[0], pair[1]);
-                    if before != after {
-                        let mark =
-                            stamp_existing(&deps[after.index()], &mut dep_stamp, &mut dep_gen);
-                        if dep_stamp[before.index()] != mark {
-                            deps[after.index()].push(before);
-                        }
+                    if before != after && !deps[after.index()].contains(&before) {
+                        deps[after.index()].push(before);
                     }
                 }
             }

@@ -165,7 +165,7 @@ fn validate_task_outputs_boundary_cases() {
         .is_err()
     );
 
-    // Default + named + default-bound id collision (`written_slots` BTreeSet path).
+    // Default + named + default-bound id collision (`check_default_collision` path).
     assert!(
         validate_task_outputs(
             &layout,

@@ -1605,12 +1605,13 @@ impl DagRunner {
                 .replace(Arc::clone(&executor));
             self.shared.has_compute.store(true, Ordering::Release);
             let mut old_att = attachment.replace(new_attachment);
-            // Detach the previous preempt registration and re-sync the newly
-            // installed executor while holding `compute_attachment` so concurrent
-            // attaches can never leave `shared.preempt` stuck false or flicker.
+            // Detach the previous preempt registration without clearing the flag
+            // and re-sync from the newly installed executor while holding
+            // `compute_attachment` so concurrent or single-threaded swaps never
+            // leave `shared.preempt` stuck false or flicker `true -> false -> true`.
             if let Some(old) = old_att.as_mut() {
                 old.preempt_detached = true;
-                old.executor.unregister_preempt_target(old.preempt_id);
+                old.executor.detach_preempt_target(old.preempt_id);
             }
             executor.sync_preempt_target(preempt_id);
             // Bump after hooks and preempt target are registered so workers reload
@@ -3679,7 +3680,10 @@ fn poll_expired_deadlines_unchecked<const PROFILED: bool>(shared: &Arc<PoolShare
                 force_finish(&leased.job, shared);
             }));
         }
-        drop(leased);
+        // Isolate panicking user `env::drop()` on an expired job so it cannot
+        // unwind into a healthy sibling job's `work_job`, drop remaining popped
+        // deadlines in this batch, or kill the worker thread.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(leased)));
     }
 }
 
@@ -3948,7 +3952,9 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                 Instant::now(),
             );
         }
-        drop(leased);
+        // Isolate panicking user `env::drop()` so finishing a timed-out/aborted
+        // job never kills the worker thread.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(leased)));
     }
 }
 

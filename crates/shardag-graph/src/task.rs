@@ -1920,17 +1920,19 @@ impl TaskContext {
         };
         let mut out = Vec::with_capacity(values.len());
         for (&producer, value) in values {
-            match Arc::clone(value).downcast::<T>() {
-                Ok(typed) => out.push((producer, typed)),
-                Err(raw) => {
-                    drop(store);
-                    drop(raw);
-                    drop(out);
-                    return Err(TaskError::new(format!(
-                        "event {event:?}/{key:?} type mismatch"
-                    )));
-                }
+            if !value.is::<T>() {
+                drop(store);
+                drop(out);
+                return Err(TaskError::new(format!(
+                    "event {event:?}/{key:?} type mismatch"
+                )));
             }
+            out.push((
+                producer,
+                Arc::clone(value)
+                    .downcast::<T>()
+                    .expect("verified type matches T"),
+            ));
         }
         Ok(out)
     }

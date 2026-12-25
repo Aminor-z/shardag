@@ -1028,6 +1028,16 @@ impl ComputeExecutor {
         }
     }
 
+    /// Remove a registered preemption target without touching the flag value;
+    /// callers must immediately follow with [`Self::sync_preempt_target`] on the
+    /// replacement executor so swaps never flicker `true -> false -> true`.
+    pub(crate) fn detach_preempt_target(&self, id: u64) {
+        let mut state = pool_lock(&self.shared.preempt_targets);
+        if let Some(pos) = state.registered.iter().position(|(entry, _)| *entry == id) {
+            state.registered.swap_remove(pos);
+        }
+    }
+
     /// Re-synchronize a registered preemption target with this executor's
     /// active dispatch count (used after detaching a previous executor sharing
     /// the same flag).

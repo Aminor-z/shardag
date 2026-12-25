@@ -917,10 +917,119 @@ fn audit5_concurrent_attach_compute_executor_preserves_active_preempt() {
     t1.join().unwrap();
     t2.join().unwrap();
 
-    // Smoke-check a subsequent compute-assisted run completes cleanly with no deadlock.
+    // Hold an active dispatch on `exec_a` while swapping from idle `exec_c` to `exec_a`
+    // and verify the running DAG task observes `preempt_requested() == true`.
+    let active_started = Arc::new(Gate::new());
+    let active_release = Arc::new(Gate::new());
+    let exec_active = Arc::new(ComputeExecutor::try_new_external(2).unwrap());
+    let exec_active_w = Arc::clone(&exec_active);
+    let as_w = Arc::clone(&active_started);
+    let ar_w = Arc::clone(&active_release);
+    let disp = thread::spawn(move || {
+        exec_active_w.run(1, move |_| {
+            as_w.open();
+            assert!(ar_w.wait(Duration::from_secs(5)));
+        });
+    });
+    assert!(active_started.wait(Duration::from_secs(2)));
+    runner.attach_compute_executor(Arc::clone(&exec_active));
+
     let mut b = DagBuilder::new();
-    let t = b.add("ok", |_| Ok(output(7u32)));
+    let t = b.add("check_preempt", |ctx| Ok(output(ctx.preempt_requested())));
     let compiled = CompiledDag::compile(&b.build().unwrap());
     let report = runner.run_compiled(&compiled).unwrap();
-    assert_eq!(*report.get::<u32>(t).unwrap(), 7);
+    assert!(
+        *report.get::<bool>(t).unwrap(),
+        "swapping to an executor with an active dispatch must keep preempt active"
+    );
+    active_release.open();
+    disp.join().unwrap();
+}
+
+#[test]
+fn audit6_panicking_env_drop_on_expired_job_does_not_abort_sibling_or_drop_deadlines() {
+    use shardag_exec::ManualExternalBackend;
+    use shardag_graph::{DeviceClass, ExternalSubmitRequest};
+
+    struct PanicEnv(Arc<AtomicBool>);
+    impl Drop for PanicEnv {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            panic!("boom on expired env drop");
+        }
+    }
+
+    let backend = Arc::new(ManualExternalBackend::new());
+    let runner = Arc::new(DagRunner::new(2).unwrap());
+    runner.attach_external_backend(DeviceClass::Gpu, backend);
+
+    let mut ext_b = DagBuilder::new();
+    ext_b.add_external(
+        "wait_gpu",
+        DeviceClass::Gpu,
+        &[],
+        Arc::new(|_ctx| {
+            Ok(ExternalSubmitRequest::new(DeviceClass::Gpu, Arc::new(()))
+                .with_deadline(Duration::from_millis(25)))
+        }),
+    );
+    let ext_compiled = Arc::new(CompiledDag::compile(&ext_b.build().unwrap()));
+
+    let mut sib_b = DagBuilder::new();
+    let sib_ok = sib_b.add("sib_ok", |_| {
+        thread::sleep(Duration::from_millis(80));
+        Ok(output(42u32))
+    });
+    let sib_compiled = Arc::new(CompiledDag::compile(&sib_b.build().unwrap()));
+
+    let env_dropped = Arc::new(AtomicBool::new(false));
+    let env_dropped_w = Arc::clone(&env_dropped);
+    let r_b = Arc::clone(&runner);
+    let c_b = Arc::clone(&ext_compiled);
+    let tb = thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r_b.run_compiled_with(
+                &c_b,
+                RunOptions::with_env(Arc::new(PanicEnv(env_dropped_w))),
+            )
+        }))
+    });
+    let r_c = Arc::clone(&runner);
+    let c_c = Arc::clone(&ext_compiled);
+    let tc = thread::spawn(move || r_c.run_compiled(&c_c));
+    let r_a = Arc::clone(&runner);
+    let c_a = Arc::clone(&sib_compiled);
+    let ta = thread::spawn(move || r_a.run_compiled(&c_a));
+
+    let res_b = tb.join().unwrap();
+    let res_c = tc.join().unwrap();
+    let res_a = ta.join().unwrap();
+
+    if let Ok(res_b) = res_b {
+        assert!(
+            matches!(res_b, Err(RunError::TaskFailed { ref failure, .. }) if failure.code() == Some("external_timeout")),
+            "job B should fail with external_timeout: {res_b:?}"
+        );
+    }
+    assert!(
+        matches!(res_c, Err(RunError::TaskFailed { ref failure, .. }) if failure.code() == Some("external_timeout")),
+        "job C deadline must not be lost after job B panicking drop: {res_c:?}"
+    );
+    assert_eq!(
+        *res_a
+            .expect("sibling job A must remain unaffected")
+            .get::<u32>(sib_ok)
+            .unwrap(),
+        42
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || env_dropped
+            .load(Ordering::SeqCst)),
+        "expired job env must be dropped"
+    );
+    assert_eq!(
+        runner.live_workers(),
+        2,
+        "all worker threads must survive panicking env drop"
+    );
 }

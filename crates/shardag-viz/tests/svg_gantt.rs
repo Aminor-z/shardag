@@ -871,3 +871,86 @@ fn audit5_parallel_profile_uses_merged_cpu_busy_and_svg_includes_idle_workers() 
     assert!(svg.contains("4 DAG workers"), "header must show 4 workers");
     assert!(svg.contains("worker 3"), "idle worker 3 lane must render");
 }
+
+#[test]
+fn audit6_unnamed_critical_arrows_trailing_segments_inverted_empty_and_external_only_workers() {
+    use shardag_viz::render_run_svg_with_workers;
+
+    // 1. Unnamed tasks match critical_path ["task#0", "task#1"] on dependency arrows.
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 5),
+        timing(TaskId::new(1), 1, 5, 5),
+    ];
+    let tl = DagTimeline::from_timings(&timings, Duration::from_millis(10)).expect("tl");
+    let svg = render_timeline_svg(
+        &tl,
+        &SvgOptions::new()
+            .with_dependencies(vec![(TaskId::new(0), TaskId::new(1))])
+            .with_critical_path(vec!["task#0".to_string(), "task#1".to_string()]),
+    );
+    assert!(svg.contains(r#"class="dep-critical""#));
+    assert!(svg.contains("task#0 → task#1"));
+
+    // 2. with_external_spans extends segments so idle_time/histogram match elapsed.
+    let ext_tl = tl.with_external_spans(&[ExternalSpan {
+        task: TaskId::new(0),
+        class: DeviceClass::Gpu,
+        submitted_at: Duration::from_millis(10),
+        started_at: Some(Duration::from_millis(12)),
+        completed_at: Duration::from_millis(18),
+        woken_at: Duration::from_millis(20),
+        succeeded: true,
+    }]);
+    assert_eq!(ext_tl.elapsed, Duration::from_millis(20));
+    assert_eq!(ext_tl.idle_time(), Duration::from_millis(10));
+    let hist_sum: Duration = ext_tl
+        .concurrency_histogram()
+        .into_iter()
+        .map(|(_, d)| d)
+        .fold(Duration::ZERO, Duration::saturating_add);
+    assert_eq!(hist_sum, ext_tl.elapsed);
+
+    // 3. Inverted-only compute_spans on empty timeline renders "no spans recorded".
+    let empty_svg = render_timeline_svg(
+        &DagTimeline::default(),
+        &SvgOptions::new().with_compute_spans(vec![ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_millis(8),
+            end: Duration::from_millis(3),
+        }]),
+    );
+    assert!(empty_svg.contains("no spans recorded"));
+
+    // 4. External-only RunReport (empty timings) preserves explicit workers in render_run_svg_with_workers.
+    let mut b = DagBuilder::new();
+    b.add("only", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let runner = DagRunner::profiled(1).unwrap();
+    let mut report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: false,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    report.timings.clear();
+    report.worker_spans.clear();
+    report.external_spans.push(ExternalSpan {
+        task: TaskId::new(0),
+        class: DeviceClass::Gpu,
+        submitted_at: Duration::ZERO,
+        started_at: Some(Duration::from_millis(1)),
+        completed_at: Duration::from_millis(2),
+        woken_at: Duration::from_millis(3),
+        succeeded: true,
+    });
+    let ext_only_svg =
+        render_run_svg_with_workers(&report, &compiled, 4, Vec::new(), None).expect("svg");
+    assert!(ext_only_svg.contains("4 DAG workers"));
+}

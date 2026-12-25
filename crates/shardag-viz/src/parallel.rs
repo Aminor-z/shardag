@@ -578,7 +578,7 @@ impl DagTimeline {
         let mut spans = Vec::with_capacity(worker_spans.len() + self.tasks.len());
         for span in worker_spans {
             if span.end > span.start {
-                self.elapsed = self.elapsed.max(span.end);
+                self.extend_elapsed(span.end);
             }
             spans.push(span.clone());
         }
@@ -730,14 +730,37 @@ impl DagTimeline {
         self
     }
 
-    /// Attach heterogeneous external-device spans to this timeline, extending
-    /// `elapsed` if any span finishes later.
-    pub fn with_external_spans(mut self, spans: &[ExternalSpan]) -> Self {
-        self.external_spans = spans.to_vec();
-        for span in &self.external_spans {
-            let (_, _, _, woken) = normalize_external_span(span);
-            self.elapsed = self.elapsed.max(woken);
+    fn extend_elapsed(&mut self, end: Duration) {
+        if end <= self.elapsed {
+            return;
         }
+        let prev_end = self.elapsed;
+        self.elapsed = end;
+        match self.segments.last_mut() {
+            Some(last) if last.active_workers.is_empty() => {
+                last.end = end;
+            }
+            _ => {
+                self.segments.push(DagTimelineSegment {
+                    start: prev_end,
+                    end,
+                    active: Vec::new(),
+                    active_workers: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// Attach heterogeneous external-device spans to this timeline, extending
+    /// `elapsed` (and trailing idle segment) if any span finishes later.
+    pub fn with_external_spans(mut self, spans: &[ExternalSpan]) -> Self {
+        let mut max_woken = self.elapsed;
+        for span in spans {
+            let (_, _, _, woken) = normalize_external_span(span);
+            max_woken = max_woken.max(woken);
+        }
+        self.external_spans = spans.to_vec();
+        self.extend_elapsed(max_woken);
         self
     }
 

@@ -236,7 +236,18 @@ pub fn render_run_svg_with_workers(
     if let Some(title) = title {
         options = options.with_title(title);
     }
-    Some(render_timeline_svg(&timeline, &options))
+    Some(render_timeline_svg_with_min_workers(
+        &timeline,
+        &options,
+        workers.max(1),
+    ))
+}
+
+fn task_display_name(task: &DagTimelineTask) -> Cow<'_, str> {
+    match task.name.as_deref() {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Owned(format!("task#{}", task.id)),
+    }
 }
 
 fn device_class_label(class: DeviceClass) -> String {
@@ -356,6 +367,14 @@ fn format_pct(value: Duration, total: Duration) -> f64 {
 
 /// Render a [`DagTimeline`] as a standalone 3-lane Gantt SVG document.
 pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> String {
+    render_timeline_svg_with_min_workers(timeline, options, 1)
+}
+
+fn render_timeline_svg_with_min_workers(
+    timeline: &DagTimeline,
+    options: &SvgOptions,
+    min_workers: usize,
+) -> String {
     const LEFT: f64 = 230.0;
     const RIGHT: f64 = 40.0;
     const LANE: f64 = 24.0;
@@ -410,6 +429,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         .max()
         .map(|w| w.saturating_add(1))
         .unwrap_or(1)
+        .max(min_workers)
         .max(options.stats.as_ref().map_or(1, |s| s.workers));
 
     let mut compute_spans_by_row: HashMap<Option<usize>, Vec<&ComputeSpan>> = HashMap::new();
@@ -907,12 +927,12 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             ) else {
                 continue;
             };
-            let source_name = source.name.as_deref().unwrap_or("<unnamed>");
-            let target_name = target.name.as_deref().unwrap_or("<unnamed>");
+            let source_name = task_display_name(source);
+            let target_name = task_display_name(target);
             let is_critical = if use_critical_ids {
                 critical_edge_ids.contains(&(dependency, dependent))
             } else {
-                critical_edge_names.contains(&(source_name, target_name))
+                critical_edge_names.contains(&(source_name.as_ref(), target_name.as_ref()))
             };
             // Always retain critical-path edges (even on overlap or when another dep ended later).
             if is_critical && seen.insert((dependency, dependent)) {
@@ -1165,7 +1185,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
 
     if timeline.tasks.is_empty()
         && timeline.worker_spans.is_empty()
-        && options.compute_spans.is_empty()
+        && valid_compute_spans == 0
         && timeline.external_spans.is_empty()
     {
         writeln!(
@@ -1305,8 +1325,8 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         if source.worker >= workers || target.worker >= workers {
             continue;
         }
-        let source_name = source.name.as_deref().unwrap_or("<unnamed>");
-        let target_name = target.name.as_deref().unwrap_or("<unnamed>");
+        let source_name = task_display_name(source);
+        let target_name = task_display_name(target);
         let sx = x_at(source.end).min(LEFT + plot_width);
         let tx = x_at(target.start).clamp(LEFT, LEFT + plot_width);
         let sy = top + source.worker as f64 * LANE + LANE / 2.0;
@@ -1315,7 +1335,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         let is_critical = if use_critical_ids {
             critical_edge_ids.contains(&(dependency, dependent))
         } else {
-            critical_edge_names.contains(&(source_name, target_name))
+            critical_edge_names.contains(&(source_name.as_ref(), target_name.as_ref()))
         };
         write!(
             svg,
@@ -1326,18 +1346,15 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             if is_critical { "-critical" } else { "" },
         )
         .expect("string write");
-        write_xml_escaped(&mut svg, source_name);
+        write_xml_escaped(&mut svg, source_name.as_ref());
         svg.push_str(" → ");
-        write_xml_escaped(&mut svg, target_name);
+        write_xml_escaped(&mut svg, target_name.as_ref());
         svg.push_str("</title></path>\n");
     }
 
     // Task bars.
     for task in &timeline.tasks {
-        let name: Cow<'_, str> = match task.name.as_deref() {
-            Some(name) => Cow::Borrowed(name),
-            None => Cow::Owned(format!("task#{}", task.id)),
-        };
+        let name = task_display_name(task);
         let name = name.as_ref();
         let y = top + task.worker as f64 * LANE + (LANE - BAR) / 2.0;
         let x1 = x_at(task.start).min(LEFT + plot_width);

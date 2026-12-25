@@ -906,11 +906,8 @@ impl DagRegistry {
         if items.is_empty() {
             return Ok(ShardColumns::new(layout));
         }
-        let entries = items
-            .iter()
-            .enumerate()
-            .map(|(ordinal, item)| (ordinal as u32, ordinal as u32, item.clone()));
-        ShardColumns::partition(layout, entries).map_err(|error| TaskError::new(error.to_string()))
+        ShardColumns::from_sequential(layout, items.to_vec())
+            .map_err(|error| TaskError::new(error.to_string()))
     }
 
     fn input_columns<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError>
@@ -1501,15 +1498,14 @@ impl DagRegistry {
                 }
                 // Reuse the first non-empty owned buffer when no preceding part has items.
                 let reuse_idx = {
-                    let mut all_prev_empty = true;
                     let mut found = None;
                     for (i, part) in parts.iter().enumerate() {
                         match part {
-                            Part::Owned(vec) if !vec.is_empty() && all_prev_empty => {
+                            Part::Owned(vec) if !vec.is_empty() => {
                                 found = Some(i);
                                 break;
                             }
-                            Part::Owned(vec) => all_prev_empty &= vec.is_empty(),
+                            Part::Owned(_) => {}
                             Part::Shared(shared) => {
                                 if !shared.is_empty() {
                                     break;

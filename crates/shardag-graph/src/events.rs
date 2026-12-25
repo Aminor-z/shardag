@@ -284,7 +284,7 @@ impl<T> std::hash::Hash for TypedSymbol<T> {
 /// Recoverable errors returned by [`EventBus`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventBusError {
-    /// Interner capacity was 0 and cannot register any keys.
+    /// Interner capacity was 0 or exceeded `u32::MAX`.
     InvalidCapacity,
     /// Interner table reached its configured capacity ceiling.
     CapacityExceeded,

@@ -63,7 +63,7 @@ pub enum DynamicError {
     KeyConflict { key: GraphKey },
     /// Attempted to mutate dynamic graphs outside a step boundary.
     NotAtStepBoundary,
-    /// `max_graphs` was outside `1..=u32::MAX`.
+    /// `max_graphs` or `max_registrations_per_step` was outside `1..=u32::MAX`.
     InvalidLimit { max_graphs: usize },
 }
 

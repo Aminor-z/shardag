@@ -147,9 +147,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|&id| compiled.task_key(id).to_string())
         .collect();
 
-    let svg = render_run_svg(
+    let svg = render_run_svg_with_workers(
         &report,
         &compiled,
+        4,
         compute_spans,
         Some("shardag heterogeneous 3-plane timeline"),
     )
