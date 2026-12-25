@@ -911,7 +911,7 @@ where
                     request_id: req.request_id,
                     generation: req.generation,
                     outcome,
-                    started_at: Some(started_at),
+                    started_at: (!expired).then_some(started_at),
                     completed_at,
                 });
             }));

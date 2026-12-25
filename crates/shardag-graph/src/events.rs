@@ -342,6 +342,8 @@ pub struct EventBus {
     keys: Vec<KeyEntry>,
     live_ids: std::collections::BTreeSet<u32>,
     free: Vec<u32>,
+    /// Conservative lower bound on `last_used_step` across live keys.
+    min_last_used_step: u64,
     new_this_step: usize,
     deferred: usize,
     reaped: u64,
@@ -371,6 +373,7 @@ impl EventBus {
             keys: Vec::new(),
             live_ids: std::collections::BTreeSet::new(),
             free: Vec::new(),
+            min_last_used_step: u64::MAX,
             new_this_step: 0,
             deferred: 0,
             reaped: 0,
@@ -446,16 +449,18 @@ impl EventBus {
         self.new_this_step = 0;
         self.clear_payloads();
         if self.live_keys() == 0 {
+            self.min_last_used_step = u64::MAX;
             return;
         }
         let ttl = self.ttl_steps;
-        if ttl == u64::MAX {
+        if ttl == u64::MAX || step.saturating_sub(self.min_last_used_step) <= ttl {
             return;
         }
         let keys = &mut self.keys;
         let symbols = &mut self.symbols;
         let free = &mut self.free;
         let reaped = &mut self.reaped;
+        let mut new_min = u64::MAX;
         self.live_ids.retain(|&id| {
             let entry = &mut keys[id as usize];
             if step.saturating_sub(entry.last_used_step) > ttl {
@@ -470,9 +475,11 @@ impl EventBus {
                 *reaped += 1;
                 false
             } else {
+                new_min = new_min.min(entry.last_used_step);
                 true
             }
         });
+        self.min_last_used_step = new_min;
     }
 
     /// Intern a dynamic key, enforcing per-step new-key quota and total capacity.
@@ -514,6 +521,7 @@ impl EventBus {
         };
         let handle = SymbolHandle { id, generation };
         self.live_ids.insert(id);
+        self.min_last_used_step = self.min_last_used_step.min(self.step);
         self.symbols.insert(name, handle);
         self.new_this_step += 1;
         Ok(handle)

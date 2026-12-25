@@ -11,7 +11,7 @@ markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\">\
 <path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#94a3b8\"/></marker>\
 <marker id=\"dep-arrow-critical\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" \
 markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\">\
-<path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#ef4444\"/></marker>\
+<path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#dc2626\"/></marker>\
 </defs>";
 
 /// Default light and `@media (prefers-color-scheme: dark)` stylesheet for timeline SVGs.

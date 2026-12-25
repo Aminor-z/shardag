@@ -1525,23 +1525,30 @@ impl DagRegistry {
                     }
                     found
                 };
-                let mut merged = if let Some(idx) = reuse_idx {
-                    let tail = parts.split_off(idx + 1);
-                    let Part::Owned(mut base) = parts.pop().expect("idx within bounds") else {
+                let merged = if let Some(idx) = reuse_idx {
+                    let Part::Owned(mut base) =
+                        std::mem::replace(&mut parts[idx], Part::Owned(Vec::new()))
+                    else {
                         unreachable!();
                     };
-                    parts = tail;
                     base.reserve(total.saturating_sub(base.len()));
+                    for part in parts.into_iter().skip(idx + 1) {
+                        match part {
+                            Part::Owned(vec) => base.extend(vec),
+                            Part::Shared(shared) => base.extend(shared.iter().cloned()),
+                        }
+                    }
                     base
                 } else {
-                    Vec::with_capacity(total)
-                };
-                for part in parts {
-                    match part {
-                        Part::Owned(vec) => merged.extend(vec),
-                        Part::Shared(shared) => merged.extend(shared.iter().cloned()),
+                    let mut out = Vec::with_capacity(total);
+                    for part in parts {
+                        match part {
+                            Part::Owned(vec) => out.extend(vec),
+                            Part::Shared(shared) => out.extend(shared.iter().cloned()),
+                        }
                     }
-                }
+                    out
+                };
                 Ok(output(merged))
             },
             skip_if,

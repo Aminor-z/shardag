@@ -1279,3 +1279,23 @@ fn partition_input_variants_accept_non_static_and_length_mismatch_error_is_disti
         err,
     );
 }
+
+#[test]
+fn dag_modules_define_panic_rolls_back_and_clears_undo_logs() {
+    use shardag_graph::{DagModules, DagRegistry};
+
+    let mut reg = DagRegistry::new("panic_mod");
+    let _a = reg.register("a", |_| Ok(output(1u32))).unwrap();
+    let mut mods = DagModules::new();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mods.define::<shardag_graph::RegistryError, _>(&mut reg, "broken", |m| {
+            let _partial = m.register("partial", |_| Ok(output(2u32)))?;
+            panic!("boom inside module define");
+        })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(reg.task_count(), 1);
+    assert!(reg.task_id("a").is_some());
+    assert!(reg.task_id("broken/partial").is_none());
+    assert_eq!(mods.module_names().count(), 0);
+}

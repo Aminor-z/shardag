@@ -11,12 +11,12 @@
 use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use shardag_graph::{
-    Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PREEMPT_BIT_CANCELLED,
+    AlignedAtomicU64, Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PREEMPT_BIT_CANCELLED,
     PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PruneReason, ResourceId, TaskContext,
     TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
     validate_and_record_outputs_ref,
@@ -185,8 +185,10 @@ pub struct RunOptions {
     pub env: Option<Arc<dyn Any + Send + Sync>>,
     /// Test-only order perturbation; `None` in production.
     pub order_shim: Option<OrderShim>,
-    /// Coarse pool-level scheduling tier (higher values preempt lower tiers
-    /// when `pool_top > current_prio`). Defaults to `0`.
+    /// Coarse pool-level scheduling tier combined with per-task priority as
+    /// `(tier, task_prio)` so strictly higher-ranked *other* jobs preempt
+    /// lower-ranked jobs across `work_job` and [`TaskContext::preempt_reason`].
+    /// Defaults to `0`.
     pub admission_priority: u8,
     /// Generic admission resource demands checked and reserved before `Job::new`.
     /// Empty by default (zero heap allocation).
@@ -274,6 +276,13 @@ impl<T> std::ops::Deref for Padded<T> {
 #[inline]
 fn pack_score(tier: u8, prio: u8) -> u32 {
     (1u32 << 16) | ((tier as u32) << 8) | (prio as u32)
+}
+
+#[inline]
+fn pack_top_score(tier: u8, prio: u8, job_id: u64) -> u64 {
+    const SCORE_SHIFT: u32 = 47;
+    const JOB_TAG_MASK: u64 = (1u64 << SCORE_SHIFT) - 1;
+    ((pack_score(tier, prio) as u64) << SCORE_SHIFT) | (job_id & JOB_TAG_MASK)
 }
 
 #[inline]
@@ -703,13 +712,19 @@ impl PoolIndex {
         granted_any
     }
 
-    fn sync_top_score(&self, top_score: &AtomicU32) {
-        let score = match self.ready_jobs.first() {
-            Some(key) => pack_score(key.tier.0, key.prio.0),
+    fn sync_top_score(&self, top_score: &AlignedAtomicU64) {
+        let packed = match self.ready_jobs.first() {
+            Some(key) => {
+                let job_id = match self.slots.get(key.slot).and_then(Option::as_ref) {
+                    Some(SlotEntry::Active(slot)) => slot.job_id,
+                    _ => 0,
+                };
+                pack_top_score(key.tier.0, key.prio.0, job_id)
+            }
             None => 0,
         };
-        if top_score.load(Ordering::Relaxed) != score {
-            top_score.store(score, Ordering::Release);
+        if top_score.load(Ordering::Relaxed) != packed {
+            top_score.store(packed, Ordering::Release);
         }
     }
 
@@ -847,8 +862,9 @@ struct PoolShared {
     leases_cv: Condvar,
     /// Fixed monotonic reference for packing `earliest_deadline_ns`.
     pool_epoch: Instant,
-    /// Packed `(1 << 16) | (tier << 8) | prio` for `ready_jobs.first()`, or `0` if empty.
-    top_score: Padded<Arc<AtomicU32>>,
+    /// Packed `(((1 << 16) | (tier << 8) | prio) << 47) | job_tag` for
+    /// `ready_jobs.first()`, or `0` if empty. Cache-line aligned inside `Arc`.
+    top_score: Arc<AlignedAtomicU64>,
     /// Earliest live external deadline relative to `pool_epoch`, or `u64::MAX`.
     earliest_deadline_ns: Padded<AtomicU64>,
     /// Mirror of `index.pool_waiters` for fast lock-free checks.
@@ -990,7 +1006,7 @@ impl Job {
         compute: Option<Arc<ComputeExecutor>>,
         preempt: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
-        top_score: Option<Arc<AtomicU32>>,
+        top_score: Option<Arc<AlignedAtomicU64>>,
         priority_hints: Option<Arc<Vec<u8>>>,
         empty_events: &Arc<Mutex<EventStore>>,
         empty_event_emits: &Arc<Vec<Vec<(String, String)>>>,
@@ -1114,7 +1130,7 @@ impl Job {
         )
         .with_preempt_flags(Arc::clone(&preempt_flags));
         if let Some(top_score) = top_score {
-            context = context.with_priority_preempt(top_score, tier);
+            context = context.with_priority_preempt(top_score, tier, job_id);
         }
 
         let mut ready_bits = [0u64; 4];
@@ -1453,7 +1469,7 @@ impl DagRunner {
             admission_cv: Condvar::new(),
             leases_cv: Condvar::new(),
             pool_epoch: Instant::now(),
-            top_score: Padded(Arc::new(AtomicU32::new(0))),
+            top_score: Arc::new(AlignedAtomicU64::new(0)),
             earliest_deadline_ns: Padded(AtomicU64::new(NO_DEADLINE_NS)),
             pool_waiters: Padded(AtomicUsize::new(0)),
             active_trace_jobs: Padded(AtomicUsize::new(0)),
@@ -1943,7 +1959,7 @@ impl DagRunner {
             compute,
             Arc::clone(&self.shared.preempt),
             Arc::new(AtomicBool::new(false)),
-            Some(Arc::clone(&self.shared.top_score.0)),
+            Some(Arc::clone(&self.shared.top_score)),
             priority_hints,
             &self.empty_events,
             &self.empty_event_emits,
@@ -2235,6 +2251,13 @@ impl DagRunner {
                 caller_done: false,
                 claim,
             }));
+            if !job.worker_spans.is_empty() {
+                index.active_trace_jobs = index.active_trace_jobs.saturating_add(1);
+                self.shared
+                    .active_trace_jobs
+                    .0
+                    .store(index.active_trace_jobs, Ordering::Release);
+            }
             let dropped_traces = if index.admission.active_jobs == 1
                 && self.mode == DagRunnerMode::Profiled
                 && job.options.collect_worker_trace
@@ -2258,13 +2281,6 @@ impl DagRunner {
             } else {
                 index.disable_exclusive_trace(&self.shared)
             };
-            if !job.worker_spans.is_empty() {
-                index.active_trace_jobs = index.active_trace_jobs.saturating_add(1);
-                self.shared
-                    .active_trace_jobs
-                    .0
-                    .store(index.active_trace_jobs, Ordering::Release);
-            }
             index.sync_top_score(&self.shared.top_score);
             let waiters = index.pool_waiters;
             let wakes = if initial_ready_len == 0 || waiters == 0 {
@@ -2665,7 +2681,9 @@ impl Drop for DagRunner {
                 self.active_workers()
             );
         }
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(live_jobs)));
+        for job in live_jobs {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(job)));
+        }
     }
 }
 
@@ -2790,6 +2808,14 @@ fn drain_cancels(rt: &mut Runtime) -> Vec<(DeviceClass, u64)> {
 
 #[cold]
 #[inline(never)]
+fn cancel_class_isolated(router: &ExternalRouter, class: DeviceClass, req_id: u64) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        router.cancel_class(class, req_id);
+    }));
+}
+
+#[cold]
+#[inline(never)]
 fn send_cancels(router: Option<&Arc<ExternalRouter>>, to_cancel: Vec<(DeviceClass, u64)>) {
     if to_cancel.is_empty() {
         return;
@@ -2798,7 +2824,7 @@ fn send_cancels(router: Option<&Arc<ExternalRouter>>, to_cancel: Vec<(DeviceClas
         return;
     };
     for (class, req_id) in to_cancel {
-        router.cancel_class(class, req_id);
+        cancel_class_isolated(router, class, req_id);
     }
 }
 
@@ -3051,7 +3077,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                     .with_code("external_submit_panicked"))
             });
             if panicked {
-                router.cancel_class(req_class, request_id);
+                cancel_class_isolated(&router, req_class, request_id);
             }
             let result = match submit_res {
                 Ok(()) => {
@@ -3064,7 +3090,7 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
                             let now = Instant::now();
                             if now >= dl {
                                 drop(guard);
-                                router.cancel_class(req_class, request_id);
+                                cancel_class_isolated(&router, req_class, request_id);
                                 break ExternalResult {
                                     request_id,
                                     generation,
@@ -3801,7 +3827,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
             }
             if helped {
                 busy_spins = 0;
-                help_deadline_tick = help_deadline_tick.wrapping_add(1);
+                help_deadline_tick = 0;
                 continue;
             }
             if status == HelpOutcome::Busy {
@@ -3928,6 +3954,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                             continue;
                         }
                         busy_spins = 0;
+                        help_deadline_tick = 0;
                         let (guard, _) = shared
                             .cv
                             .wait_timeout(index, dl - now)
@@ -5126,7 +5153,7 @@ fn submit_external_task<const PROFILED: bool>(
                 }
             };
             if send_late_cancel {
-                router.cancel_class(req_class, request_id);
+                cancel_class_isolated(&router, req_class, request_id);
             }
             false
         }
@@ -5143,7 +5170,7 @@ fn submit_external_task<const PROFILED: bool>(
                 panicked
             };
             if send_late_cancel {
-                router.cancel_class(req_class, request_id);
+                cancel_class_isolated(&router, req_class, request_id);
             }
             complete_external_request::<PROFILED>(
                 shared,
@@ -5200,7 +5227,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             match status {
                 HelpOutcome::Helped => {
                     busy_spins = 0;
-                    help_deadline_tick = help_deadline_tick.wrapping_add(1);
+                    help_deadline_tick = 0;
                     flusher.record::<PROFILED>(WorkerPhase::Compute, phase_started);
                     continue;
                 }
@@ -5246,7 +5273,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 // Running tasks observe `HigherPriority` live via `TaskContext`
                 // comparing `shared.top_score` against `(job.tier, task_prio)`.
                 if let Some(local_prio) = highest_ready(&rt) {
-                    let pool_top = shared.top_score.load(Ordering::Acquire);
+                    let pool_top = (shared.top_score.load(Ordering::Acquire) >> 47) as u32;
                     if pool_top > pack_score(job.tier, local_prio as u8) {
                         return false;
                     }
@@ -5423,7 +5450,6 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     )
                                 };
                                 let finish = actions.finish;
-                                drop(stale_cont);
                                 execute_finalize_actions(
                                     job,
                                     shared,
@@ -5432,6 +5458,10 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     &release_named,
                                     &mut garbage,
                                 );
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop(stale_cont)
+                                    }));
                                 flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
                                 if finish {
                                     return true;
@@ -5473,7 +5503,6 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     )
                                 };
                                 let finish = actions.finish;
-                                drop(stale_cont);
                                 execute_finalize_actions(
                                     job,
                                     shared,
@@ -5482,6 +5511,10 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     &release_named,
                                     &mut garbage,
                                 );
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        drop(stale_cont)
+                                    }));
                                 flusher.record::<PROFILED>(WorkerPhase::Skip, skip_started);
                                 if finish {
                                     return true;
@@ -5706,8 +5739,6 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             self_claims_for(job.compute.as_deref()),
         );
         drop(rt);
-        drop(dropped_continuation);
-
         let finish = actions.finish;
         execute_finalize_actions(
             job,
@@ -5717,6 +5748,8 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             &release_named,
             &mut garbage,
         );
+        let _ =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(dropped_continuation)));
         flusher.record::<PROFILED>(WorkerPhase::Finalize, finalize_started);
         if finish {
             return true;

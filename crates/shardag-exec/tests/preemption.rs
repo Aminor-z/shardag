@@ -179,6 +179,33 @@ fn run_on_staged_preemptible_covers_stages_chunking_and_invalid_lane() {
     });
     assert!(!completed);
     assert!(ran.load(Ordering::SeqCst) < 40_000);
+
+    // 3. Non-monotonic cancel pulse (`false -> true -> false`) in chunked path
+    //    must remain latched so it never enters later stages or reports `true`.
+    let pulse = AtomicBool::new(false);
+    let stage1_hits = AtomicUsize::new(0);
+    let pulsed = AtomicBool::new(false);
+    let peer_seen = AtomicBool::new(false);
+    let completed_pulse =
+        executor.run_on_staged_preemptible(0, 40_000, 2, &pulse, |_shard, stage| {
+            if stage == 1 {
+                stage1_hits.fetch_add(1, Ordering::SeqCst);
+            } else if !pulsed.swap(true, Ordering::AcqRel) {
+                pulse.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !peer_seen.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                // Let the peer return from its shard and observe `pulse == true`
+                // on its next chunk index check before clearing `pulse` back to `false`.
+                std::thread::sleep(Duration::from_millis(5));
+                pulse.store(false, Ordering::Release);
+            } else if pulse.load(Ordering::Acquire) {
+                peer_seen.store(true, Ordering::Release);
+            }
+        });
+    assert!(!completed_pulse);
+    assert_eq!(stage1_hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -200,14 +227,11 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
         Arc::new(DagRunner::with_config(1, DagRunnerMode::Fast, AdmissionConfig::new(2)).unwrap());
     let started = Arc::new(AtomicBool::new(false));
     let observed = Arc::new(Mutex::new(None));
-    let cleared = Arc::new(AtomicBool::new(false));
     let high_done = Arc::new(AtomicBool::new(false));
 
     let mut low_b = DagBuilder::new();
     let s = Arc::clone(&started);
     let obs = Arc::clone(&observed);
-    let clr = Arc::clone(&cleared);
-    let hd = Arc::clone(&high_done);
     low_b.add("low_solo", move |ctx| {
         s.store(true, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -216,10 +240,6 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
                 *obs.lock().unwrap() = Some(reason);
                 // Yielding cooperatively lets the higher-priority job finish on the sole worker.
                 return Ok(output(1u32));
-            }
-            if hd.load(Ordering::Acquire) {
-                clr.store(ctx.preempt_reason().is_none(), Ordering::Release);
-                return Ok(output(2u32));
             }
             std::thread::yield_now();
         }
@@ -270,4 +290,41 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
     runner
         .run_compiled_with(&check, RunOptions::default().with_admission_priority(1))
         .unwrap();
+
+    // Solo job with a higher-priority sibling task must NOT falsely report
+    // `PreemptReason::HigherPriority` against itself.
+    let solo_runner = DagRunner::new(2).unwrap();
+    let mut solo_b = DagBuilder::new();
+    let low_saw_preempt = Arc::new(AtomicBool::new(false));
+    let low_started = Arc::new(AtomicBool::new(false));
+    let low_id = solo_b.add("low", {
+        let saw = Arc::clone(&low_saw_preempt);
+        let st = Arc::clone(&low_started);
+        move |ctx| {
+            st.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(15));
+            if ctx.preempt_reason().is_some() {
+                saw.store(true, Ordering::Release);
+            }
+            Ok(output(1u32))
+        }
+    });
+    let high_id = solo_b.add("high_sib", {
+        let st = Arc::clone(&low_started);
+        move |_| {
+            while !st.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(output(2u32))
+        }
+    });
+    solo_b.set_priority(low_id, 1);
+    solo_b.set_priority(high_id, 200);
+    let solo = CompiledDag::compile(&solo_b.build().unwrap());
+    solo_runner.run_compiled(&solo).unwrap();
+    assert!(
+        !low_saw_preempt.load(Ordering::Acquire),
+        "solo job must not self-preempt on its own higher-priority sibling task"
+    );
 }

@@ -284,8 +284,12 @@ impl DynamicGraphs {
             self.step_budget_remaining = self.max_registrations_per_step;
         }
         // Pre-check slot headroom so `SlotSpaceExhausted` fails atomically
-        // without partially activating earlier due entries.
-        if self.step_budget_remaining > 0 && self.free.len() < self.step_budget_remaining {
+        // without partially activating earlier due entries. Only scan pending
+        // entries when `step_budget_remaining` could actually exceed remaining space.
+        let max_new_slots = self.step_budget_remaining.saturating_sub(self.free.len());
+        let max_slots = (u32::MAX as usize).saturating_add(1);
+        let available_new_slots = max_slots.saturating_sub(self.slots.len());
+        if max_new_slots > available_new_slots {
             let to_activate = self
                 .pending
                 .keys()
@@ -293,8 +297,6 @@ impl DynamicGraphs {
                 .take(self.step_budget_remaining)
                 .count();
             let new_slots_needed = to_activate.saturating_sub(self.free.len());
-            let max_slots = (u32::MAX as usize).saturating_add(1);
-            let available_new_slots = max_slots.saturating_sub(self.slots.len());
             if new_slots_needed > available_new_slots {
                 return Err(DynamicError::SlotSpaceExhausted);
             }

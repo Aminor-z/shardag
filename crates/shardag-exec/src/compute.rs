@@ -1772,7 +1772,10 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                         .as_nanos()
                         .saturating_sub(last_publish as u128);
                     if since_publish < HOT_WINDOW_NANOS {
-                        spins = WORKER_SPIN;
+                        // Reset to `WORKER_SPIN + 1` so the next iteration hits
+                        // `WORKER_SPIN + 2` (63 spins before the next clock read)
+                        // while never saturating at `u32::MAX`.
+                        spins = WORKER_SPIN + 1;
                         std::hint::spin_loop();
                         continue;
                     }

@@ -1602,6 +1602,29 @@ pub const PREEMPT_BIT_TIMED_OUT: u8 = 1 << 3;
 /// Bitmask flag for [`PreemptReason::Shutdown`] (highest precedence).
 pub const PREEMPT_BIT_SHUTDOWN: u8 = 1 << 4;
 
+/// 64-byte aligned `AtomicU64` preventing false sharing when shared via `Arc`.
+#[repr(align(64))]
+pub struct AlignedAtomicU64(std::sync::atomic::AtomicU64);
+
+impl AlignedAtomicU64 {
+    pub const fn new(value: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(value))
+    }
+
+    #[inline]
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    pub fn store(&self, value: u64, order: std::sync::atomic::Ordering) {
+        self.0.store(value, order);
+    }
+}
+
+const PREEMPT_SCORE_SHIFT: u32 = 47;
+const PREEMPT_JOB_TAG_MASK: u64 = (1u64 << PREEMPT_SCORE_SHIFT) - 1;
+
 struct ContextShared {
     outputs: Arc<RwLock<OutputStore>>,
     events: Arc<Mutex<EventStore>>,
@@ -1611,7 +1634,9 @@ struct ContextShared {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     preempt: Arc<std::sync::atomic::AtomicBool>,
     preempt_flags: Option<Arc<std::sync::atomic::AtomicU8>>,
-    priority_preempt: Option<(Arc<std::sync::atomic::AtomicU32>, u8)>,
+    /// `(pool_top_score_and_job_tag, job_tier, job_tag)` for live cross-job
+    /// [`PreemptReason::HigherPriority`] checks without intra-job false hits.
+    priority_preempt: Option<(Arc<AlignedAtomicU64>, u8, u64)>,
     event_emits: Arc<Vec<Vec<(String, String)>>>,
 }
 
@@ -1678,17 +1703,20 @@ impl TaskContext {
         self
     }
 
-    /// Attach a live pool `top_score` atomic and job tier so
+    /// Attach a live pool `top_score` atomic, job tier, and job id so
     /// [`Self::preempt_reason`] reports [`PreemptReason::HigherPriority`]
-    /// accurately without latching a stale job-wide bit.
+    /// accurately for strictly higher-ranked *other* jobs without latching a
+    /// stale bit or falsely preempting tasks inside the same job.
     ///
-    /// Score layout matches `DagRunner`: `(1 << 16) | (tier << 8) | prio`.
+    /// Packed `u64` layout: `(((1 << 16) | (tier << 8) | prio) << 47) | (job_id & ((1 << 47) - 1))`.
     pub fn with_priority_preempt(
         mut self,
-        top_score: Arc<std::sync::atomic::AtomicU32>,
+        top_score: Arc<AlignedAtomicU64>,
         job_tier: u8,
+        job_id: u64,
     ) -> Self {
-        self.shared_mut().priority_preempt = Some((top_score, job_tier));
+        self.shared_mut().priority_preempt =
+            Some((top_score, job_tier, job_id & PREEMPT_JOB_TAG_MASK));
         self
     }
 
@@ -1730,9 +1758,12 @@ impl TaskContext {
         if (bits & PREEMPT_BIT_HIGHER_PRIORITY) != 0 {
             return Some(PreemptReason::HigherPriority);
         }
-        if let Some((top_score, job_tier)) = &self.shared.priority_preempt {
-            let my_score = (1u32 << 16) | ((*job_tier as u32) << 8) | (self.task_prio as u32);
-            if top_score.load(std::sync::atomic::Ordering::Acquire) > my_score {
+        if let Some((top_score, job_tier, job_tag)) = &self.shared.priority_preempt {
+            let packed = top_score.load(std::sync::atomic::Ordering::Acquire);
+            let top_val = packed >> PREEMPT_SCORE_SHIFT;
+            let top_tag = packed & PREEMPT_JOB_TAG_MASK;
+            let my_score = (1u64 << 16) | ((*job_tier as u64) << 8) | (self.task_prio as u64);
+            if top_tag != *job_tag && top_val > my_score {
                 return Some(PreemptReason::HigherPriority);
             }
         }
@@ -2115,19 +2146,17 @@ impl TaskContext {
         };
         let mut out = Vec::with_capacity(values.len());
         for (&producer, value) in values {
-            if !value.is::<T>() {
-                drop(store);
-                drop(out);
-                return Err(TaskError::new(format!(
-                    "event {event:?}/{key:?} type mismatch"
-                )));
+            match Arc::clone(value).downcast::<T>() {
+                Ok(typed) => out.push((producer, typed)),
+                Err(err_arc) => {
+                    drop(err_arc);
+                    drop(store);
+                    drop(out);
+                    return Err(TaskError::new(format!(
+                        "event {event:?}/{key:?} type mismatch"
+                    )));
+                }
             }
-            out.push((
-                producer,
-                Arc::clone(value)
-                    .downcast::<T>()
-                    .expect("verified type matches T"),
-            ));
         }
         Ok(out)
     }

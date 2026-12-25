@@ -1079,8 +1079,7 @@ fn render_timeline_svg_with_min_workers(
                 }
             }
         }
-        let cap_workers = workers.max(stats.workers);
-        let total_capacity = mul_duration(max_elapsed, cap_workers);
+        let total_capacity = mul_duration(max_elapsed, workers);
         if !total_capacity.is_zero() {
             let lock_wait_total: Duration = trace_stats
                 .per_worker

@@ -334,7 +334,7 @@ impl ShardClaimer {
     #[inline]
     pub fn claim(&self) -> Option<ShardRange> {
         let spec = self.spec();
-        let index = self.next.0.fetch_add(1, Ordering::AcqRel);
+        let index = self.next.0.fetch_add(1, Ordering::Acquire);
         if index > u64::from(u32::MAX) {
             return None;
         }

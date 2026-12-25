@@ -27,13 +27,13 @@ pub use shard::{
 };
 pub use stage::{ItemCost, ParallelPlan, StageAccess, StageLoad, StagePolicy};
 pub use task::{
-    DEFAULT_OUTPUT, DagTask, DeviceClass, DynExternalJob, EnvKey, ExecKind, ExternalOp,
-    ExternalPayload, ExternalPrepareFn, ExternalSubmitRequest, ExternalTask, LocalDispatchGuard,
-    Output, OutputHandle, OutputId, OutputKey, OutputLayout, OutputLiveness, OutputSlot,
-    OutputStore, OwnedReq, PREEMPT_BIT_CANCELLED, PREEMPT_BIT_COMPUTE, PREEMPT_BIT_HIGHER_PRIORITY,
-    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PreemptReason, PruneReason, ResourceId,
-    ResourceLock, ScopeName, SkipPolicy, TaskContext, TaskContinuation, TaskError, TaskId,
-    TaskOutput, TaskOutputParts, TaskOutputs, TaskRegistration, TaskResult, TypedOutput,
-    local_dispatch_active, named_output, output, set_local_dispatch_active,
+    AlignedAtomicU64, DEFAULT_OUTPUT, DagTask, DeviceClass, DynExternalJob, EnvKey, ExecKind,
+    ExternalOp, ExternalPayload, ExternalPrepareFn, ExternalSubmitRequest, ExternalTask,
+    LocalDispatchGuard, Output, OutputHandle, OutputId, OutputKey, OutputLayout, OutputLiveness,
+    OutputSlot, OutputStore, OwnedReq, PREEMPT_BIT_CANCELLED, PREEMPT_BIT_COMPUTE,
+    PREEMPT_BIT_HIGHER_PRIORITY, PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PreemptReason,
+    PruneReason, ResourceId, ResourceLock, ScopeName, SkipPolicy, TaskContext, TaskContinuation,
+    TaskError, TaskId, TaskOutput, TaskOutputParts, TaskOutputs, TaskRegistration, TaskResult,
+    TypedOutput, local_dispatch_active, named_output, output, set_local_dispatch_active,
     validate_and_record_outputs, validate_and_record_outputs_ref, validate_task_outputs,
 };

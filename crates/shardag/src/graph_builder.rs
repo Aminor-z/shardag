@@ -789,7 +789,8 @@ where
     ///
     /// Reads `Vec<T>` directly when called via `run`/`run_owned`/`try_run_owned`/
     /// `run_report`/`run_slice`/`run_shared`, or `GraphEnv<Vec<T>, E>::input`
-    /// when called via `run_with_env`/`run_shared_with_env`.
+    /// when called via `run_with_env`/`run_owned_with_env`/`try_run_owned_with_env`/
+    /// `run_report_with_env`/`run_shared_with_env`.
     pub fn input(&mut self, name: &str) -> Result<DataHandle<ShardColumns<T>>, DagError> {
         self.input_with_deps(name, &[])
     }

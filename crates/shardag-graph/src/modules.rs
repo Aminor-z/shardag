@@ -266,18 +266,39 @@ impl DagModules {
                 RegistryError::InvalidGraph(format!("duplicate module name {name:?}")).into(),
             );
         }
+        struct RollbackOnPanic<'a> {
+            registry: &'a mut DagRegistry,
+            cp: Option<crate::graph::BuilderCheckpoint>,
+        }
+        impl Drop for RollbackOnPanic<'_> {
+            fn drop(&mut self) {
+                if let Some(cp) = self.cp.take() {
+                    self.registry.rollback(cp);
+                }
+            }
+        }
         let checkpoint = registry.checkpoint();
         let before = registry.task_count();
-        let mut scope = ModuleRegistry {
+        let mut guard = RollbackOnPanic {
             registry,
+            cp: Some(checkpoint),
+        };
+        let mut scope = ModuleRegistry {
+            registry: guard.registry,
             module: name.to_string(),
         };
         if let Err(err) = build(&mut scope) {
-            scope.registry.rollback(checkpoint);
+            drop(scope);
+            if let Some(cp) = guard.cp.take() {
+                guard.registry.rollback(cp);
+            }
             return Err(err);
         }
-        scope.registry.commit_checkpoint(checkpoint);
-        let tasks = registry.task_count() - before;
+        drop(scope);
+        if let Some(cp) = guard.cp.take() {
+            guard.registry.commit_checkpoint(cp);
+        }
+        let tasks = guard.registry.task_count() - before;
         let info = self.modules.entry(name.to_string()).or_default();
         info.tasks += tasks;
         Ok(())

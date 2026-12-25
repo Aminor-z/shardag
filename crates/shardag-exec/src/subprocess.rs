@@ -157,6 +157,8 @@ struct SubprocessState {
     workers: Vec<WorkerProc>,
     queued_count: usize,
     deadlined_queued: usize,
+    /// Conservative lower bound on queued deadlines; `None` when unknown or empty.
+    earliest_queued_dl: Option<Instant>,
     live_workers: usize,
     shutdown: bool,
 }
@@ -201,28 +203,32 @@ fn evict_expired_queued_subproc(
     evicted: &mut Vec<QueuedSubprocessReq>,
 ) -> Option<Instant> {
     let mut earliest_queued: Option<Instant> = None;
-    let mut retain_queue = VecDeque::with_capacity(guard.queue.len());
-    while let Some(seq) = guard.queue.pop_front() {
-        let Some(item) = guard.queued.get(&seq) else {
-            continue;
+    let queue = &mut guard.queue;
+    let queued = &mut guard.queued;
+    let queued_id_to_seq = &mut guard.queued_id_to_seq;
+    let queued_count = &mut guard.queued_count;
+    let deadlined_queued = &mut guard.deadlined_queued;
+    queue.retain(|&seq| {
+        let Some(item) = queued.get(&seq) else {
+            return false;
         };
         if let Some(dl) = item.req.deadline {
             if now >= dl {
-                if let Some(removed) = guard.queued.remove(&seq) {
-                    guard.queued_count = guard.queued_count.saturating_sub(1);
-                    guard.deadlined_queued = guard.deadlined_queued.saturating_sub(1);
-                    if guard.queued_id_to_seq.get(&removed.req.request_id).copied() == Some(seq) {
-                        guard.queued_id_to_seq.remove(&removed.req.request_id);
+                if let Some(removed) = queued.remove(&seq) {
+                    *queued_count = queued_count.saturating_sub(1);
+                    *deadlined_queued = deadlined_queued.saturating_sub(1);
+                    if queued_id_to_seq.get(&removed.req.request_id).copied() == Some(seq) {
+                        queued_id_to_seq.remove(&removed.req.request_id);
                     }
                     evicted.push(removed);
                 }
-                continue;
+                return false;
             }
             earliest_queued = Some(earliest_queued.map_or(dl, |e| e.min(dl)));
         }
-        retain_queue.push_back(seq);
-    }
-    guard.queue = retain_queue;
+        true
+    });
+    guard.earliest_queued_dl = earliest_queued;
     earliest_queued
 }
 
@@ -281,6 +287,7 @@ impl SubprocessBackend {
                 workers,
                 queued_count: 0,
                 deadlined_queued: 0,
+                earliest_queued_dl: None,
                 live_workers: workers_count,
                 shutdown: false,
             }),
@@ -471,8 +478,9 @@ impl ExternalBackend for SubprocessBackend {
             let seq = guard.next_seq;
             guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
             guard.queued_count += 1;
-            if has_deadline {
+            if let Some(dl) = req.deadline {
                 guard.deadlined_queued += 1;
+                guard.earliest_queued_dl = Some(guard.earliest_queued_dl.map_or(dl, |e| e.min(dl)));
             }
             guard.queue.push_back(seq);
             guard.queued_id_to_seq.insert(id, seq);
@@ -628,10 +636,18 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
                 }
             }
         }
-        if guard.deadlined_queued > 0 {
-            if let Some(dl) = evict_expired_queued_subproc(&mut guard, now, &mut evicted) {
+        if guard.deadlined_queued == 0 {
+            guard.earliest_queued_dl = None;
+        } else if let Some(dl) = guard.earliest_queued_dl {
+            if now < dl {
                 earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
+            } else if let Some(next_dl) =
+                evict_expired_queued_subproc(&mut guard, now, &mut evicted)
+            {
+                earliest = Some(earliest.map_or(next_dl, |e| e.min(next_dl)));
             }
+        } else if let Some(next_dl) = evict_expired_queued_subproc(&mut guard, now, &mut evicted) {
+            earliest = Some(earliest.map_or(next_dl, |e| e.min(next_dl)));
         }
         if !evicted.is_empty() {
             let batch = std::mem::take(&mut evicted);
@@ -880,21 +896,41 @@ fn subprocess_worker_loop(
         }
 
         // Re-check cancellation/shutdown/deadline right before writing the request frame.
+        // If we detect our own deadline before writing any bytes (and before any other
+        // thread set `kill_reason` or killed the child), retire `active` immediately so
+        // the warm healthy child stays alive instead of triggering SIGKILL + respawn.
+        let mut self_timed_out = false;
         let pre_write_reason = {
             let mut guard = lock(&state.0);
             if guard.shutdown {
                 Some(KillReason::Shutdown)
-            } else if let Some(active) = guard.workers[worker_idx].active.as_mut() {
-                if active.kill_reason.is_none()
-                    && active.deadline.is_some_and(|dl| Instant::now() >= dl)
-                {
-                    active.kill_reason = Some(KillReason::TimedOut);
+            } else if let Some(active) = guard.workers[worker_idx].active.as_ref() {
+                if let Some(reason) = active.kill_reason {
+                    Some(reason)
+                } else if active.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if guard.active_worker_by_id.get(&req_id).copied() == Some(worker_idx) {
+                        guard.active_worker_by_id.remove(&req_id);
+                    }
+                    guard.workers[worker_idx].active.take();
+                    self_timed_out = true;
+                    Some(KillReason::TimedOut)
+                } else {
+                    None
                 }
-                active.kill_reason
             } else {
                 None
             }
         };
+        if self_timed_out {
+            complete_safely(
+                item.sink,
+                req_id,
+                generation,
+                Err(err_timeout()),
+                Some(started_at),
+            );
+            continue;
+        }
         let exchange_res = if pre_write_reason.is_some() {
             Err(io::Error::new(io::ErrorKind::Interrupted, "preempted"))
         } else {

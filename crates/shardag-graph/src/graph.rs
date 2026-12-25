@@ -142,7 +142,7 @@ impl RangedScope {
     }
 
     fn label(&self) -> String {
-        format!("{}[{}..{}]", self.key, self.start, self.end)
+        format!("{}[{}..{})", self.key, self.start, self.end)
     }
 }
 
@@ -683,25 +683,31 @@ pub struct DagBuilder {
     skip_undo: Vec<(usize, Option<SkipPolicy>)>,
     priority_undo: Vec<(usize, u8, bool)>,
     phase_undo: Vec<(usize, Option<TaskPhase>)>,
+    /// Undo log `(vec_kind, task_idx, prev_len)` for existing-task inner vecs.
+    task_vec_undo: Vec<(u8, usize, usize)>,
+    ext_inputs_undo: Vec<String>,
+    retained_outputs_undo: Vec<(TaskId, String)>,
+    retained_ids_undo: Vec<OutputId>,
+    event_modes_undo: Vec<String>,
 }
 
 /// Lightweight snapshot allowing [`crate::DagModules`] to roll back a failed
-/// module registration without cloning task closures, strings, or per-task
-/// metadata vectors.
+/// or panicking module registration in O(1) without cloning per-task vectors
+/// or metadata sets/maps.
 pub(crate) struct BuilderCheckpoint {
     tasks_len: usize,
     id_names_len: usize,
     id_input_handles_len: usize,
     retained_id_handles_len: usize,
     output_tags_len: usize,
-    task_vec_lens: Vec<[usize; 14]>,
     skip_undo_len: usize,
     priority_undo_len: usize,
     phase_undo_len: usize,
-    external_inputs: BTreeSet<String>,
-    retained_outputs: BTreeSet<(TaskId, String)>,
-    retained_ids: BTreeSet<OutputId>,
-    event_modes: BTreeMap<String, EventMode>,
+    task_vec_undo_len: usize,
+    ext_inputs_undo_len: usize,
+    retained_outputs_undo_len: usize,
+    retained_ids_undo_len: usize,
+    event_modes_undo_len: usize,
     phase_barriers: bool,
     conflict_phase_barriers: bool,
     auto_priority: bool,
@@ -714,42 +720,29 @@ pub(crate) struct BuilderCheckpoint {
 }
 
 impl DagBuilder {
+    #[inline]
+    fn record_vec_undo(&mut self, kind: u8, task_idx: usize, prev_len: usize) {
+        if self.checkpoint_depth > 0 {
+            self.task_vec_undo.push((kind, task_idx, prev_len));
+        }
+    }
+
     pub(crate) fn checkpoint(&mut self) -> BuilderCheckpoint {
         self.checkpoint_depth += 1;
-        let tasks_len = self.tasks.len();
-        let mut task_vec_lens = Vec::with_capacity(tasks_len);
-        for i in 0..tasks_len {
-            task_vec_lens.push([
-                self.deps[i].len(),
-                self.dep_outputs[i].len(),
-                self.resources[i].len(),
-                self.resource_inputs[i].len(),
-                self.writes[i].len(),
-                self.reads[i].len(),
-                self.range_writes[i].len(),
-                self.range_reads[i].len(),
-                self.task_tags[i].len(),
-                self.after_task_tags[i].len(),
-                self.join_output_tags[i].len(),
-                self.event_emits[i].len(),
-                self.event_joins[i].len(),
-                self.id_deps[i].len(),
-            ]);
-        }
         BuilderCheckpoint {
-            tasks_len,
+            tasks_len: self.tasks.len(),
             id_names_len: self.id_names.len(),
             id_input_handles_len: self.id_input_handles.len(),
             retained_id_handles_len: self.retained_id_handles.len(),
             output_tags_len: self.output_tags.len(),
-            task_vec_lens,
             skip_undo_len: self.skip_undo.len(),
             priority_undo_len: self.priority_undo.len(),
             phase_undo_len: self.phase_undo.len(),
-            external_inputs: self.external_inputs.clone(),
-            retained_outputs: self.retained_outputs.clone(),
-            retained_ids: self.retained_ids.clone(),
-            event_modes: self.event_modes.clone(),
+            task_vec_undo_len: self.task_vec_undo.len(),
+            ext_inputs_undo_len: self.ext_inputs_undo.len(),
+            retained_outputs_undo_len: self.retained_outputs_undo.len(),
+            retained_ids_undo_len: self.retained_ids_undo.len(),
+            event_modes_undo_len: self.event_modes_undo.len(),
             phase_barriers: self.phase_barriers,
             conflict_phase_barriers: self.conflict_phase_barriers,
             auto_priority: self.auto_priority,
@@ -768,6 +761,11 @@ impl DagBuilder {
             self.skip_undo.clear();
             self.priority_undo.clear();
             self.phase_undo.clear();
+            self.task_vec_undo.clear();
+            self.ext_inputs_undo.clear();
+            self.retained_outputs_undo.clear();
+            self.retained_ids_undo.clear();
+            self.event_modes_undo.clear();
         }
     }
 
@@ -794,21 +792,24 @@ impl DagBuilder {
         self.join_output_tags.truncate(n);
         self.event_emits.truncate(n);
         self.event_joins.truncate(n);
-        for (i, lens) in cp.task_vec_lens.into_iter().enumerate() {
-            self.deps[i].truncate(lens[0]);
-            self.dep_outputs[i].truncate(lens[1]);
-            self.resources[i].truncate(lens[2]);
-            self.resource_inputs[i].truncate(lens[3]);
-            self.writes[i].truncate(lens[4]);
-            self.reads[i].truncate(lens[5]);
-            self.range_writes[i].truncate(lens[6]);
-            self.range_reads[i].truncate(lens[7]);
-            self.task_tags[i].truncate(lens[8]);
-            self.after_task_tags[i].truncate(lens[9]);
-            self.join_output_tags[i].truncate(lens[10]);
-            self.event_emits[i].truncate(lens[11]);
-            self.event_joins[i].truncate(lens[12]);
-            self.id_deps[i].truncate(lens[13]);
+        for (kind, idx, prev_len) in self.task_vec_undo.drain(cp.task_vec_undo_len..).rev() {
+            if idx >= n {
+                continue;
+            }
+            match kind {
+                0 => self.deps[idx].truncate(prev_len),
+                1 => self.dep_outputs[idx].truncate(prev_len),
+                2 => self.writes[idx].truncate(prev_len),
+                3 => self.reads[idx].truncate(prev_len),
+                4 => self.range_writes[idx].truncate(prev_len),
+                5 => self.range_reads[idx].truncate(prev_len),
+                6 => self.task_tags[idx].truncate(prev_len),
+                7 => self.after_task_tags[idx].truncate(prev_len),
+                8 => self.join_output_tags[idx].truncate(prev_len),
+                9 => self.event_emits[idx].truncate(prev_len),
+                10 => self.event_joins[idx].truncate(prev_len),
+                _ => {}
+            }
         }
         self.id_names.truncate(cp.id_names_len);
         self.id_input_handles.truncate(cp.id_input_handles_len);
@@ -836,16 +837,37 @@ impl DagBuilder {
                 self.task_phases[idx] = prev;
             }
         }
+        for key in self.ext_inputs_undo.drain(cp.ext_inputs_undo_len..).rev() {
+            self.external_inputs.remove(&key);
+        }
+        for key in self
+            .retained_outputs_undo
+            .drain(cp.retained_outputs_undo_len..)
+            .rev()
+        {
+            self.retained_outputs.remove(&key);
+        }
+        for key in self
+            .retained_ids_undo
+            .drain(cp.retained_ids_undo_len..)
+            .rev()
+        {
+            self.retained_ids.remove(&key);
+        }
+        for key in self.event_modes_undo.drain(cp.event_modes_undo_len..).rev() {
+            self.event_modes.remove(&key);
+        }
         self.checkpoint_depth = self.checkpoint_depth.saturating_sub(1);
         if self.checkpoint_depth == 0 {
             self.skip_undo.clear();
             self.priority_undo.clear();
             self.phase_undo.clear();
+            self.task_vec_undo.clear();
+            self.ext_inputs_undo.clear();
+            self.retained_outputs_undo.clear();
+            self.retained_ids_undo.clear();
+            self.event_modes_undo.clear();
         }
-        self.external_inputs = cp.external_inputs;
-        self.retained_outputs = cp.retained_outputs;
-        self.retained_ids = cp.retained_ids;
-        self.event_modes = cp.event_modes;
         self.phase_barriers = cp.phase_barriers;
         self.conflict_phase_barriers = cp.conflict_phase_barriers;
         self.auto_priority = cp.auto_priority;
@@ -1313,7 +1335,10 @@ impl DagBuilder {
     }
 
     pub fn declare_external_resource(&mut self, resource: &str) {
-        self.external_inputs.insert(resource.to_string());
+        let key = resource.to_string();
+        if self.external_inputs.insert(key.clone()) && self.checkpoint_depth > 0 {
+            self.ext_inputs_undo.push(key);
+        }
     }
 
     pub fn add_dependency(&mut self, task: TaskId, dependency: TaskId) {
@@ -1329,14 +1354,21 @@ impl DagBuilder {
             self.invalid_dependency = Some((task, dependency));
             return;
         }
-        if !self.deps[task.index()].contains(&dependency) {
-            self.deps[task.index()].push(dependency);
+        let idx = task.index();
+        if !self.deps[idx].contains(&dependency) {
+            let prev = self.deps[idx].len();
+            self.record_vec_undo(0, idx, prev);
+            self.deps[idx].push(dependency);
         }
-        let req = (dependency, output.to_string());
-        if self.dep_outputs[task.index()].contains(&req) {
+        if self.dep_outputs[idx]
+            .iter()
+            .any(|(d, o)| *d == dependency && o == output)
+        {
             self.duplicate = Some((task, dependency));
         } else {
-            self.dep_outputs[task.index()].push(req);
+            let prev = self.dep_outputs[idx].len();
+            self.record_vec_undo(1, idx, prev);
+            self.dep_outputs[idx].push((dependency, output.to_string()));
         }
     }
 
@@ -1345,7 +1377,10 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        self.retained_outputs.insert((task, output.to_string()));
+        let key = (task, output.to_string());
+        if self.retained_outputs.insert(key.clone()) && self.checkpoint_depth > 0 {
+            self.retained_outputs_undo.push(key);
+        }
     }
 
     pub fn retain_default_output(&mut self, task: TaskId) {
@@ -1354,7 +1389,9 @@ impl DagBuilder {
 
     pub fn retain_id_output(&mut self, handle: OutputHandle) {
         self.retained_id_handles.push(handle);
-        self.retained_ids.insert(handle.id());
+        if self.retained_ids.insert(handle.id()) && self.checkpoint_depth > 0 {
+            self.retained_ids_undo.push(handle.id());
+        }
     }
 
     pub fn tag_task(&mut self, task: TaskId, tags: &[&str]) {
@@ -1362,12 +1399,12 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
+        let idx = task.index();
         for tag in tags {
-            if !self.task_tags[task.index()]
-                .iter()
-                .any(|existing| existing == tag)
-            {
-                self.task_tags[task.index()].push(tag.to_string());
+            if !self.task_tags[idx].iter().any(|existing| existing == tag) {
+                let prev = self.task_tags[idx].len();
+                self.record_vec_undo(6, idx, prev);
+                self.task_tags[idx].push(tag.to_string());
             }
         }
     }
@@ -1388,11 +1425,14 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        if !self.after_task_tags[task.index()]
+        let idx = task.index();
+        if !self.after_task_tags[idx]
             .iter()
             .any(|existing| existing == tag)
         {
-            self.after_task_tags[task.index()].push(tag.to_string());
+            let prev = self.after_task_tags[idx].len();
+            self.record_vec_undo(7, idx, prev);
+            self.after_task_tags[idx].push(tag.to_string());
         }
     }
 
@@ -1401,11 +1441,14 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        if !self.join_output_tags[task.index()]
+        let idx = task.index();
+        if !self.join_output_tags[idx]
             .iter()
             .any(|existing| existing == tag)
         {
-            self.join_output_tags[task.index()].push(tag.to_string());
+            let prev = self.join_output_tags[idx].len();
+            self.record_vec_undo(8, idx, prev);
+            self.join_output_tags[idx].push(tag.to_string());
         }
     }
 
@@ -1456,9 +1499,12 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
+        let idx = task.index();
         let scope = WriteScope::new(scope);
-        if !self.writes[task.index()].contains(&scope) {
-            self.writes[task.index()].push(scope);
+        if !self.writes[idx].contains(&scope) {
+            let prev = self.writes[idx].len();
+            self.record_vec_undo(2, idx, prev);
+            self.writes[idx].push(scope);
         }
     }
 
@@ -1471,11 +1517,11 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
-        if !self.reads[task.index()]
-            .iter()
-            .any(|existing| existing == scope)
-        {
-            self.reads[task.index()].push(scope.to_string());
+        let idx = task.index();
+        if !self.reads[idx].iter().any(|existing| existing == scope) {
+            let prev = self.reads[idx].len();
+            self.record_vec_undo(3, idx, prev);
+            self.reads[idx].push(scope.to_string());
         }
     }
 
@@ -1488,9 +1534,12 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
+        let idx = task.index();
         let range = RangedScope::new(scope, start, end);
-        if !self.range_writes[task.index()].contains(&range) {
-            self.range_writes[task.index()].push(range);
+        if !self.range_writes[idx].contains(&range) {
+            let prev = self.range_writes[idx].len();
+            self.record_vec_undo(4, idx, prev);
+            self.range_writes[idx].push(range);
         }
     }
 
@@ -1499,9 +1548,12 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
+        let idx = task.index();
         let range = RangedScope::new(scope, start, end);
-        if !self.range_reads[task.index()].contains(&range) {
-            self.range_reads[task.index()].push(range);
+        if !self.range_reads[idx].contains(&range) {
+            let prev = self.range_reads[idx].len();
+            self.record_vec_undo(5, idx, prev);
+            self.range_reads[idx].push(range);
         }
     }
 
@@ -1520,16 +1572,23 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
+        let idx = task.index();
         let emit = EventEmit {
             event: event.to_string(),
             key: key.to_string(),
         };
-        if !self.event_emits[task.index()].contains(&emit) {
-            self.event_emits[task.index()].push(emit);
+        if !self.event_emits[idx].contains(&emit) {
+            let prev = self.event_emits[idx].len();
+            self.record_vec_undo(9, idx, prev);
+            self.event_emits[idx].push(emit);
         }
-        self.event_modes
-            .entry(event.to_string())
-            .or_insert(EventMode::AllProducers);
+        if !self.event_modes.contains_key(event) {
+            let event_key = event.to_string();
+            if self.checkpoint_depth > 0 {
+                self.event_modes_undo.push(event_key.clone());
+            }
+            self.event_modes.insert(event_key, EventMode::AllProducers);
+        }
     }
 
     pub fn emit_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
@@ -1541,16 +1600,23 @@ impl DagBuilder {
             self.invalid_task = Some(task);
             return;
         }
+        let idx = task.index();
         let join = EventJoin {
             event: event.to_string(),
             key: key.to_string(),
         };
-        if !self.event_joins[task.index()].contains(&join) {
-            self.event_joins[task.index()].push(join);
+        if !self.event_joins[idx].contains(&join) {
+            let prev = self.event_joins[idx].len();
+            self.record_vec_undo(10, idx, prev);
+            self.event_joins[idx].push(join);
         }
-        self.event_modes
-            .entry(event.to_string())
-            .or_insert(EventMode::AllProducers);
+        if !self.event_modes.contains_key(event) {
+            let event_key = event.to_string();
+            if self.checkpoint_depth > 0 {
+                self.event_modes_undo.push(event_key.clone());
+            }
+            self.event_modes.insert(event_key, EventMode::AllProducers);
+        }
     }
 
     pub fn join_topic<T>(&mut self, task: TaskId, topic: EventTopic<T>) {
