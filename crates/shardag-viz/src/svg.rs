@@ -141,7 +141,13 @@ impl SvgOptions {
             .timings
             .iter()
             .map(|timing| timing.worker)
-            .chain(report.worker_spans.iter().map(|span| span.worker))
+            .chain(
+                report
+                    .worker_spans
+                    .iter()
+                    .filter(|span| span.end > span.start)
+                    .map(|span| span.worker),
+            )
             .max()
             .map(|w| w.saturating_add(1))
             .unwrap_or(1);
@@ -202,7 +208,13 @@ pub fn render_run_svg(
         .timings
         .iter()
         .map(|timing| timing.worker)
-        .chain(report.worker_spans.iter().map(|span| span.worker))
+        .chain(
+            report
+                .worker_spans
+                .iter()
+                .filter(|span| span.end > span.start)
+                .map(|span| span.worker),
+        )
         .max()
         .map(|w| w.saturating_add(1))
         .unwrap_or(1);

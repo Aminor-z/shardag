@@ -645,9 +645,6 @@ impl DagTimeline {
             let mut cursor = Duration::ZERO;
             let mut last_phase: Option<WorkerPhase> = None;
             for span in &spans[group_start..group_end] {
-                if span.end <= span.start {
-                    continue;
-                }
                 let gap = span.start.saturating_sub(cursor);
                 if gap > TRACE_GAP_EPSILON {
                     let phase = match last_phase {

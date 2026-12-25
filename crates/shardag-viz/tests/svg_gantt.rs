@@ -977,4 +977,12 @@ fn audit6_unnamed_critical_arrows_trailing_segments_inverted_empty_and_external_
     let inv_ws_svg = render_timeline_svg(&inv_ws_tl, &SvgOptions::new());
     assert!(inv_ws_svg.contains("no spans recorded"));
     assert!(inv_ws_svg.contains("1 DAG workers"));
+    report.worker_spans.push(WorkerSpan {
+        worker: 5,
+        phase: WorkerPhase::Task,
+        start: Duration::from_millis(8),
+        end: Duration::from_millis(2),
+    });
+    let inv_from_run_svg = render_run_svg(&report, &compiled, Vec::new(), None).expect("svg");
+    assert!(inv_from_run_svg.contains("1 DAG workers"));
 }

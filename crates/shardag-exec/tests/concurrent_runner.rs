@@ -917,8 +917,8 @@ fn audit5_concurrent_attach_compute_executor_preserves_active_preempt() {
     t1.join().unwrap();
     t2.join().unwrap();
 
-    // Hold an active dispatch on `exec_active` while swapping from idle `exec_c`
-    // and verify the running DAG task observes `preempt_requested() == true`.
+    // Hold an active dispatch on `exec_active` while swapping from the idle executor
+    // (`exec_b` or `exec_c`) and verify the running DAG task observes `preempt_requested() == true`.
     let active_started = Arc::new(Gate::new());
     let active_release = Arc::new(Gate::new());
     let exec_active = Arc::new(ComputeExecutor::try_new_external(2).unwrap());
