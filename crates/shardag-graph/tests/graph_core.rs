@@ -1133,3 +1133,18 @@ fn audit3a_ranged_read_vs_plain_write_and_sparse_spill_and_module_rollback() {
     assert!(dag.task_tags()[root.index()].is_empty());
     assert_eq!(dag.priorities()[root.index()], 0);
 }
+
+#[test]
+fn audit4_module_rollback_clears_duplicate_error_state() {
+    let mut reg = DagRegistry::new("");
+    let a = reg.register("a", |_| Ok(output(1u32))).unwrap();
+    let mut mods = DagModules::new();
+    let err = mods.define::<RegistryError, _>(&mut reg, "dup_fail", |m| {
+        let _b = m.register_with_deps("b", &[a, a], |_| Ok(output(2u32)))?;
+        Err(RegistryError::InvalidGraph("rollback".to_string()))
+    });
+    assert!(err.is_err());
+    assert_eq!(reg.task_count(), 1);
+    reg.build()
+        .expect("rollback must clear recorded duplicate dep");
+}

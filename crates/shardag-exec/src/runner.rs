@@ -1315,7 +1315,9 @@ fn take_external(rt: &mut Runtime, request_id: u64, generation: u32) -> Option<I
     let entry = rt.in_flight_external[idx].take()?;
     rt.free_external.push(slot);
     rt.awaiting_external = rt.awaiting_external.saturating_sub(1);
-    if rt.external_deadlines.len() > rt.awaiting_external.saturating_mul(2).max(64) {
+    if rt.awaiting_external == 0 {
+        rt.external_deadlines.clear();
+    } else if rt.external_deadlines.len() > rt.awaiting_external.saturating_mul(2).max(64) {
         let mut old = std::mem::take(&mut rt.external_deadlines);
         let mut live = BinaryHeap::with_capacity(rt.awaiting_external);
         for item in old.drain() {
@@ -1575,6 +1577,7 @@ impl DagRunner {
             wake_hook_id,
             preempt_id,
         };
+        let executor_sync = Arc::clone(&executor);
         let (old_attachment, old_executor) = {
             let mut attachment = lock(&self.compute_attachment);
             let old_exec = self
@@ -1586,17 +1589,22 @@ impl DagRunner {
             self.shared.has_compute.store(true, Ordering::Release);
             let old_att = attachment.replace(new_attachment);
             // Bump after hooks and preempt target are registered so workers reload
-            // only once the executor attachment is fully published.
-            self.shared.compute_gen.0.fetch_add(1, Ordering::Release);
+            // only once the executor attachment is fully published. SeqCst pairs
+            // with `pool_worker` reading `compute_gen` (SeqCst) after incrementing
+            // `pool_waiters` (SeqCst).
+            self.shared.compute_gen.0.fetch_add(1, Ordering::SeqCst);
             (old_att, old_exec)
         };
-        drop(old_attachment);
-        drop(old_executor);
         if self.shared.pool_waiters.0.load(Ordering::SeqCst) > 0 {
             let index = lock(&self.shared.index);
             drop(index);
             self.shared.cv.notify_all();
         }
+        drop(old_attachment);
+        drop(old_executor);
+        // Re-sync after detaching a prior executor so a different old executor
+        // unregistering the shared `preempt` flag cannot clear an active flag.
+        executor_sync.sync_preempt_target(preempt_id);
     }
 
     /// Attach an [`ExternalRouter`] handling heterogeneous external DAG nodes.
@@ -1992,6 +2000,9 @@ impl DagRunner {
             .admission
             .can_admit_claim(&claim, index.is_draining(), index.shutdown)
         {
+            if require_workers && self.live_workers() == 0 {
+                return Err(RunError::WorkerDied { live: 0 });
+            }
             let (slot, job_id) = index.alloc_slot(claim);
             return Ok(SlotReservation { slot, job_id });
         }
@@ -2386,6 +2397,9 @@ impl DagRunner {
 
     /// Temporarily seal admission and new worker leases until all currently
     /// held worker/callback leases drain, or `timeout` elapses.
+    ///
+    /// External completion callback leases are intentionally allowed during
+    /// drain so in-flight completions are never dropped.
     pub fn drain_workers(&self, timeout: Duration) -> Result<(), RunError> {
         {
             let mut index = lock(&self.shared.index);
@@ -2762,37 +2776,6 @@ fn run_job_serial<const PROFILED: bool>(job: &Job) {
         if rt.state[id.index()] != TaskState::Pending {
             continue;
         }
-        if let Some(failed_dep) = job.plan.deps()[id.index()]
-            .iter()
-            .copied()
-            .find(|dep| rt.state[dep.index()] != TaskState::Done)
-        {
-            rt.state[id.index()] = TaskState::Skipped;
-            let reason = if rt.state[failed_dep.index()] == TaskState::Failed {
-                SkipReason::Failed { task: failed_dep }
-            } else {
-                SkipReason::Pruned { task: failed_dep }
-            };
-            rt.skipped.push(SkippedTask { id, reason });
-            release_defaults.clear();
-            release_named.clear();
-            collect_consumed_releases_append(
-                &job.plan,
-                &mut rt,
-                id,
-                &mut release_defaults,
-                &mut release_named,
-            );
-            drop_released_outputs(
-                &job.outputs,
-                &job.released_outputs_dropped,
-                &release_defaults,
-                &release_named,
-                &mut garbage,
-            );
-            continue;
-        }
-
         if has_skip && try_skip_serial(job, &mut rt, id, &mut release_defaults, &mut release_named)
         {
             drop_released_outputs(
@@ -3582,7 +3565,6 @@ fn acquire_job_lease<'a>(
     shared: &'a PoolShared,
     slot_idx: usize,
     job_id: u64,
-    allow_sealed: bool,
 ) -> Option<LeasedJob<'a>> {
     let mut index = lock(&shared.index);
     let job = {
@@ -3590,7 +3572,7 @@ fn acquire_job_lease<'a>(
             Some(SlotEntry::Active(slot)) if slot.job_id == job_id => slot,
             _ => return None,
         };
-        if slot.retiring || (!allow_sealed && slot.sealed) {
+        if slot.retiring || slot.sealed {
             return None;
         }
         slot.active_leases += 1;
@@ -3857,15 +3839,18 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                         let wait_started = pool_trace_now::<PROFILED>(shared);
                         index.pool_waiters += 1;
                         shared.pool_waiters.0.fetch_add(1, Ordering::SeqCst);
-                        // SeqCst Dekker re-check paired with `lane.closed.store(false, SeqCst)`.
+                        // SeqCst Dekker re-check paired with `lane.closed.store(false, SeqCst)`
+                        // and `compute_gen.fetch_add(1, SeqCst)` in `attach_compute_executor`.
                         if !index.is_draining()
-                            && compute.is_some_and(|compute| compute.has_available_work())
+                            && (shared.compute_gen.0.load(Ordering::SeqCst) != cached_compute_gen
+                                || compute.is_some_and(|compute| compute.has_available_work()))
                         {
                             index.pool_waiters = index.pool_waiters.saturating_sub(1);
                             shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
                             drop(index);
                             continue;
                         }
+                        busy_spins = 0;
                         let (guard, _) = shared
                             .cv
                             .wait_timeout(index, dl - now)
@@ -3893,15 +3878,18 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                     let wait_started = pool_trace_now::<PROFILED>(shared);
                     index.pool_waiters += 1;
                     shared.pool_waiters.0.fetch_add(1, Ordering::SeqCst);
-                    // SeqCst Dekker re-check paired with `lane.closed.store(false, SeqCst)`.
+                    // SeqCst Dekker re-check paired with `lane.closed.store(false, SeqCst)`
+                    // and `compute_gen.fetch_add(1, SeqCst)` in `attach_compute_executor`.
                     if !index.is_draining()
-                        && compute.is_some_and(|compute| compute.has_available_work())
+                        && (shared.compute_gen.0.load(Ordering::SeqCst) != cached_compute_gen
+                            || compute.is_some_and(|compute| compute.has_available_work()))
                     {
                         index.pool_waiters = index.pool_waiters.saturating_sub(1);
                         shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
                         drop(index);
                         continue;
                     }
+                    busy_spins = 0;
                     let mut guard = shared.cv.wait(index).unwrap_or_else(recover_poisoned);
                     guard.pool_waiters = guard.pool_waiters.saturating_sub(1);
                     shared.pool_waiters.0.fetch_sub(1, Ordering::Release);
@@ -4541,7 +4529,7 @@ fn complete_external_request<const PROFILED: bool>(
     job_id: u64,
     result: ExternalResult,
 ) -> bool {
-    let Some(leased) = acquire_job_lease(shared, slot_idx, job_id, false) else {
+    let Some(leased) = acquire_job_lease(shared, slot_idx, job_id) else {
         drop(result.outcome);
         return false;
     };
@@ -4985,16 +4973,15 @@ fn submit_external_task<const PROFILED: bool>(
         deadline,
     };
 
+    let mut panicked = false;
     let submit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         router.submit(submission, sink)
     }))
     .unwrap_or_else(|_| {
+        panicked = true;
         Err(TaskError::new("external backend submit panicked")
             .with_code("external_submit_panicked"))
     });
-    let panicked = submit_res
-        .as_ref()
-        .is_err_and(|e| e.code() == Some("external_submit_panicked"));
     match submit_res {
         Ok(()) => {
             let send_late_cancel = {
@@ -5092,7 +5079,11 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             && compute.has_active_dispatch()
             && !job.cancel.load(Ordering::Acquire)
         {
-            let phase_started = trace_now::<PROFILED>(job);
+            let phase_started = if busy_spins == 0 {
+                trace_now::<PROFILED>(job)
+            } else {
+                None
+            };
             let status = compute.try_help_one_status(worker);
             match status {
                 HelpOutcome::Helped => {
@@ -5101,10 +5092,14 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                     continue;
                 }
                 HelpOutcome::Busy => {
+                    if busy_spins == 0 {
+                        flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
+                    }
                     busy_spins = busy_spins.wrapping_add(1);
-                    flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
-                    std::hint::spin_loop();
-                    continue 'work;
+                    if (busy_spins & 15) != 0 {
+                        std::hint::spin_loop();
+                        continue 'work;
+                    }
                 }
                 HelpOutcome::Idle => {
                     busy_spins = 0;

@@ -1491,10 +1491,15 @@ pub fn validate_and_record_outputs_ref(
         }
     });
     let slots_cap = by_id.len() + named.as_ref().map_or(0, BTreeMap::len);
-    let mut store_slots: Vec<(OutputSlot, TaskOutput)> = Vec::with_capacity(slots_cap);
+    let mut store_slots: Vec<(OutputSlot, TaskOutput)> = Vec::new();
     for (output_id, value) in by_id {
         match layout.slot_for_id(output_id) {
-            Some(slot) if keep_slot(slot) => store_slots.push((slot, value)),
+            Some(slot) if keep_slot(slot) => {
+                if store_slots.is_empty() && slots_cap > 1 {
+                    store_slots.reserve(slots_cap);
+                }
+                store_slots.push((slot, value));
+            }
             _ => {
                 released += 1;
                 drop(value);
@@ -1504,7 +1509,12 @@ pub fn validate_and_record_outputs_ref(
     if let Some(named) = named {
         for (name, value) in named {
             match layout.slot(task, &name) {
-                Some(slot) if keep_slot(slot) => store_slots.push((slot, value)),
+                Some(slot) if keep_slot(slot) => {
+                    if store_slots.is_empty() && slots_cap > 1 {
+                        store_slots.reserve(slots_cap);
+                    }
+                    store_slots.push((slot, value));
+                }
                 _ => {
                     released += 1;
                     drop(value);
@@ -1760,14 +1770,11 @@ impl TaskContext {
             .map_err(|_| TaskError::new(format!("{} type mismatch", label())))
     }
 
-    fn try_take_slot<T: Any + Send + Sync>(
+    fn try_take_slot_checked<T: Any + Send + Sync>(
         &self,
         slot: OutputSlot,
         label: impl Fn() -> String,
     ) -> Result<Option<T>, TaskError> {
-        if !self.shared.liveness.is_sole_consumer(slot, self.task) {
-            return Ok(None);
-        }
         let mut guard = self
             .shared
             .outputs
@@ -1799,6 +1806,17 @@ impl TaskContext {
         }
     }
 
+    fn try_take_slot<T: Any + Send + Sync>(
+        &self,
+        slot: OutputSlot,
+        label: impl Fn() -> String,
+    ) -> Result<Option<T>, TaskError> {
+        if !self.shared.liveness.is_sole_consumer(slot, self.task) {
+            return Ok(None);
+        }
+        self.try_take_slot_checked(slot, label)
+    }
+
     fn take_slot<T: Any + Send + Sync>(
         &self,
         slot: OutputSlot,
@@ -1812,7 +1830,7 @@ impl TaskContext {
             ))
             .with_code("output_shared"));
         }
-        match self.try_take_slot::<T>(slot, &label)? {
+        match self.try_take_slot_checked::<T>(slot, &label)? {
             Some(value) => Ok(value),
             None => Err(TaskError::new(format!(
                 "{} still has other readers, cannot take ownership",

@@ -432,7 +432,9 @@ impl<T> ShardColumns<T> {
         let last_shard = shard_count - 1;
         let iter = entries.into_iter();
         let cap = iter.size_hint().0.min(1 << 20);
-        let mut counts = vec![0u32; shard_count_usize];
+        // Reuse a single `offsets` table to count entries in slots `1..=shard_count`
+        // before prefix-summing in place (avoids allocating a second `counts` array).
+        let mut offsets = vec![0u32; offsets_len];
         let mut ordinals = Vec::with_capacity(cap);
         let mut values = Vec::with_capacity(cap);
         enum Spill<T> {
@@ -451,7 +453,7 @@ impl<T> ShardColumns<T> {
             } else {
                 slot / shard_len
             };
-            counts[index as usize] += 1;
+            offsets[index as usize + 1] += 1;
             total_items += 1;
             if let Some(ref mut spill) = spill_state {
                 match spill {
@@ -469,7 +471,7 @@ impl<T> ShardColumns<T> {
                 let mut val_drain = values.drain(..);
                 if use_flat {
                     let mut flat = Vec::with_capacity(total_items);
-                    for (shard_idx, &count) in counts.iter().enumerate() {
+                    for (shard_idx, &count) in offsets[1..].iter().enumerate() {
                         let already = if shard_idx == index as usize {
                             count - 1
                         } else {
@@ -490,7 +492,7 @@ impl<T> ShardColumns<T> {
                 } else {
                     let mut buckets: Vec<Vec<(u32, T)>> =
                         (0..shard_count_usize).map(|_| Vec::new()).collect();
-                    for (shard_idx, &count) in counts.iter().enumerate() {
+                    for (shard_idx, &count) in offsets[1..].iter().enumerate() {
                         let already = if shard_idx == index as usize {
                             count - 1
                         } else {
@@ -519,9 +521,8 @@ impl<T> ShardColumns<T> {
             }
         }
 
-        let mut offsets = vec![0u32; offsets_len];
-        for (i, &count) in counts.iter().enumerate() {
-            offsets[i + 1] = offsets[i] + count;
+        for i in 0..shard_count_usize {
+            offsets[i + 1] += offsets[i];
         }
         if let Some(spill) = spill_state {
             ordinals.reserve(total_items);

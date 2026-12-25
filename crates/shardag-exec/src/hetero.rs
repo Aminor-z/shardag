@@ -242,7 +242,7 @@ impl ExternalRouter {
     #[cold]
     pub fn cancel_class(&self, class: DeviceClass, request_id: u64) {
         if let Some(backend) = self.route_ref(class) {
-            backend.cancel(request_id);
+            let _ = catch_unwind(AssertUnwindSafe(|| backend.cancel(request_id)));
         }
     }
 
@@ -309,20 +309,28 @@ enum ReqStatus {
 }
 
 type DirectCancelFn = Box<dyn FnOnce() + Send>;
+type DroppedReqEntry = (
+    Option<(ExternalSubmission, CompletionSink)>,
+    Option<DirectCancelFn>,
+);
+type EvictedReq = (ExternalSubmission, CompletionSink, Option<DirectCancelFn>);
+
+struct ReqEntry {
+    status: ReqStatus,
+    /// Present while queued so cancellation and timeout eviction are O(1).
+    payload: Option<(ExternalSubmission, CompletionSink)>,
+    /// Optional cancellation callback for direct (`submit_fn`/`call_fn`) calls.
+    direct_cancel: Option<DirectCancelFn>,
+}
 
 struct ThreadedExternalState {
     next_seq: u64,
     queue: VecDeque<u64>,
-    /// Live queued payloads indexed by `seq` so cancellation is O(1).
-    queued_entries: HashMap<u64, (ExternalSubmission, CompletionSink)>,
     /// Keyed by monotonic internal `seq` so colliding caller `request_id`s
     /// never overwrite active entries or leak `queued_count`.
-    statuses: HashMap<u64, ReqStatus>,
+    entries: HashMap<u64, ReqEntry>,
     /// Maps live `request_id` to its internal `seq` for rejection & cancellation.
     live_ids: HashMap<u64, u64>,
-    /// Optional cancellation callbacks for direct (`submit_fn`/`call_fn`) calls.
-    /// Empty (zero allocation) when used solely by `DagRunner`.
-    direct_cancels: HashMap<u64, DirectCancelFn>,
     queued_count: usize,
     active_count: usize,
     queue_capacity: usize,
@@ -351,10 +359,8 @@ impl ThreadedExternalBackend {
             Mutex::new(ThreadedExternalState {
                 next_seq: 1,
                 queue: VecDeque::with_capacity(queue_capacity.min(1024)),
-                queued_entries: HashMap::new(),
-                statuses: HashMap::new(),
+                entries: HashMap::new(),
                 live_ids: HashMap::new(),
-                direct_cancels: HashMap::new(),
                 queued_count: 0,
                 active_count: 0,
                 queue_capacity,
@@ -584,15 +590,32 @@ impl ThreadedExternalBackend {
         sink: CompletionSink,
         direct_cancel: Option<DirectCancelFn>,
     ) -> Result<(), TaskError> {
-        let mut stale_tombstones = Vec::new();
+        let now = req.deadline.map(|_| Instant::now());
+        if let (Some(deadline), Some(now)) = (req.deadline, now)
+            && now >= deadline
         {
+            return Err(err_external_timeout());
+        }
+        let mut stale_tombstones = Vec::new();
+        let mut evicted = Vec::new();
+        let evicted_at = {
             let mut guard = lock(&self.state.0);
             if guard.shutdown {
                 return Err(err_external_shutdown());
             }
-            if guard.queued_count >= guard.queue_capacity {
-                return Err(err_external_queue_full());
-            }
+            let evicted_at = if guard.queued_count >= guard.queue_capacity {
+                let ts = now.unwrap_or_else(Instant::now);
+                evict_expired_queued(&mut guard, ts, &mut stale_tombstones, &mut evicted);
+                if guard.queued_count >= guard.queue_capacity {
+                    drop(guard);
+                    complete_evicted_timeouts(evicted, ts);
+                    drop(stale_tombstones);
+                    return Err(err_external_queue_full());
+                }
+                Some(ts)
+            } else {
+                None
+            };
             // Compact cancelled tombstones only when physical storage exceeds
             // capacity plus headroom, avoiding O(queue_capacity) scans per submit.
             let tombstones = guard.queue.len().saturating_sub(guard.queued_count);
@@ -605,6 +628,11 @@ impl ThreadedExternalBackend {
             let seq = guard.next_seq;
             match guard.live_ids.entry(id) {
                 std::collections::hash_map::Entry::Occupied(_) => {
+                    drop(guard);
+                    if let Some(ts) = evicted_at {
+                        complete_evicted_timeouts(evicted, ts);
+                    }
+                    drop(stale_tombstones);
                     return Err(TaskError::new(format!(
                         "external request id {id} is already live"
                     ))
@@ -615,13 +643,20 @@ impl ThreadedExternalBackend {
                 }
             }
             guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
-            guard.statuses.insert(seq, ReqStatus::Queued);
-            if let Some(cancel_fn) = direct_cancel {
-                guard.direct_cancels.insert(seq, cancel_fn);
-            }
             guard.queued_count += 1;
-            guard.queued_entries.insert(seq, (req, sink));
+            guard.entries.insert(
+                seq,
+                ReqEntry {
+                    status: ReqStatus::Queued,
+                    payload: Some((req, sink)),
+                    direct_cancel,
+                },
+            );
             guard.queue.push_back(seq);
+            evicted_at
+        };
+        if let Some(ts) = evicted_at {
+            complete_evicted_timeouts(evicted, ts);
         }
         drop(stale_tombstones);
         self.state.1.notify_one();
@@ -745,21 +780,27 @@ fn cancel_threaded_request(state: &(Mutex<ThreadedExternalState>, Condvar), requ
         let Some(seq) = guard.live_ids.remove(&request_id) else {
             return;
         };
-        let cancel_cb = guard.direct_cancels.remove(&seq);
-        if let Some(status) = guard.statuses.get_mut(&seq) {
-            match *status {
+        if let Some(entry) = guard.entries.get_mut(&seq) {
+            let cancel_cb = entry.direct_cancel.take();
+            let was_queued = match entry.status {
                 ReqStatus::Queued => {
-                    *status = ReqStatus::Cancelled;
-                    guard.queued_count -= 1;
-                    dropped_entry = guard.queued_entries.remove(&seq);
+                    entry.status = ReqStatus::Cancelled;
+                    dropped_entry = entry.payload.take();
+                    true
                 }
                 ReqStatus::Active => {
-                    *status = ReqStatus::Cancelled;
+                    entry.status = ReqStatus::Cancelled;
+                    false
                 }
-                ReqStatus::Cancelled => {}
+                ReqStatus::Cancelled => false,
+            };
+            if was_queued {
+                guard.queued_count -= 1;
             }
+            cancel_cb
+        } else {
+            None
         }
-        cancel_cb
     };
     if let Some(cb) = cancel_cb {
         cb();
@@ -778,28 +819,28 @@ where
                 let mut guard = lock(&state.0);
                 loop {
                     if let Some(seq) = guard.queue.pop_front() {
-                        let entry = guard.queued_entries.remove(&seq);
-                        match guard.statuses.get(&seq).copied() {
-                            Some(ReqStatus::Queued) => {
-                                if let Some((req, sink)) = entry {
+                        match guard.entries.get_mut(&seq) {
+                            Some(entry) if entry.status == ReqStatus::Queued => {
+                                if let Some((req, sink)) = entry.payload.take() {
+                                    entry.status = ReqStatus::Active;
                                     guard.queued_count -= 1;
                                     guard.active_count += 1;
-                                    guard.statuses.insert(seq, ReqStatus::Active);
                                     break Some((seq, req, sink));
                                 }
-                                guard.statuses.remove(&seq);
-                                continue;
-                            }
-                            Some(ReqStatus::Cancelled) | None => {
-                                guard.statuses.remove(&seq);
-                                if let Some(entry) = entry {
-                                    dropped.push(entry);
+                                if let Some(removed) = guard.entries.remove(&seq) {
+                                    dropped.push((removed.payload, removed.direct_cancel));
                                 }
                                 continue;
                             }
-                            Some(ReqStatus::Active) => {
-                                if let Some(entry) = entry {
-                                    dropped.push(entry);
+                            Some(entry) if entry.status == ReqStatus::Active => {
+                                if let Some(payload) = entry.payload.take() {
+                                    dropped.push((Some(payload), None));
+                                }
+                                continue;
+                            }
+                            Some(_) | None => {
+                                if let Some(removed) = guard.entries.remove(&seq) {
+                                    dropped.push((removed.payload, removed.direct_cancel));
                                 }
                                 continue;
                             }
@@ -838,9 +879,10 @@ where
             if guard.live_ids.get(&req.request_id).copied() == Some(seq) {
                 guard.live_ids.remove(&req.request_id);
             }
-            let cancel_cb = guard.direct_cancels.remove(&seq);
-            let cancelled = matches!(guard.statuses.remove(&seq), Some(ReqStatus::Cancelled));
-            (cancelled, cancel_cb)
+            match guard.entries.remove(&seq) {
+                Some(entry) => (entry.status == ReqStatus::Cancelled, entry.direct_cancel),
+                None => (false, None),
+            }
         };
 
         if !was_cancelled {
@@ -945,8 +987,11 @@ impl ManualExternalBackend {
     /// Drain currently pending submissions (without forgetting sinks, so
     /// [`Self::complete_raw`] can still inject completions).
     pub fn take_pending(&self) -> Vec<ExternalSubmission> {
-        let mut guard = lock(&self.state);
-        guard.pending.drain(..).map(|(req, _)| req).collect()
+        let drained: Vec<_> = {
+            let mut guard = lock(&self.state);
+            guard.pending.drain(..).collect()
+        };
+        drained.into_iter().map(|(req, _)| req).collect()
     }
 
     /// Complete a pending request by `request_id` using its recorded `generation`.
@@ -1050,15 +1095,16 @@ impl ExternalBackend for ManualExternalBackend {
 
     #[cold]
     fn cancel(&self, request_id: u64) {
-        let mut guard = lock(&self.state);
-        guard.cancelled.push(request_id);
-        if let Some(pos) = guard
-            .pending
-            .iter()
-            .position(|(req, _)| req.request_id == request_id)
-        {
-            guard.pending.remove(pos);
-        }
+        let removed = {
+            let mut guard = lock(&self.state);
+            guard.cancelled.push(request_id);
+            guard
+                .pending
+                .iter()
+                .position(|(req, _)| req.request_id == request_id)
+                .and_then(|pos| guard.pending.remove(pos))
+        };
+        drop(removed);
         self.cv.notify_all();
     }
 
@@ -1376,11 +1422,20 @@ where
 impl<Req, Resp> ThreadedPipelinedBackend<Req, Resp> {
     #[cold]
     fn shutdown_inner(&self) {
-        {
+        let drained = {
             let mut guard = lock(&self.state.0);
             guard.shutdown = true;
-        }
+            let drained: Vec<_> = guard.requests.drain(..).collect();
+            for req in &drained {
+                guard.completions.push_back(PipelinedCompletion {
+                    id: req.id,
+                    result: Err("pipelined backend shut down".to_string()),
+                });
+            }
+            drained
+        };
         self.state.1.notify_all();
+        drop(drained);
         // Hold `handles` mutex across join so concurrent callers wait until
         // every worker thread has actually exited.
         let mut handles = lock(&self.handles);
@@ -1423,21 +1478,85 @@ fn err_external_queue_full() -> TaskError {
 
 #[cold]
 #[inline(never)]
-fn compact_cancelled_tombstones(
+fn err_external_timeout() -> TaskError {
+    TaskError::new("external task timed out").with_code("external_timeout")
+}
+
+#[cold]
+#[inline(never)]
+fn evict_expired_queued(
     state: &mut ThreadedExternalState,
-    dropped: &mut Vec<(ExternalSubmission, CompletionSink)>,
+    now: Instant,
+    dropped: &mut Vec<DroppedReqEntry>,
+    evicted: &mut Vec<EvictedReq>,
 ) {
     let mut kept = VecDeque::with_capacity(state.queued_count);
     while let Some(seq) = state.queue.pop_front() {
-        if matches!(state.statuses.get(&seq), Some(ReqStatus::Queued))
-            && state.queued_entries.contains_key(&seq)
-        {
-            kept.push_back(seq);
-        } else {
-            state.statuses.remove(&seq);
-            if let Some(entry) = state.queued_entries.remove(&seq) {
-                dropped.push(entry);
+        let action = match state.entries.get(&seq) {
+            Some(entry) if entry.status == ReqStatus::Queued => match entry.payload.as_ref() {
+                Some((req, _)) if req.deadline.is_some_and(|dl| dl <= now) => 1u8,
+                Some(_) => 0u8,
+                None => 2u8,
+            },
+            Some(_) | None => 2u8,
+        };
+        match action {
+            0 => kept.push_back(seq),
+            1 => {
+                if let Some(removed) = state.entries.remove(&seq) {
+                    state.queued_count -= 1;
+                    if let Some((req, sink)) = removed.payload {
+                        if state.live_ids.get(&req.request_id).copied() == Some(seq) {
+                            state.live_ids.remove(&req.request_id);
+                        }
+                        evicted.push((req, sink, removed.direct_cancel));
+                    } else {
+                        dropped.push((None, removed.direct_cancel));
+                    }
+                }
             }
+            _ => {
+                if let Some(removed) = state.entries.remove(&seq) {
+                    dropped.push((removed.payload, removed.direct_cancel));
+                }
+            }
+        }
+    }
+    state.queue = kept;
+}
+
+#[cold]
+#[inline(never)]
+fn complete_evicted_timeouts(evicted: Vec<EvictedReq>, now: Instant) {
+    for (req, sink, _direct_cancel) in evicted {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            sink.complete(ExternalResult {
+                request_id: req.request_id,
+                generation: req.generation,
+                outcome: Err(err_external_timeout()),
+                started_at: None,
+                completed_at: now,
+            });
+        }));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn compact_cancelled_tombstones(
+    state: &mut ThreadedExternalState,
+    dropped: &mut Vec<DroppedReqEntry>,
+) {
+    let mut kept = VecDeque::with_capacity(state.queued_count);
+    while let Some(seq) = state.queue.pop_front() {
+        let keep = matches!(
+            state.entries.get(&seq),
+            Some(entry) if entry.status == ReqStatus::Queued && entry.payload.is_some()
+        );
+        if keep {
+            kept.push_back(seq);
+        } else if let Some(removed) = state.entries.remove(&seq) {
+            dropped.push((removed.payload, removed.direct_cancel));
         }
     }
     state.queue = kept;

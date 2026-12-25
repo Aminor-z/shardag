@@ -158,7 +158,8 @@ where
 
     /// Execute one run with [`GraphEnv`] and explicit [`crate::runner::RunOptions`].
     ///
-    /// Note: `options.env` is replaced with `Arc::new(GraphEnv { input, env })`.
+    /// Note: `options.env` is replaced with `Arc::new(GraphEnv { input, env })`;
+    /// `options.collect_timings` is respected as passed.
     #[inline]
     pub fn run_with_env_options(
         &self,

@@ -196,6 +196,26 @@ pub fn render_run_svg(
     compute_spans: Vec<ComputeSpan>,
     title: Option<&str>,
 ) -> Option<String> {
+    let workers = report
+        .timings
+        .iter()
+        .map(|timing| timing.worker)
+        .chain(report.worker_spans.iter().map(|span| span.worker))
+        .max()
+        .map(|w| w.saturating_add(1))
+        .unwrap_or(1);
+    render_run_svg_with_workers(report, dag, workers, compute_spans, title)
+}
+
+/// Like [`render_run_svg`], using an explicit worker pool size so idle workers
+/// are included in utilization metrics.
+pub fn render_run_svg_with_workers(
+    report: &RunReport,
+    dag: &CompiledDag,
+    workers: usize,
+    compute_spans: Vec<ComputeSpan>,
+    title: Option<&str>,
+) -> Option<String> {
     let timeline = DagTimeline::from_report_for_dag(report, dag)?;
     let job_id = report.job_id();
     let has_tagged = compute_spans.iter().any(|span| span.job_id.is_some());
@@ -209,7 +229,8 @@ pub fn render_run_svg(
             }
         })
         .collect();
-    let mut options = SvgOptions::from_run(dag, report).with_compute_spans(filtered_compute);
+    let mut options = SvgOptions::from_run_with_workers(dag, report, workers)
+        .with_compute_spans(filtered_compute);
     if let Some(title) = title {
         options = options.with_title(title);
     }
@@ -388,13 +409,21 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         .map(|w| w.saturating_add(1))
         .unwrap_or(1);
 
-    let compute_rows: Vec<Option<usize>> = if options.compute_spans.is_empty() {
+    let mut compute_spans_by_row: HashMap<Option<usize>, Vec<&ComputeSpan>> = HashMap::new();
+    for span in &options.compute_spans {
+        if span.end > span.start {
+            compute_spans_by_row
+                .entry(span.worker)
+                .or_default()
+                .push(span);
+        }
+    }
+    let compute_rows: Vec<Option<usize>> = if compute_spans_by_row.is_empty() {
         Vec::new()
     } else {
-        let mut rows: Vec<Option<usize>> = options
-            .compute_spans
-            .iter()
-            .map(|span| span.worker)
+        let mut rows: Vec<Option<usize>> = compute_spans_by_row
+            .keys()
+            .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -403,14 +432,6 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         }
         rows
     };
-
-    let mut compute_spans_by_row: HashMap<Option<usize>, Vec<&ComputeSpan>> = HashMap::new();
-    for span in &options.compute_spans {
-        compute_spans_by_row
-            .entry(span.worker)
-            .or_default()
-            .push(span);
-    }
 
     let mut compute_layouts: Vec<(Vec<usize>, usize, f64)> = Vec::with_capacity(compute_rows.len());
     for worker in &compute_rows {
@@ -431,15 +452,29 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         Vec<&'a ExternalSpan>,
         Vec<(Duration, Duration, Duration, Duration)>,
         Duration,
+        ExternalClassStats,
     );
     let mut external_by_class: BTreeMap<DeviceClass, ExternalClassBucket<'_>> = BTreeMap::new();
     let mut external_stats = ExternalTraceStats::default();
-    let mut ext_class_stats: BTreeMap<DeviceClass, ExternalClassStats> = BTreeMap::new();
     for span in &timeline.external_spans {
         let durs = external_span_durations(span);
-        let entry = external_by_class
-            .entry(span.class)
-            .or_insert_with(|| (Vec::new(), Vec::new(), Duration::ZERO));
+        let entry = external_by_class.entry(span.class).or_insert_with(|| {
+            (
+                Vec::new(),
+                Vec::new(),
+                Duration::ZERO,
+                ExternalClassStats {
+                    class: span.class,
+                    count: 0,
+                    succeeded: 0,
+                    failed: 0,
+                    queue_wait: Duration::ZERO,
+                    device_service: Duration::ZERO,
+                    wake_delay: Duration::ZERO,
+                    total: Duration::ZERO,
+                },
+            )
+        });
         entry.0.push(span);
         entry.1.push(durs);
         entry.2 = entry.2.max(durs.3);
@@ -451,18 +486,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         external_stats.total_wake_delay = external_stats.total_wake_delay.saturating_add(durs.2);
         external_stats.total_duration = external_stats.total_duration.saturating_add(durs.3);
 
-        let stat = ext_class_stats
-            .entry(span.class)
-            .or_insert(ExternalClassStats {
-                class: span.class,
-                count: 0,
-                succeeded: 0,
-                failed: 0,
-                queue_wait: Duration::ZERO,
-                device_service: Duration::ZERO,
-                wake_delay: Duration::ZERO,
-                total: Duration::ZERO,
-            });
+        let stat = &mut entry.3;
         stat.count += 1;
         if span.succeeded {
             stat.succeeded += 1;
@@ -474,14 +498,17 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         stat.wake_delay = stat.wake_delay.saturating_add(durs.2);
         stat.total = stat.total.saturating_add(durs.3);
     }
-    external_stats.by_class = ext_class_stats.into_values().collect();
+    external_stats.by_class = external_by_class
+        .values()
+        .map(|(_, _, _, stat)| stat.clone())
+        .collect();
     let external_classes: Vec<DeviceClass> = external_by_class.keys().copied().collect();
 
     let mut ext_layouts: Vec<(Vec<usize>, usize, f64)> = Vec::with_capacity(external_classes.len());
     for class in &external_classes {
         let spans = external_by_class
             .get(class)
-            .map(|(spans, _, _)| spans.as_slice())
+            .map(|(spans, _, _, _)| spans.as_slice())
             .unwrap_or(&[]);
         let (subrows, count) = assign_subrows(spans, |span| {
             let (submitted, _, _, woken) = normalize_external_span(span);
@@ -687,7 +714,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             };
             let max_total = external_by_class
                 .get(&stat.class)
-                .map(|(_, _, max)| *max)
+                .map(|(_, _, max, _)| *max)
                 .unwrap_or(Duration::ZERO);
             let pct_elapsed = format_pct(stat.total, max_elapsed);
             let prefix = device_class_label(stat.class);
@@ -962,12 +989,23 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     if let Some(stats) = &options.stats {
         let mut hints: Vec<String> = Vec::new();
         if !options.compute_spans.is_empty() {
-            let distinct_jobs = options
-                .compute_spans
-                .iter()
-                .filter_map(|s| s.job_id)
-                .collect::<BTreeSet<_>>();
-            if distinct_jobs.len() <= 1 {
+            let mut has_untagged = false;
+            let mut first_job: Option<u64> = None;
+            let mut mixed_jobs = false;
+            for span in &options.compute_spans {
+                match span.job_id {
+                    None => has_untagged = true,
+                    Some(id) => match first_job {
+                        None => first_job = Some(id),
+                        Some(prev) if prev != id => {
+                            mixed_jobs = true;
+                            break;
+                        }
+                        Some(_) => {}
+                    },
+                }
+            }
+            if !mixed_jobs && !(has_untagged && first_job.is_some()) {
                 let compute_summary = summarize_compute_trace(&options.compute_spans);
                 if let Some(top_imb) = compute_summary
                     .iter()
@@ -1490,7 +1528,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             write_xml_escaped(&mut svg, &class_label);
             svg.push_str("</text>\n");
 
-            let Some((spans, durations, _)) = external_by_class.get(&class) else {
+            let Some((spans, durations, _, _)) = external_by_class.get(&class) else {
                 continue;
             };
             for (span_idx, span) in spans.iter().enumerate() {
@@ -1606,8 +1644,8 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                     writeln!(
                         svg,
                         ") wake_delay&#10;completed={} woken={} delay={}</title></rect>",
-                        svg_time(span.completed_at),
-                        svg_time(span.woken_at),
+                        svg_time(norm_completed),
+                        svg_time(norm_woken),
                         svg_time(wake_delay),
                     )
                     .expect("string write");

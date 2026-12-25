@@ -705,6 +705,7 @@ pub(crate) struct BuilderCheckpoint {
     output_capacity_exceeded: bool,
     invalid_task: Option<TaskId>,
     invalid_dependency: Option<(TaskId, TaskId)>,
+    duplicate: Option<(TaskId, TaskId)>,
 }
 
 impl DagBuilder {
@@ -751,6 +752,7 @@ impl DagBuilder {
             output_capacity_exceeded: self.output_capacity_exceeded,
             invalid_task: self.invalid_task,
             invalid_dependency: self.invalid_dependency,
+            duplicate: self.duplicate,
         }
     }
 
@@ -813,6 +815,7 @@ impl DagBuilder {
         self.output_capacity_exceeded = cp.output_capacity_exceeded;
         self.invalid_task = cp.invalid_task;
         self.invalid_dependency = cp.invalid_dependency;
+        self.duplicate = cp.duplicate;
     }
 
     pub fn new() -> Self {
@@ -1648,6 +1651,19 @@ impl DagBuilder {
             }
             let task = TaskId::new(task_idx);
             let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
+            let existing_outputs = &dep_outputs[task_idx];
+            let mut seen_outputs: Option<HashSet<(TaskId, &str)>> =
+                if inputs.len() > 8 && existing_outputs.len() > 8 {
+                    Some(
+                        existing_outputs
+                            .iter()
+                            .map(|(p, r)| (*p, r.as_str()))
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+            let mut added_outputs: Vec<(TaskId, String)> = Vec::new();
             for resource in inputs {
                 match producers.get(resource.as_str()) {
                     Some(&producer) => {
@@ -1658,11 +1674,22 @@ impl DagBuilder {
                             dep_stamp[producer.index()] = mark;
                             deps[task_idx].push(producer);
                         }
-                        if !dep_outputs[task_idx]
-                            .iter()
-                            .any(|(p, r)| *p == producer && r == resource)
-                        {
-                            dep_outputs[task_idx].push((producer, resource.clone()));
+                        let already = match &seen_outputs {
+                            Some(set) => set.contains(&(producer, resource.as_str())),
+                            None => {
+                                existing_outputs
+                                    .iter()
+                                    .any(|(p, r)| *p == producer && r == resource)
+                                    || added_outputs
+                                        .iter()
+                                        .any(|(p, r)| *p == producer && r == resource)
+                            }
+                        };
+                        if !already {
+                            if let Some(set) = seen_outputs.as_mut() {
+                                set.insert((producer, resource.as_str()));
+                            }
+                            added_outputs.push((producer, resource.clone()));
                         }
                     }
                     None if external_inputs.contains(resource) => {}
@@ -1673,6 +1700,10 @@ impl DagBuilder {
                         });
                     }
                 }
+            }
+            drop(seen_outputs);
+            if !added_outputs.is_empty() {
+                dep_outputs[task_idx].extend(added_outputs);
             }
         }
 

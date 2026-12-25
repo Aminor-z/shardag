@@ -139,6 +139,10 @@ impl ModuleRegistry<'_> {
     }
 
     pub fn tag_task(&mut self, task: TaskId, tags: &[&str]) {
+        if tags.is_empty() {
+            self.registry.tag_task(task, &[]);
+            return;
+        }
         for tag in tags {
             let full = self.key(tag);
             self.registry.tag_task(task, &[full.as_str()]);
@@ -150,6 +154,10 @@ impl ModuleRegistry<'_> {
     }
 
     pub fn tag_output(&mut self, task: TaskId, output: &str, tags: &[&str]) {
+        if tags.is_empty() {
+            self.registry.tag_output(task, output, &[]);
+            return;
+        }
         for tag in tags {
             let full = self.key(tag);
             self.registry.tag_output(task, output, &[full.as_str()]);

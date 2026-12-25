@@ -61,7 +61,9 @@ where
     I: Any + Send + Sync + 'static,
     O: Any + Send + Sync + 'static,
 {
-    /// Execute one run and move the registered `!Clone` output out directly.
+    /// Execute one run and move the registered `!Clone` output out directly,
+    /// discarding detailed extraction error reasons into `RunError::MissingOutput`.
+    /// Use [`Self::try_run_owned`] to preserve the [`TaskError`].
     #[inline]
     pub fn run_owned(&self, input: I) -> Result<O, DagError> {
         let mut report = self.graph.run(input).map_err(DagError::Run)?;

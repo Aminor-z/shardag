@@ -769,3 +769,55 @@ fn audit3a_partial_explicit_subtraction_imbalance_f64_and_inverted_external() {
     );
     assert!(!svg.contains("start=8.000ms end=3.000ms"));
 }
+
+#[test]
+fn audit4_utilization_merges_overlaps_inverted_track2_omitted_and_wake_tooltip_normalized() {
+    // 1. Overlapping tasks on worker 0 must merge before computing worker_utilization.
+    let overlapping = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 0, 0, 10),
+    ];
+    let stats = DagParallelStats::from_timings(&overlapping, &[], Duration::from_millis(10), 1, 1)
+        .expect("stats");
+    assert!(
+        (stats.worker_utilization - 1.0).abs() < 1e-6,
+        "utilization must not exceed 1.0: {}",
+        stats.worker_utilization
+    );
+
+    // 2. Track 2 omits inverted ComputeSpan entirely (no empty Compute section).
+    let tl = DagTimeline::from_timings(
+        &[timing(TaskId::new(0), 0, 0, 10)],
+        Duration::from_millis(10),
+    )
+    .expect("tl");
+    let svg_inv = render_timeline_svg(
+        &tl,
+        &SvgOptions::new().with_compute_spans(vec![ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_millis(8),
+            end: Duration::from_millis(3),
+        }]),
+    );
+    assert!(!svg_inv.contains("Track 2"));
+
+    // 3. Track 3 wake_delay tooltip formats normalized completed/woken timestamps.
+    let ext_tl = tl.with_external_spans(&[ExternalSpan {
+        task: TaskId::new(0),
+        class: DeviceClass::Gpu,
+        submitted_at: Duration::from_millis(5),
+        started_at: Some(Duration::from_millis(6)),
+        completed_at: Duration::from_millis(4), // inverted -> normalized to submitted_at (5ms)
+        woken_at: Duration::from_millis(8),
+        succeeded: true,
+    }]);
+    let ext_svg = render_timeline_svg(&ext_tl, &SvgOptions::new());
+    assert!(
+        ext_svg.contains("completed=5.000ms woken=8.000ms delay=3.000ms"),
+        "wake_delay tooltip must use normalized completed/woken timestamps: {ext_svg}"
+    );
+}

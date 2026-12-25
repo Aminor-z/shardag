@@ -1437,3 +1437,180 @@ fn audit2_batch2_direct_call_consumed_and_pipelined_partial_poll_wakes() {
     assert_eq!(got, vec![(1, 10), (2, 20), (3, 30)]);
     pipe.shutdown();
 }
+
+#[test]
+fn audit4_router_cancel_panic_pipelined_shutdown_and_expired_queue_eviction() {
+    use shardag_exec::{
+        CompletionSink, ExternalBackend, ExternalRouter, ExternalSubmission, PipelinedBackend,
+        PipelinedRequest, ThreadedPipelinedBackend,
+    };
+    use shardag_graph::TaskId;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    // 1. ExternalRouter::cancel_class swallows panicking backend cancel().
+    struct PanicCancelBackend;
+    impl ExternalBackend for PanicCancelBackend {
+        fn submit(&self, _req: ExternalSubmission, _sink: CompletionSink) -> Result<(), TaskError> {
+            Ok(())
+        }
+        fn cancel(&self, _request_id: u64) {
+            panic!("backend cancel boom");
+        }
+    }
+    let mut router = ExternalRouter::new();
+    router.register(DeviceClass::Gpu, Arc::new(PanicCancelBackend));
+    router.cancel_class(DeviceClass::Gpu, 123);
+
+    // 2. ThreadedPipelinedBackend::shutdown drains queued requests into error completions.
+    let gate = Arc::new(Barrier::new(2));
+    let gate_worker = Arc::clone(&gate);
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_worker = Arc::clone(&entered);
+    let pipe = ThreadedPipelinedBackend::new(1, 2, 1, move |req: PipelinedRequest<u32>| {
+        if req.id == 1 {
+            entered_worker.store(true, Ordering::Release);
+            gate_worker.wait();
+        }
+        Ok(req.payload)
+    })
+    .expect("pipe");
+    pipe.submit(PipelinedRequest {
+        id: 1,
+        class: DeviceClass::Gpu,
+        payload: 1,
+    })
+    .unwrap();
+    let start = Instant::now();
+    while !entered.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::yield_now();
+    }
+    pipe.submit(PipelinedRequest {
+        id: 2,
+        class: DeviceClass::Gpu,
+        payload: 2,
+    })
+    .unwrap();
+    let pipe = Arc::new(pipe);
+    let pipe_sh = Arc::clone(&pipe);
+    let shut = thread::spawn(move || pipe_sh.shutdown());
+    thread::sleep(Duration::from_millis(5));
+    gate.wait();
+    shut.join().unwrap();
+    assert_eq!(pipe.pending(), 0);
+    let mut drained = pipe.poll(8);
+    drained.sort_by_key(|c| c.id);
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].result, Ok(1));
+    assert_eq!(
+        drained[1].result,
+        Err("pipelined backend shut down".to_string())
+    );
+
+    // 3. ThreadedExternalBackend evicts expired queued entries when full.
+    let blk_gate = Arc::new(Barrier::new(2));
+    let blk_w = Arc::clone(&blk_gate);
+    let blk_entered = Arc::new(AtomicBool::new(false));
+    let blk_ew = Arc::clone(&blk_entered);
+    let ran_third = Arc::new(AtomicBool::new(false));
+    let ran_third_w = Arc::clone(&ran_third);
+    let backend = ThreadedExternalBackend::new(1, 1, move |sub| {
+        if sub.request_id == 900_001 {
+            blk_ew.store(true, Ordering::Release);
+            blk_w.wait();
+        } else if sub.request_id == 900_003 {
+            ran_third_w.store(true, Ordering::Release);
+        }
+        Ok(TaskOutputs::new())
+    })
+    .expect("backend");
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 900_001,
+                generation: 1,
+                task: TaskId::new(0),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: None,
+            },
+            CompletionSink::new(move |r| {
+                let _ = tx1.send(r);
+            }),
+        )
+        .unwrap();
+    let wstart = Instant::now();
+    while !blk_entered.load(Ordering::Acquire) {
+        assert!(wstart.elapsed() < Duration::from_secs(2));
+        thread::yield_now();
+    }
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 900_002,
+                generation: 1,
+                task: TaskId::new(1),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: Some(Instant::now() + Duration::from_millis(20)),
+            },
+            CompletionSink::new(move |r| {
+                let _ = tx2.send(r);
+            }),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(35));
+    let (tx3, rx3) = std::sync::mpsc::channel();
+    backend
+        .submit(
+            ExternalSubmission {
+                request_id: 900_003,
+                generation: 1,
+                task: TaskId::new(2),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: None,
+            },
+            CompletionSink::new(move |r| {
+                let _ = tx3.send(r);
+            }),
+        )
+        .expect("expired queued item should be evicted to admit new submission");
+    let r2 = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("evicted timeout");
+    assert_eq!(r2.outcome.unwrap_err().code(), Some("external_timeout"));
+    blk_gate.wait();
+    assert!(
+        rx1.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
+    assert!(
+        rx3.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
+    assert!(ran_third.load(Ordering::Acquire));
+    // Already-expired submission rejected without enqueueing.
+    let err = backend
+        .submit(
+            ExternalSubmission {
+                request_id: 900_004,
+                generation: 1,
+                task: TaskId::new(3),
+                class: DeviceClass::Gpu,
+                payload: Arc::new(()),
+                deadline: Some(Instant::now()),
+            },
+            CompletionSink::new(|_| {}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Some("external_timeout"));
+    shardag_exec::ExternalBackend::shutdown(&backend);
+}

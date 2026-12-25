@@ -476,7 +476,9 @@ fn flush_trace(shared: &PoolShared, slot: usize, local: &mut Vec<ComputeSpan>) {
 #[cold]
 #[inline(never)]
 fn wake_external_shared(shared: &PoolShared) {
-    if shared.has_wake_hook.load(Ordering::Acquire) {
+    // SeqCst pairs with `set_wake_hook`/`register_wake_hook` storing `true`
+    // with SeqCst before `compute_gen` is bumped and `pool_waiters` is checked.
+    if shared.has_wake_hook.load(Ordering::SeqCst) {
         let (single, registered) = {
             let state = pool_lock(&shared.wake_hooks);
             (state.single.clone(), Arc::clone(&state.registered_snapshot))
@@ -928,7 +930,7 @@ impl ComputeExecutor {
         let old = {
             let mut state = pool_lock(&self.shared.wake_hooks);
             let old = state.single.replace(hook);
-            self.shared.has_wake_hook.store(true, Ordering::Release);
+            self.shared.has_wake_hook.store(true, Ordering::SeqCst);
             old
         };
         drop(old);
@@ -944,7 +946,7 @@ impl ComputeExecutor {
             state.registered.push((id, hook));
             let old_snapshot = Arc::clone(&state.registered_snapshot);
             state.rebuild_snapshot();
-            self.shared.has_wake_hook.store(true, Ordering::Release);
+            self.shared.has_wake_hook.store(true, Ordering::SeqCst);
             (id, old_snapshot)
         };
         drop(old_snapshot.1);
@@ -1011,7 +1013,27 @@ impl ComputeExecutor {
         let mut state = pool_lock(&self.shared.preempt_targets);
         if let Some(pos) = state.registered.iter().position(|(entry, _)| *entry == id) {
             let (_, target) = state.registered.swap_remove(pos);
-            target.store(false, Ordering::Release);
+            let still_tracked = state
+                .single
+                .as_ref()
+                .is_some_and(|single| Arc::ptr_eq(single, &target))
+                || state
+                    .registered
+                    .iter()
+                    .any(|(_, other)| Arc::ptr_eq(other, &target));
+            if !still_tracked {
+                target.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Re-synchronize a registered preemption target with this executor's
+    /// active dispatch count (used after detaching a previous executor sharing
+    /// the same flag).
+    pub(crate) fn sync_preempt_target(&self, id: u64) {
+        let state = pool_lock(&self.shared.preempt_targets);
+        if let Some((_, target)) = state.registered.iter().find(|(entry, _)| *entry == id) {
+            target.store(state.active > 0, Ordering::Release);
         }
     }
 
@@ -1073,10 +1095,10 @@ impl ComputeExecutor {
         for offset in 0..lane_count {
             let lane_index = (start_lane + offset) % lane_count;
             let lane = &self.shared.lanes[lane_index];
-            if lane_is_blocked_on_thread(exec_id, lane_index) {
+            if lane.closed.load(Ordering::Acquire) {
                 continue;
             }
-            if lane.closed.load(Ordering::Acquire) {
+            if lane_is_blocked_on_thread(exec_id, lane_index) {
                 continue;
             }
             let epoch = lane.epoch.load(Ordering::Acquire);
@@ -1242,10 +1264,10 @@ impl ComputeExecutor {
             let trace_start = trace.map(|context| context.origin.elapsed());
             let res = catch_unwind(AssertUnwindSafe(|| f(0, 0)));
             if let (Some(context), Some(start)) = (trace, trace_start) {
+                let end = context.origin.elapsed();
                 let slot = shared_slot(&self.shared, None);
                 let mut dst = pool_lock(&self.shared.trace_shards[slot]);
                 if dst.len() < DEFAULT_MAX_TRACE_SPANS_PER_SHARD {
-                    let end = context.origin.elapsed();
                     dst.push(ComputeSpan {
                         job_id: context.job_id,
                         parent: context.parent,
@@ -1404,13 +1426,18 @@ impl ComputeExecutor {
 #[cold]
 #[inline(never)]
 fn record_panic(lane: &Lane, payload: Box<dyn std::any::Any + Send>) {
-    // Store the panic payload before publishing `aborted`.
-    {
+    // Store the panic payload before publishing `aborted`; drop any discarded
+    // duplicate payload outside `lane.panic`.
+    let discarded = {
         let mut panic_slot = pool_lock(&lane.panic);
         if panic_slot.is_none() {
             *panic_slot = Some(payload);
+            None
+        } else {
+            Some(payload)
         }
-    }
+    };
+    drop(discarded);
     lane.aborted.store(true, Ordering::Release);
 }
 
@@ -1490,6 +1517,7 @@ fn run_shard(
     // A stage barrier just flipped: helpers that scanned an empty queue while
     // waiting for it may have parked, and nobody publishes after stage 0.
     if shards > 0 && done % shards == 0 && done < total && !lane.aborted.load(Ordering::Acquire) {
+        std::sync::atomic::fence(Ordering::SeqCst);
         wake_external_shared(shared);
         wake_parked(shared);
     }

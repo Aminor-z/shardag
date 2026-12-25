@@ -361,3 +361,17 @@ fn default_output_aliased_via_dep_outputs_and_id_deps_counts_one_consumer() {
             .is_sole_consumer(shardag_graph::OutputSlot::Default(prod.task), cons_reg.task)
     );
 }
+
+#[test]
+fn audit4_dynamic_graphs_rejects_invalid_registration_limits() {
+    use shardag_plan::DynamicError;
+
+    assert!(matches!(
+        DynamicGraphs::new(4, 0),
+        Err(DynamicError::InvalidLimit { .. })
+    ));
+    assert!(matches!(
+        DynamicGraphs::new(4, (u32::MAX as usize) + 1),
+        Err(DynamicError::InvalidLimit { .. })
+    ));
+}

@@ -503,21 +503,23 @@ fn maybe_resume_panic(sh: &Shared) {
 #[cold]
 #[inline(never)]
 fn record_worker_panic(sh: &Shared, payload: Box<dyn std::any::Any + Send>) {
-    let should_notify = {
+    let discarded = {
         let mut slot = lock(&sh.panic);
-        if slot.is_none() {
+        let discarded = if slot.is_none() {
             *slot = Some(payload);
-        }
+            None
+        } else {
+            Some(payload)
+        };
         // 先置中止位再唤醒屏障等待者：所有参与者都必须走同一
         // 条 abort 路径，绝不能让存活者继续下一个 stage（那会
         // 在 stage 0 的半提交状态上继续写）。
         sh.aborted.store(true, Ordering::Release);
-        true
+        discarded
     };
-    if should_notify {
-        let _guard = lock(&sh.stage);
-        sh.stage_cv.notify_all();
-    }
+    drop(discarded);
+    let _guard = lock(&sh.stage);
+    sh.stage_cv.notify_all();
 }
 
 #[cold]

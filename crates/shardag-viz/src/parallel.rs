@@ -317,6 +317,9 @@ impl DagParallelStats {
             .collect();
 
         let critical_path = critical_path_duration(timings, critical_path);
+        let cpu_busy = per_worker
+            .iter()
+            .fold(Duration::ZERO, |acc, w| acc.saturating_add(w.busy));
         let capacity = mul_duration(elapsed, workers);
         let mean_concurrency = if elapsed.is_zero() {
             0.0
@@ -333,12 +336,14 @@ impl DagParallelStats {
 
         let (idle_time, longest_idle, concurrency_histogram) = concurrency_sweep(timings, elapsed);
         let scheduler_idle_capacity = mul_duration(idle_time, workers);
+        // Use merged `cpu_busy` for worker-capacity metrics so overlapping external
+        // spans attributed to the same `submit_worker` never distort CPU occupancy.
         let low_parallelism_capacity = capacity
-            .saturating_sub(busy)
+            .saturating_sub(cpu_busy)
             .saturating_sub(scheduler_idle_capacity);
         let scheduler_idle_ratio = ratio(scheduler_idle_capacity, capacity).clamp(0.0, 1.0);
         let low_parallelism_ratio = ratio(low_parallelism_capacity, capacity).clamp(0.0, 1.0);
-        let serial_fraction = serial_fraction(workers, elapsed, busy);
+        let serial_fraction = serial_fraction(workers, elapsed, cpu_busy);
 
         Some(Self {
             workers,
@@ -349,7 +354,7 @@ impl DagParallelStats {
             max_concurrency,
             active_workers,
             mean_concurrency,
-            worker_utilization: ratio(busy, capacity).clamp(0.0, 1.0),
+            worker_utilization: ratio(cpu_busy, capacity).clamp(0.0, 1.0),
             critical_path_utilization: ratio(critical_path, elapsed).clamp(0.0, 1.0),
             max_speedup: if critical_path.is_zero() {
                 0.0
@@ -722,14 +727,8 @@ impl DagTimeline {
     pub fn with_external_spans(mut self, spans: &[ExternalSpan]) -> Self {
         self.external_spans = spans.to_vec();
         for span in &self.external_spans {
-            self.elapsed = self
-                .elapsed
-                .max(span.submitted_at)
-                .max(span.completed_at)
-                .max(span.woken_at);
-            if let Some(started) = span.started_at {
-                self.elapsed = self.elapsed.max(started);
-            }
+            let (_, _, _, woken) = normalize_external_span(span);
+            self.elapsed = self.elapsed.max(woken);
         }
         self
     }

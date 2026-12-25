@@ -615,6 +615,10 @@ impl EventBus {
     }
 
     /// Intern a dynamic key and wrap it in a [`TypedSymbol<T>`].
+    ///
+    /// Note: type safety is enforced at read time (`TypeMismatch`), not per key
+    /// at intern time; callers must not intern the same key string with two
+    /// different payload types.
     #[inline]
     pub fn intern_typed<T>(&mut self, key: &str) -> Result<TypedSymbol<T>, EventBusError> {
         self.intern(key).map(TypedSymbol::new)

@@ -148,7 +148,7 @@ impl<T> DataInput<T> for DataHandle<ShardColumns<T>> {
 
 impl<T> DataInput<T> for &str
 where
-    T: Any + Clone + Send + Sync + 'static,
+    T: Any + Send + Sync + 'static,
 {
     fn resolve(self, registry: &DagRegistry) -> Result<DataHandle<ShardColumns<T>>, RegistryError> {
         registry.data_handle::<ShardColumns<T>>(self)
@@ -157,7 +157,7 @@ where
 
 impl<T> DataInput<T> for String
 where
-    T: Any + Clone + Send + Sync + 'static,
+    T: Any + Send + Sync + 'static,
 {
     fn resolve(self, registry: &DagRegistry) -> Result<DataHandle<ShardColumns<T>>, RegistryError> {
         registry.data_handle::<ShardColumns<T>>(&self)
@@ -646,7 +646,7 @@ impl DagRegistry {
         T: Any + Send + Sync + 'static,
         I: IntoIterator<Item = T>,
     {
-        self.check_name(name)?;
+        let full_name = self.check_name_qualified(name)?;
         let items: Vec<T> = items.into_iter().collect();
         let total = u32::try_from(items.len()).map_err(|_| {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
@@ -663,11 +663,11 @@ impl DagRegistry {
                 .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
         };
         let columns: crate::task::TaskOutput = Arc::new(columns);
-        let task = self.register_with_deps(name, deps, move |_ctx| {
+        let task = self.register_with_deps_unchecked(full_name.clone(), name, deps, move |_ctx| {
             Ok(TaskOutputs::single_raw(Arc::clone(&columns)))
-        })?;
+        });
         self.data_names.insert(
-            self.qualified(name),
+            full_name,
             DataSlot {
                 task,
                 type_id: TypeId::of::<ShardColumns<T>>(),
@@ -703,7 +703,7 @@ impl DagRegistry {
         I: IntoIterator<Item = T>,
         K: Fn(&T) -> u32,
     {
-        self.check_name(name)?;
+        let full_name = self.check_name_qualified(name)?;
         let items: Vec<T> = items.into_iter().collect();
         let total = u32::try_from(items.len()).map_err(|_| {
             RegistryError::InvalidGraph("automatic data has more than u32::MAX items".to_string())
@@ -720,11 +720,11 @@ impl DagRegistry {
                 .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
         };
         let columns: crate::task::TaskOutput = Arc::new(columns);
-        let task = self.register_with_deps(name, deps, move |_ctx| {
+        let task = self.register_with_deps_unchecked(full_name.clone(), name, deps, move |_ctx| {
             Ok(TaskOutputs::single_raw(Arc::clone(&columns)))
-        })?;
+        });
         self.data_names.insert(
-            self.qualified(name),
+            full_name,
             DataSlot {
                 task,
                 type_id: TypeId::of::<ShardColumns<T>>(),
@@ -1011,7 +1011,7 @@ impl DagRegistry {
         body: F,
     ) -> Result<DagTaskGroup, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         I: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -1027,7 +1027,7 @@ impl DagRegistry {
         body: F,
     ) -> Result<DagTaskGroup, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         I: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Vec<O> + Send + Sync + 'static,
@@ -1057,7 +1057,7 @@ impl DagRegistry {
         body: F,
     ) -> Result<DagTaskGroup, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         I: DataInput<T>,
         F: for<'a> Fn(&'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -1073,7 +1073,7 @@ impl DagRegistry {
         body: F,
     ) -> Result<DagTaskGroup, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
         O: Any + Clone + Send + Sync + 'static,
         I: DataInput<T>,
         F: for<'a> Fn(&TaskContext, &'a [T]) -> Result<Vec<O>, TaskError> + Send + Sync + 'static,
@@ -1116,7 +1116,7 @@ impl DagRegistry {
         name: impl AsRef<str>,
     ) -> Result<DataHandle<ShardColumns<T>>, RegistryError>
     where
-        T: Any + Clone + Send + Sync + 'static,
+        T: Any + Send + Sync + 'static,
     {
         self.data_handle::<ShardColumns<T>>(name)
     }
@@ -1487,12 +1487,12 @@ impl DagRegistry {
                 for id in tasks {
                     let part = match ctx.try_take::<Vec<T>>(*id)? {
                         Some(vec) => {
-                            total += vec.len();
+                            total = total.saturating_add(vec.len());
                             Part::Owned(vec)
                         }
                         None => {
                             let shared = ctx.get::<Vec<T>>(*id)?;
-                            total += shared.len();
+                            total = total.saturating_add(shared.len());
                             Part::Shared(shared)
                         }
                     };
@@ -1515,11 +1515,12 @@ impl DagRegistry {
                     found
                 };
                 let mut merged = if let Some(idx) = reuse_idx {
-                    let Part::Owned(mut base) = parts.remove(idx) else {
+                    let tail = parts.split_off(idx + 1);
+                    let Part::Owned(mut base) = parts.pop().expect("idx within bounds") else {
                         unreachable!();
                     };
+                    parts = tail;
                     base.reserve(total.saturating_sub(base.len()));
-                    parts.drain(..idx);
                     base
                 } else {
                     Vec::with_capacity(total)
@@ -1961,10 +1962,31 @@ impl DagRegistry {
     }
 
     fn check_name(&self, name: &str) -> Result<(), RegistryError> {
+        let _ = self.check_name_qualified(name)?;
+        Ok(())
+    }
+
+    fn check_name_qualified(&self, name: &str) -> Result<String, RegistryError> {
         let name = self.qualified(name);
         if self.names.contains_key(&name) {
             return Err(RegistryError::DuplicateName { name });
         }
-        Ok(())
+        Ok(name)
+    }
+
+    fn register_with_deps_unchecked<F>(
+        &mut self,
+        full_name: String,
+        name: &str,
+        deps: &[TaskId],
+        f: F,
+    ) -> TaskId
+    where
+        F: Fn(&TaskContext) -> Result<TaskOutputs, TaskError> + Send + Sync + 'static,
+    {
+        let outputs: Vec<(TaskId, &str)> = deps.iter().map(|&id| (id, DEFAULT_OUTPUT)).collect();
+        let id = self.builder.add_with_output_deps(name, &outputs, &[], f);
+        self.names.insert(full_name, id);
+        id
     }
 }

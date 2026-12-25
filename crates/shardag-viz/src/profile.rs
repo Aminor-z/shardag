@@ -94,6 +94,9 @@ impl DagProfileSnapshot {
         };
         let mut matched = false;
         for node in &self.nodes {
+            if name.is_empty() {
+                return None;
+            }
             if node.name != name
                 && !node
                     .name
@@ -316,7 +319,8 @@ impl DagProfile {
         }
     }
 
-    /// Produce a sorted snapshot. Sorting happens only here, never on `record`.
+    /// Produce a per-node snapshot in DAG order. Percentile selection happens here,
+    /// never on `record`.
     pub fn snapshot(&self) -> DagProfileSnapshot {
         DagProfileSnapshot {
             runs: self.runs,

@@ -79,29 +79,27 @@ fn fair_claim_visits_each_helper_before_second_round() {
     let executor = Arc::new(ComputeExecutor::try_new_external(8).expect("lane-only executor"));
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
-    let done_gate = Arc::new(std::sync::Barrier::new(4));
+    let start_gate = Arc::new(std::sync::Barrier::new(5));
     let mut helpers = Vec::new();
     for worker in 0..4 {
         let executor = Arc::clone(&executor);
         let stop = Arc::clone(&stop);
         let hits = Arc::clone(&hits);
-        let done_gate = Arc::clone(&done_gate);
+        let start_gate = Arc::clone(&start_gate);
         helpers.push(std::thread::spawn(move || {
             let mut helped_once = false;
+            start_gate.wait();
             while !stop.load(Ordering::Acquire) {
                 if !helped_once && executor.try_help_one(worker) {
                     hits[worker].fetch_add(1, Ordering::Relaxed);
                     helped_once = true;
-                    done_gate.wait();
                 } else {
                     std::thread::yield_now();
                 }
             }
         }));
     }
-    while executor.has_active_dispatch() {
-        std::thread::yield_now();
-    }
+    start_gate.wait();
     executor.run(8, |_| std::thread::sleep(Duration::from_millis(5)));
     stop.store(true, Ordering::Release);
     for helper in helpers {
@@ -330,4 +328,25 @@ fn unregister_wake_hook_drops_closure_outside_lock_without_deadlock() {
     }));
     executor.set_wake_hook(Arc::new(|| {}));
     assert_eq!(dropped2.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unregister_preempt_target_preserves_duplicate_flag_when_active() {
+    let executor = Arc::new(ComputeExecutor::try_new_external(2).expect("executor"));
+    let flag = Arc::new(AtomicBool::new(false));
+    let id1 = executor.register_preempt_target(Arc::clone(&flag));
+    let id2 = executor.register_preempt_target(Arc::clone(&flag));
+    let seen_after_unregister = Arc::new(AtomicBool::new(false));
+    let seen_clone = Arc::clone(&seen_after_unregister);
+    let flag_clone = Arc::clone(&flag);
+    let exec_clone = Arc::clone(&executor);
+    executor.run(1, move |_| {
+        exec_clone.unregister_preempt_target(id1);
+        seen_clone.store(flag_clone.load(Ordering::Acquire), Ordering::Release);
+    });
+    assert!(
+        seen_after_unregister.load(Ordering::Acquire),
+        "unregistering one duplicate id must keep the shared flag active while another id remains"
+    );
+    executor.unregister_preempt_target(id2);
 }
