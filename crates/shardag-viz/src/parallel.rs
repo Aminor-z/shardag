@@ -517,12 +517,10 @@ impl DagTimeline {
         {
             return None;
         }
-        let base = Self::from_timings(&report.timings, report.elapsed).unwrap_or(Self {
-            elapsed: report.elapsed,
-            tasks: Vec::new(),
-            segments: Vec::new(),
-            worker_spans: Vec::new(),
-            external_spans: Vec::new(),
+        let base = Self::from_timings(&report.timings, report.elapsed).unwrap_or_else(|| {
+            let mut empty = Self::default();
+            empty.extend_elapsed(report.elapsed);
+            empty
         });
         Some(
             base.with_external_spans(&report.external_spans)
@@ -579,8 +577,8 @@ impl DagTimeline {
         for span in worker_spans {
             if span.end > span.start {
                 self.extend_elapsed(span.end);
+                spans.push(span.clone());
             }
-            spans.push(span.clone());
         }
         for task in &self.tasks {
             if task.end <= task.start {
@@ -988,7 +986,12 @@ impl DagTimeline {
             .tasks
             .iter()
             .map(|task| task.worker)
-            .chain(self.worker_spans.iter().map(|span| span.worker))
+            .chain(
+                self.worker_spans
+                    .iter()
+                    .filter(|span| span.end > span.start)
+                    .map(|span| span.worker),
+            )
             .max()
             .map(|worker| worker.saturating_add(1))
             .unwrap_or(0);

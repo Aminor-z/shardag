@@ -3929,7 +3929,10 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
         };
         let finished_here = match result {
             Ok(finished) => finished,
-            Err(_) => force_finish(&leased.job, shared),
+            Err(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                force_finish(&leased.job, shared)
+            }))
+            .unwrap_or(false),
         };
 
         #[cfg(any(test, feature = "test-hooks"))]
@@ -4540,10 +4543,19 @@ fn complete_external_request<const PROFILED: bool>(
         drop(result.outcome);
         return false;
     };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         complete_external_request_inner::<PROFILED>(shared, &leased.job, result)
     }))
-    .unwrap_or_else(|_| force_finish(&leased.job, shared))
+    .unwrap_or_else(|_| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            force_finish(&leased.job, shared)
+        }))
+        .unwrap_or(false)
+    });
+    // Isolate panicking user `env::drop()` so an external backend callback
+    // thread is never unwound when releasing the final lease after caller timeout.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(leased)));
+    finished
 }
 
 fn complete_external_request_inner<const PROFILED: bool>(

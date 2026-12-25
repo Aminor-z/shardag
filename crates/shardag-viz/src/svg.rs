@@ -421,11 +421,21 @@ fn render_timeline_svg_with_min_workers(
         LEFT + ratio * plot_width
     };
 
+    let has_valid_worker_spans = timeline
+        .worker_spans
+        .iter()
+        .any(|span| span.end > span.start);
     let workers = timeline
         .tasks
         .iter()
         .map(|task| task.worker)
-        .chain(timeline.worker_spans.iter().map(|span| span.worker))
+        .chain(
+            timeline
+                .worker_spans
+                .iter()
+                .filter(|span| span.end > span.start)
+                .map(|span| span.worker),
+        )
         .max()
         .map(|w| w.saturating_add(1))
         .unwrap_or(1)
@@ -679,7 +689,7 @@ fn render_timeline_svg_with_min_workers(
     // Pre-wrap Worker phase totals so height is exact and nothing overflows horizontally.
     let max_summary_chars = ((width - 32.0) / 6.2).floor().max(40.0) as usize;
     let mut wrapped_worker_lines: Vec<String> = Vec::new();
-    if !timeline.worker_spans.is_empty() {
+    if has_valid_worker_spans {
         for worker in &trace_stats.per_worker {
             let mut entries = Vec::new();
             let phases = [
@@ -1009,11 +1019,14 @@ fn render_timeline_svg_with_min_workers(
     // Second header line: parallel utilization summary & concise bottleneck hints.
     if let Some(stats) = &options.stats {
         let mut hints: Vec<String> = Vec::new();
-        if !options.compute_spans.is_empty() {
+        if valid_compute_spans > 0 {
             let mut has_untagged = false;
             let mut first_job: Option<u64> = None;
             let mut mixed_jobs = false;
             for span in &options.compute_spans {
+                if span.end <= span.start {
+                    continue;
+                }
                 match span.job_id {
                     None => has_untagged = true,
                     Some(id) => match first_job {
@@ -1184,7 +1197,7 @@ fn render_timeline_svg_with_min_workers(
     }
 
     if timeline.tasks.is_empty()
-        && timeline.worker_spans.is_empty()
+        && !has_valid_worker_spans
         && valid_compute_spans == 0
         && timeline.external_spans.is_empty()
     {

@@ -917,7 +917,7 @@ fn audit5_concurrent_attach_compute_executor_preserves_active_preempt() {
     t1.join().unwrap();
     t2.join().unwrap();
 
-    // Hold an active dispatch on `exec_a` while swapping from idle `exec_c` to `exec_a`
+    // Hold an active dispatch on `exec_active` while swapping from idle `exec_c`
     // and verify the running DAG task observes `preempt_requested() == true`.
     let active_started = Arc::new(Gate::new());
     let active_release = Arc::new(Gate::new());
@@ -960,7 +960,8 @@ fn audit6_panicking_env_drop_on_expired_job_does_not_abort_sibling_or_drop_deadl
     }
 
     let backend = Arc::new(ManualExternalBackend::new());
-    let runner = Arc::new(DagRunner::new(2).unwrap());
+    let runner =
+        Arc::new(DagRunner::with_config(2, DagRunnerMode::Fast, AdmissionConfig::new(3)).unwrap());
     runner.attach_external_backend(DeviceClass::Gpu, backend);
 
     let mut ext_b = DagBuilder::new();

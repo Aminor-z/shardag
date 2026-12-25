@@ -953,4 +953,28 @@ fn audit6_unnamed_critical_arrows_trailing_segments_inverted_empty_and_external_
     let ext_only_svg =
         render_run_svg_with_workers(&report, &compiled, 4, Vec::new(), None).expect("svg");
     assert!(ext_only_svg.contains("4 DAG workers"));
+
+    // 5. External-only DagTimeline::from_report preserves [0, report.elapsed) idle segment.
+    report.elapsed = Duration::from_millis(10);
+    let ext_only_tl = DagTimeline::from_report(&report).expect("timeline");
+    assert_eq!(ext_only_tl.elapsed, Duration::from_millis(10));
+    assert_eq!(ext_only_tl.idle_time(), Duration::from_millis(10));
+    let ext_hist_sum: Duration = ext_only_tl
+        .concurrency_histogram()
+        .into_iter()
+        .map(|(_, d)| d)
+        .fold(Duration::ZERO, Duration::saturating_add);
+    assert_eq!(ext_hist_sum, Duration::from_millis(10));
+
+    // 6. Inverted-only WorkerSpan is ignored by with_worker_spans and SVG renders "no spans recorded".
+    let inv_ws_tl = DagTimeline::default().with_worker_spans(&[WorkerSpan {
+        worker: 5,
+        phase: WorkerPhase::Task,
+        start: Duration::from_millis(8),
+        end: Duration::from_millis(2),
+    }]);
+    assert!(inv_ws_tl.worker_spans.is_empty());
+    let inv_ws_svg = render_timeline_svg(&inv_ws_tl, &SvgOptions::new());
+    assert!(inv_ws_svg.contains("no spans recorded"));
+    assert!(inv_ws_svg.contains("1 DAG workers"));
 }
