@@ -990,7 +990,7 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
         guard.reaper_next_wake = earliest;
         guard = match earliest {
             Some(dl) => {
-                let wait = dl.saturating_duration_since(now);
+                let wait = dl.saturating_duration_since(Instant::now());
                 reaper_cv
                     .wait_timeout(guard, wait)
                     .unwrap_or_else(recover_poisoned)

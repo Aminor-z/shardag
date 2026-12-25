@@ -389,12 +389,21 @@ impl<'a> CancelSource<'a> {
             Self::Dyn(signal) => signal.is_cancelled(),
         }
     }
+    #[inline]
+    fn check_in_shard(self) -> Result<bool, Box<dyn std::any::Any + Send>> {
+        match self {
+            Self::None => Ok(false),
+            Self::Bool(flag) => Ok(flag.load(Ordering::Acquire)),
+            Self::Mask(flags, mask) => Ok((flags.load(Ordering::Acquire) & mask) != 0),
+            Self::Dyn(signal) => catch_unwind(AssertUnwindSafe(|| signal.is_cancelled())),
+        }
+    }
 }
 
 struct PoolJob {
     f: *const (dyn Fn(usize, usize) + Sync),
-    trace: Option<TraceJob>,
     cancel: CancelSource<'static>,
+    trace: Option<TraceJob>,
 }
 
 struct PoolShared {
@@ -1427,8 +1436,8 @@ impl ComputeExecutor {
             });
         let job = PoolJob {
             f: f_static,
-            trace,
             cancel: cancel_static,
+            trace,
         };
         let caller_thread = thread::current();
         let mut close_guard = LaneCloseGuard {
@@ -1630,13 +1639,24 @@ fn run_shard(
     // caller only closes the lane after every shard has been claimed.
     let f = unsafe { &*job.f };
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
-    if job.cancel.is_cancelled() {
-        lane.preempted.store(true, Ordering::Release);
-        let _ = lane.completed.fetch_add(1, Ordering::Release);
-        if worker.is_some() {
-            wake_caller(lane);
+    match job.cancel.check_in_shard() {
+        Ok(true) => {
+            lane.preempted.store(true, Ordering::Release);
+            let _ = lane.completed.fetch_add(1, Ordering::Release);
+            if worker.is_some() {
+                wake_caller(lane);
+            }
+            return;
         }
-        return;
+        Ok(false) => {}
+        Err(payload) => {
+            record_panic(lane, payload);
+            let _ = lane.completed.fetch_add(1, Ordering::Release);
+            if worker.is_some() {
+                wake_caller(lane);
+            }
+            return;
+        }
     }
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
@@ -1647,15 +1667,21 @@ fn run_shard(
     if let (Some(trace), Some(start)) = (job.trace, trace_start) {
         record_compute_span(trace, lane_index, shard, worker, start, local_trace);
     }
+    let preempted = match job.cancel.check_in_shard() {
+        Ok(true) => {
+            lane.preempted.store(true, Ordering::Release);
+            true
+        }
+        Ok(false) => false,
+        Err(payload) => {
+            panicked = true;
+            record_panic(lane, payload);
+            false
+        }
+    };
     let done = lane.completed.fetch_add(1, Ordering::Release) + 1;
     let shards = lane.shards_relaxed();
     let total = shards * lane.stages_relaxed();
-    let preempted = if job.cancel.is_cancelled() {
-        lane.preempted.store(true, Ordering::Release);
-        true
-    } else {
-        false
-    };
     if worker.is_some() && (done >= total || panicked || preempted) {
         wake_caller(lane);
         return;

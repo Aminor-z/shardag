@@ -436,4 +436,48 @@ fn preempt_token_cancels_run_preemptible_with_bitmask() {
         custom_ran.fetch_add(1, Ordering::Relaxed);
     }));
     assert_eq!(custom_ran.load(Ordering::Relaxed), 0);
+
+    // Non-'static custom CancelSignal flipping mid-dispatch (normal and chunked).
+    let local_flag = AtomicBool::new(false);
+    struct BorrowedSignal<'a>(&'a AtomicBool);
+    impl shardag_graph::CancelSignal for BorrowedSignal<'_> {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    let borrowed = BorrowedSignal(&local_flag);
+    assert!(!executor.run_preemptible(8, &borrowed, |i| {
+        if i == 0 {
+            local_flag.store(true, Ordering::Release);
+        }
+    }));
+    local_flag.store(false, Ordering::Release);
+    assert!(!executor.run_preemptible(16_385, &borrowed, |i| {
+        if i == 0 {
+            local_flag.store(true, Ordering::Release);
+        }
+    }));
+
+    // Panicking custom CancelSignal propagates cleanly without hanging external or bricking owned pool.
+    struct PanicAfterOne(AtomicUsize);
+    impl shardag_graph::CancelSignal for PanicAfterOne {
+        fn is_cancelled(&self) -> bool {
+            let n = self.0.fetch_add(1, Ordering::AcqRel);
+            if n >= 2 {
+                panic!("boom inside CancelSignal");
+            }
+            false
+        }
+    }
+    let panic_sig = PanicAfterOne(AtomicUsize::new(0));
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run_preemptible(4, &panic_sig, |_| {});
+    }));
+    assert!(panic_res.is_err());
+    // Owned pool remains fully reusable afterwards.
+    let ok = AtomicUsize::new(0);
+    executor.run(4, |_| {
+        ok.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(ok.load(Ordering::Relaxed), 4);
 }

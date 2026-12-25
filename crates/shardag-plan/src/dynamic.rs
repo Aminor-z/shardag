@@ -430,16 +430,18 @@ mod tests {
             Err(DynamicError::InvalidMaxGraphs { value: 0 })
         ));
         assert!(matches!(
-            DynamicGraphs::new(u32::MAX as usize + 1, 1),
-            Err(DynamicError::InvalidMaxGraphs { .. })
-        ));
-        assert!(matches!(
             DynamicGraphs::new(1, 0),
             Err(DynamicError::InvalidMaxRegistrationsPerStep { value: 0 })
         ));
-        assert!(matches!(
-            DynamicGraphs::new(1, u32::MAX as usize + 1),
-            Err(DynamicError::InvalidMaxRegistrationsPerStep { .. })
-        ));
+        if let Some(over) = (u32::MAX as usize).checked_add(1) {
+            assert!(matches!(
+                DynamicGraphs::new(over, 1),
+                Err(DynamicError::InvalidMaxGraphs { value }) if value == over
+            ));
+            assert!(matches!(
+                DynamicGraphs::new(1, over),
+                Err(DynamicError::InvalidMaxRegistrationsPerStep { value }) if value == over
+            ));
+        }
     }
 }

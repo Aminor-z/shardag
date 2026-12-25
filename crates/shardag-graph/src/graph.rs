@@ -692,8 +692,8 @@ pub struct DagBuilder {
 }
 
 /// Lightweight snapshot allowing [`crate::DagModules`] to roll back a failed
-/// or panicking module registration in O(1) without cloning per-task vectors
-/// or metadata sets/maps.
+/// or panicking module registration in O(mutations since checkpoint) without
+/// cloning per-task vectors or metadata sets/maps.
 pub(crate) struct BuilderCheckpoint {
     tasks_len: usize,
     id_names_len: usize,

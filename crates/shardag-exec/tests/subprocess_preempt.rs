@@ -17,7 +17,9 @@ use shardag_graph::{DagBuilder, DeviceClass, ExternalSubmitRequest, TaskId};
 use shardag_plan::CompiledDag;
 
 fn write_ready_atomic(path: &std::path::Path, content: &str) {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let _ = std::fs::write(&tmp, content);
     let _ = std::fs::rename(&tmp, path);
 }
@@ -535,15 +537,8 @@ fn test_small_max_frame_bytes_and_expired_queue_eviction() {
     }
 
     // 3. Expired queued request is evicted when queue_capacity == 1 and worker is busy.
-    let ready_file = std::env::temp_dir().join(format!(
-        "shardag-subproc-ready-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&ready_file);
+    let ready_file = unique_temp_path("ready");
+    let _guard_q = TempFileGuard(ready_file.clone());
     let exe = std::env::current_exe().unwrap();
     let be = SubprocessBackend::new(
         SubprocessConfig::new(exe)
@@ -569,12 +564,7 @@ fn test_small_max_frame_bytes_and_expired_queue_eviction() {
     )
     .unwrap();
     // Deterministic barrier: wait until child is actively running 700 (queue is empty).
-    let wait_end = Instant::now() + Duration::from_secs(5);
-    while !ready_file.exists() && Instant::now() < wait_end {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(ready_file.exists(), "child did not reach spin_ready");
-    let _ = std::fs::remove_file(&ready_file);
+    let _ = wait_for_file(&ready_file);
     let (tx_exp, rx_exp) = std::sync::mpsc::channel();
     be.submit(
         ExternalSubmission {
@@ -628,8 +618,10 @@ fn test_small_max_frame_bytes_and_expired_queue_eviction() {
 }
 
 fn unique_temp_path(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "shardag-subproc-{tag}-{}-{:?}",
+        "shardag-subproc-{tag}-{}-{seq}-{:?}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -662,6 +654,7 @@ fn parse_pid_bytes(bytes: &[u8]) -> u32 {
 
 fn test_multiplexed_out_of_order_and_cooperative_cancel_and_timeout() {
     let ready_file = unique_temp_path("mux-coop");
+    let _guard = TempFileGuard(ready_file.clone());
     let _ = std::fs::remove_file(&ready_file);
     let exe = std::env::current_exe().unwrap();
     let be = SubprocessBackend::new(
@@ -779,6 +772,8 @@ fn test_multiplexed_out_of_order_and_cooperative_cancel_and_timeout() {
 fn test_multiplexed_cancel_grace_escalation_and_zero_grace() {
     let ready_file = unique_temp_path("mux-esc");
     let sib_file = unique_temp_path("mux-sib");
+    let _guard_r = TempFileGuard(ready_file.clone());
+    let _guard_s = TempFileGuard(sib_file.clone());
     let _ = std::fs::remove_file(&ready_file);
     let _ = std::fs::remove_file(&sib_file);
     let exe = std::env::current_exe().unwrap();
@@ -889,6 +884,7 @@ fn test_multiplexed_cancel_grace_escalation_and_zero_grace() {
 
 fn test_multiplexed_cancel_reuse_request_id_no_stale_collision() {
     let ready_file = unique_temp_path("mux-reuse");
+    let _guard = TempFileGuard(ready_file.clone());
     let _ = std::fs::remove_file(&ready_file);
     let exe = std::env::current_exe().unwrap();
     let be = SubprocessBackend::new(

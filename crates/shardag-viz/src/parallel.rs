@@ -1220,8 +1220,8 @@ impl DagParallelProfile {
     /// Create a cross-run parallel stats aggregator.
     ///
     /// Matching [`crate::DagProfile::new`], `sample_capacity == 0` disables
-    /// retaining per-run utilization samples while still aggregating all totals
-    /// and per-worker counters.
+    /// retaining per-run utilization samples while still aggregating all totals,
+    /// per-worker counters, and peak `max_concurrency`.
     pub fn new(sample_capacity: usize) -> Self {
         Self {
             sample_capacity,
@@ -1264,10 +1264,10 @@ impl DagParallelProfile {
     #[inline(never)]
     fn reset_for_workers(&mut self, workers: usize) {
         self.workers = workers;
+        self.worker_busy.clear();
         self.worker_busy.resize(workers, Duration::ZERO);
-        self.worker_busy.fill(Duration::ZERO);
+        self.worker_tasks.clear();
         self.worker_tasks.resize(workers, 0);
-        self.worker_tasks.fill(0);
         self.samples.clear();
         self.max_concurrency = 0;
         self.total_elapsed = Duration::ZERO;
@@ -1290,10 +1290,9 @@ impl DagParallelProfile {
     /// all accumulated totals, per-worker counters, histograms, and samples are
     /// automatically reset so metrics from incompatible pool sizes are never mixed.
     pub fn record_stats(&mut self, stats: &DagParallelStats) {
-        if self.workers != stats.workers {
-            self.reset_for_workers(stats.workers);
-        } else if self.runs == 0 {
-            self.reset();
+        let workers = stats.workers.max(1);
+        if self.workers != workers {
+            self.reset_for_workers(workers);
         }
         self.runs += 1;
         if stats.tasks == 0 {
@@ -1308,6 +1307,7 @@ impl DagParallelProfile {
             stats
                 .per_worker
                 .iter()
+                .filter(|w| w.worker < workers)
                 .fold(Duration::ZERO, |acc, w| acc.saturating_add(w.busy))
         };
         self.total_cpu_busy = self.total_cpu_busy.saturating_add(run_cpu_busy);
@@ -1315,7 +1315,7 @@ impl DagParallelProfile {
         self.total_wait = self.total_wait.saturating_add(stats.total_wait);
         self.total_capacity = self
             .total_capacity
-            .saturating_add(mul_duration(stats.elapsed, stats.workers));
+            .saturating_add(mul_duration(stats.elapsed, workers));
         self.total_idle_time = self.total_idle_time.saturating_add(stats.idle_time);
         self.total_scheduler_idle_capacity = self
             .total_scheduler_idle_capacity

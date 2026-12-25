@@ -2718,20 +2718,18 @@ impl Drop for DagRunner {
         let drained =
             self.wait_workers_exited(Instant::now().checked_add(DEFAULT_SHUTDOWN_TIMEOUT));
         let handles = std::mem::take(&mut *lock(&self.handles));
-        if drained {
+        let active = if drained { 0 } else { self.live_workers() };
+        if active == 0 {
             for handle in handles {
                 let _ = handle.join();
             }
         } else {
-            let active = self.live_workers();
-            if active > 0 {
-                eprintln!(
-                    "DagRunner::drop: {active} worker thread(s) still active after {:?} ({} lease(s)); \
-                     detaching workers instead of joining forever",
-                    DEFAULT_SHUTDOWN_TIMEOUT,
-                    self.active_workers()
-                );
-            }
+            eprintln!(
+                "DagRunner::drop: {active} worker thread(s) still active after {:?} ({} lease(s)); \
+                 detaching workers instead of joining forever",
+                DEFAULT_SHUTDOWN_TIMEOUT,
+                self.active_workers()
+            );
         }
         for job in live_jobs {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(job)));
