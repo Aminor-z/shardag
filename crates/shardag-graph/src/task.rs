@@ -1538,6 +1538,27 @@ pub fn validate_and_record_outputs_ref(
     Ok(released)
 }
 
+/// Reason a cooperative preemption checkpoint was signaled on [`TaskContext`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreemptReason {
+    /// A `ComputeExecutor` dispatch is waiting for DAG workers to help.
+    Compute,
+    /// A strictly higher-priority job is queued on the runner.
+    HigherPriority,
+    /// The job was explicitly cancelled.
+    Cancelled,
+    /// An external deadline or caller wait timeout expired for this job.
+    TimedOut,
+    /// The owning `DagRunner` pool is shutting down.
+    Shutdown,
+}
+
+pub const PREEMPT_BIT_COMPUTE: u8 = 1 << 0;
+pub const PREEMPT_BIT_HIGHER_PRIORITY: u8 = 1 << 1;
+pub const PREEMPT_BIT_CANCELLED: u8 = 1 << 2;
+pub const PREEMPT_BIT_TIMED_OUT: u8 = 1 << 3;
+pub const PREEMPT_BIT_SHUTDOWN: u8 = 1 << 4;
+
 struct ContextShared {
     outputs: Arc<RwLock<OutputStore>>,
     events: Arc<Mutex<EventStore>>,
@@ -1546,6 +1567,7 @@ struct ContextShared {
     env: Option<Arc<dyn Any + Send + Sync>>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     preempt: Arc<std::sync::atomic::AtomicBool>,
+    preempt_flags: Arc<std::sync::atomic::AtomicU8>,
     event_emits: Arc<Vec<Vec<(String, String)>>>,
 }
 
@@ -1577,21 +1599,87 @@ impl TaskContext {
                 env,
                 cancelled,
                 preempt,
+                preempt_flags: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 event_emits,
             }),
             task: TaskId::MAX,
         }
     }
 
-    /// True while a compute dispatch is waiting for DAG workers to help.
+    /// Attach a shared preemption-reason bitmask (populated by `DagRunner`).
+    pub fn with_preempt_flags(mut self, preempt_flags: Arc<std::sync::atomic::AtomicU8>) -> Self {
+        let prev = &*self.shared;
+        self.shared = Arc::new(ContextShared {
+            outputs: Arc::clone(&prev.outputs),
+            events: Arc::clone(&prev.events),
+            layout: Arc::clone(&prev.layout),
+            liveness: Arc::clone(&prev.liveness),
+            env: prev.env.clone(),
+            cancelled: Arc::clone(&prev.cancelled),
+            preempt: Arc::clone(&prev.preempt),
+            preempt_flags,
+            event_emits: Arc::clone(&prev.event_emits),
+        });
+        self
+    }
+
+    /// Highest-severity cooperative preemption reason currently active, if any.
+    #[inline]
+    pub fn preempt_reason(&self) -> Option<PreemptReason> {
+        let bits = self
+            .shared
+            .preempt_flags
+            .load(std::sync::atomic::Ordering::Acquire);
+        if (bits & PREEMPT_BIT_SHUTDOWN) != 0 {
+            return Some(PreemptReason::Shutdown);
+        }
+        if (bits & PREEMPT_BIT_TIMED_OUT) != 0 {
+            return Some(PreemptReason::TimedOut);
+        }
+        if (bits & PREEMPT_BIT_CANCELLED) != 0
+            || self
+                .shared
+                .cancelled
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Some(PreemptReason::Cancelled);
+        }
+        if (bits & PREEMPT_BIT_HIGHER_PRIORITY) != 0 {
+            return Some(PreemptReason::HigherPriority);
+        }
+        if !local_dispatch_active()
+            && ((bits & PREEMPT_BIT_COMPUTE) != 0
+                || self
+                    .shared
+                    .preempt
+                    .load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Some(PreemptReason::Compute);
+        }
+        None
+    }
+
+    /// Checkpoint helper returning `Err(reason)` when preemption is requested.
+    #[inline]
+    pub fn check_preempt(&self) -> Result<(), PreemptReason> {
+        match self.preempt_reason() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
+    /// Shared cancellation flag for passing into [`ComputeExecutor::run_preemptible`]
+    /// or external libraries.
+    #[inline]
+    pub fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.shared.cancelled)
+    }
+
+    /// True while a compute dispatch or higher-priority/cancel/timeout/shutdown
+    /// preemption signal is active.
     #[inline]
     pub fn preempt_requested(&self) -> bool {
-        if local_dispatch_active() {
-            return false;
-        }
-        self.shared
-            .preempt
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.preempt_reason().is_some()
     }
 
     /// True once the owning runner is being dropped or retired.

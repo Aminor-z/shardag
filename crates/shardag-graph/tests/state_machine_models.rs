@@ -64,7 +64,7 @@ fn event_bus_matches_reference_model_across_seeded_sequences() {
                         _ => ref_step + 1 + rng.range(3) as u64,
                     };
                     bus.begin_step(next);
-                    if next >= ref_step {
+                    if next > ref_step {
                         ref_step = next;
                         ref_new = 0;
                         let mut expired = Vec::new();

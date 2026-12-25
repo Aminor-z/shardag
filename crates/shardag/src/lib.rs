@@ -44,10 +44,11 @@ pub use shardag_graph::{
     DEFAULT_OUTPUT, Dag, DagBuilder, DagModules, DagRegistry, DagTaskGroup, DataHandle, DataInput,
     DeviceClass, DynExternalJob, EnvKey, EventBus, EventBusError, EventTopic, ExecKind, ExternalOp,
     ExternalPayload, ExternalSubmitRequest, GraphError, LocalDispatchGuard, Output, OutputHandle,
-    OutputId, OutputKey, OwnedReq, PruneReason, RegistryError, ResourceId, ResourceLock, ScopeName,
-    ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess, StageLoad, StagePolicy,
-    SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskPhase, TaskRegistration,
-    TaskResult, TypedOutput, TypedSymbol, WriteScope, local_dispatch_active, named_output, output,
+    OutputId, OutputKey, OwnedReq, PreemptReason, PruneReason, RegistryError, ResourceId,
+    ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess,
+    StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskPhase,
+    TaskRegistration, TaskResult, TypedOutput, TypedSymbol, WriteScope, local_dispatch_active,
+    named_output, output,
 };
 
 // Layer 2: shardag-plan
@@ -63,8 +64,10 @@ pub use shardag_exec::{
     ExternalResult, ExternalRouter, ExternalSpan, ExternalSubmission, Failure, FailurePolicy,
     ForkJoin, ForkJoinError, GraphEnv, HelpOutcome, ManualExternalBackend, OrderShim,
     PipelinedBackend, PipelinedCompletion, PipelinedRequest, PrunedTask, RunError, RunOptions,
-    RunReport, SkipReason, SkippedTask, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
-    ThreadedPipelinedBackend, WorkerPhase, WorkerSpan, compute_pool,
+    RunReport, SkipReason, SkippedTask, SubprocessBackend, SubprocessConfig, SubprocessRequest,
+    SubprocessResponse, TaskTiming, TaskTraceGuard, ThreadedExternalBackend,
+    ThreadedPipelinedBackend, WorkerPhase, WorkerSpan, compute_pool, run_subprocess_worker_loop,
+    run_subprocess_worker_loop_with_limit,
 };
 
 // Layer 4: shardag-viz (optional, default-enabled)

@@ -575,6 +575,10 @@ impl<T> ShardColumns<T> {
         layout: ShardLayout,
         values: Vec<T>,
     ) -> Result<Self, ShardLayoutError> {
+        let shard_count = layout.shard_count() as usize;
+        if shard_count > MAX_SHARD_TABLE_LEN {
+            return Err(ShardLayoutError::Overflow);
+        }
         let total = values.len();
         if total != layout.total() as usize {
             return Err(ShardLayoutError::OutOfRange {
@@ -582,7 +586,6 @@ impl<T> ShardColumns<T> {
                 total: layout.total(),
             });
         }
-        let shard_count = layout.shard_count() as usize;
         if shard_count == 0 {
             return Ok(Self::new(layout));
         }

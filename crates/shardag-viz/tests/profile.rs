@@ -168,3 +168,42 @@ fn profile_reset_clears_stats_and_percentiles_remain_exact() {
     assert_eq!(empty.nodes[0].p50, Duration::ZERO);
     assert_eq!(empty.nodes[0].p99, Duration::ZERO);
 }
+
+#[test]
+fn zero_sample_capacity_disables_sampling_and_percentiles_use_nearest_rank() {
+    let mut builder = DagBuilder::new();
+    builder.add("A", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+
+    // 1. capacity == 0 retains no samples while still aggregating runs/total/min/max.
+    let mut no_samples = DagProfile::new(&compiled, 0);
+    assert_eq!(no_samples.sample_capacity(), 0);
+    let runner = DagRunner::profiled(1).unwrap();
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    no_samples.record(&report);
+    let snap0 = no_samples.snapshot();
+    assert_eq!(snap0.nodes[0].runs, 1);
+    assert_eq!(snap0.nodes[0].p50, Duration::ZERO);
+    assert_eq!(snap0.nodes[0].p99, Duration::ZERO);
+    assert!(snap0.nodes[0].min.is_some());
+
+    // 2. Nearest-rank on 4 sorted samples [1, 2, 3, 4]:
+    //    p50 idx = ((3 * 0.50).round()) = 2 -> 3ms (floor would give 2ms).
+    let mut prof = DagProfile::new(&compiled, 4);
+    let mut r = report;
+    for ms in [1, 2, 3, 4] {
+        r.timings[0].duration = Duration::from_millis(ms);
+        prof.record(&r);
+    }
+    let snap = prof.snapshot();
+    assert_eq!(snap.nodes[0].p50, Duration::from_millis(3));
+    assert_eq!(snap.nodes[0].p99, Duration::from_millis(4));
+}

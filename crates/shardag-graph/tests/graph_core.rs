@@ -1181,3 +1181,58 @@ fn audit5_missing_phase_blames_writer_and_oob_beats_duplicate() {
     let dag = b.build().unwrap();
     assert_eq!(dag.dependencies(cons), &[prod]);
 }
+
+#[test]
+fn event_bus_same_step_is_noop_and_preempt_reason_priority_order() {
+    use shardag_graph::{
+        PREEMPT_BIT_CANCELLED, PREEMPT_BIT_COMPUTE, PREEMPT_BIT_HIGHER_PRIORITY,
+        PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PreemptReason, local_dispatch_active,
+        set_local_dispatch_active,
+    };
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    // 1. begin_step(same_step) is a strict no-op (keeps payloads and quota count).
+    let mut bus = EventBus::new(4, 4, 2).unwrap();
+    bus.begin_step(1);
+    let sym = bus.intern("a").unwrap();
+    bus.publish(sym, TaskId::new(0), 7u32).unwrap();
+    assert_eq!(bus.new_keys_this_step(), 1);
+    bus.begin_step(1);
+    assert_eq!(bus.new_keys_this_step(), 1);
+    let got: Vec<(TaskId, u32)> = bus
+        .read::<u32>(sym)
+        .unwrap()
+        .into_iter()
+        .map(|(t, v)| (t, *v))
+        .collect();
+    assert_eq!(got, vec![(TaskId::new(0), 7u32)]);
+
+    // 2. PreemptReason precedence and local_dispatch_active suppression scope.
+    let flags = Arc::new(AtomicU8::new(0));
+    let ctx = make_ctx(
+        1,
+        Arc::new(OutputLayout::new(1, 0)),
+        Arc::new(OutputLiveness::new(vec![false], vec![])),
+        None,
+        vec![vec![]],
+    )
+    .0
+    .for_task(TaskId::new(0))
+    .with_preempt_flags(Arc::clone(&flags));
+    assert_eq!(ctx.preempt_reason(), None);
+    assert_eq!(ctx.check_preempt(), Ok(()));
+
+    flags.store(PREEMPT_BIT_COMPUTE, Ordering::Release);
+    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Compute));
+    let prev = set_local_dispatch_active(true);
+    assert!(!local_dispatch_active() || ctx.preempt_reason().is_none());
+    flags.fetch_or(PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
+    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::HigherPriority));
+    flags.fetch_or(PREEMPT_BIT_CANCELLED, Ordering::Release);
+    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Cancelled));
+    flags.fetch_or(PREEMPT_BIT_TIMED_OUT, Ordering::Release);
+    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::TimedOut));
+    flags.fetch_or(PREEMPT_BIT_SHUTDOWN, Ordering::Release);
+    assert_eq!(ctx.preempt_reason(), Some(PreemptReason::Shutdown));
+    set_local_dispatch_active(prev);
+}

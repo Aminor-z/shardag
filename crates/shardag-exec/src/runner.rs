@@ -16,9 +16,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use shardag_graph::{
-    Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PruneReason, ResourceId, TaskContext,
-    TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
-    validate_and_record_outputs_ref,
+    Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PREEMPT_BIT_CANCELLED,
+    PREEMPT_BIT_HIGHER_PRIORITY, PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PruneReason,
+    ResourceId, TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs,
+    TaskResult, validate_and_record_outputs_ref,
 };
 use shardag_plan::{CompiledDag, CompiledPlan};
 
@@ -950,6 +951,7 @@ struct Job {
     outputs: Arc<RwLock<OutputStore>>,
     context: TaskContext,
     cancel: Arc<AtomicBool>,
+    preempt_flags: Arc<std::sync::atomic::AtomicU8>,
     options: RunOptions,
     external_router: Option<Arc<ExternalRouter>>,
     compute: Option<Arc<ComputeExecutor>>,
@@ -1086,6 +1088,7 @@ impl Job {
         } else {
             (Arc::clone(empty_events), Arc::clone(empty_event_emits))
         };
+        let preempt_flags = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let context = TaskContext::new(
             Arc::clone(&outputs),
             events,
@@ -1095,7 +1098,8 @@ impl Job {
             Arc::clone(&cancel),
             preempt,
             event_emits,
-        );
+        )
+        .with_preempt_flags(Arc::clone(&preempt_flags));
 
         let mut ready_bits = [0u64; 4];
         for &id in plan.initial_ready() {
@@ -1157,6 +1161,7 @@ impl Job {
             outputs,
             context,
             cancel,
+            preempt_flags,
             options,
             external_router,
             compute,
@@ -1929,7 +1934,7 @@ impl DagRunner {
             max_ready_width as usize,
             has_external,
         ) {
-            return Err(RunError::Poisoned);
+            return Err(RunError::Shutdown);
         }
 
         let mut done = lock(&job.done.0);
@@ -1948,7 +1953,7 @@ impl DagRunner {
                 let now = Instant::now();
                 if now >= deadline {
                     drop(done);
-                    self.retire_and_cancel_job(&job);
+                    self.retire_and_cancel_job_with_reason(&job, PREEMPT_BIT_TIMED_OUT);
                     slot_guard.active = false;
                     return Err(RunError::TimedOut {
                         waited: wait_timeout,
@@ -2016,8 +2021,7 @@ impl DagRunner {
         )?;
         let mut index = lock(&self.shared.index);
         if index.shutdown {
-            // Note: pool shutdown reuses `RunError::Poisoned` to keep the enum stable.
-            return Err(RunError::Poisoned);
+            return Err(RunError::Shutdown);
         }
         if index
             .admission
@@ -2068,7 +2072,7 @@ impl DagRunner {
                     };
                     drop(dropped_job);
                     drop(dropped_trace);
-                    return Err(RunError::Poisoned);
+                    return Err(RunError::Shutdown);
                 }
                 if require_workers && self.live_workers() == 0 {
                     let (wake_adm, wake_leases, dropped_job, dropped_trace) =
@@ -2094,7 +2098,7 @@ impl DagRunner {
                 {
                     index.admission.pending.remove(pos);
                 }
-                return Err(RunError::Poisoned);
+                return Err(RunError::Shutdown);
             }
             if require_workers && self.live_workers() == 0 {
                 let mut wake_adm = false;
@@ -2277,7 +2281,12 @@ impl DagRunner {
     }
 
     fn retire_and_cancel_job(&self, job: &Arc<Job>) {
+        self.retire_and_cancel_job_with_reason(job, PREEMPT_BIT_CANCELLED);
+    }
+
+    fn retire_and_cancel_job_with_reason(&self, job: &Arc<Job>, reason_bit: u8) {
         self.mark_slot_retiring(job.slot, job.job_id);
+        job.preempt_flags.fetch_or(reason_bit, Ordering::Release);
         job.cancel.store(true, Ordering::Release);
         cancel_in_flight_external(job);
     }
@@ -2418,8 +2427,7 @@ impl DagRunner {
         {
             let mut index = lock(&self.shared.index);
             if index.shutdown {
-                // Note: pool shutdown reuses `RunError::Poisoned` to keep the enum stable.
-                return Err(RunError::Poisoned);
+                return Err(RunError::Shutdown);
             }
             index.drain_count = index.drain_count.saturating_add(1);
             self.shared.draining.store(true, Ordering::Release);
@@ -2578,6 +2586,10 @@ impl Drop for DagRunner {
                 .collect()
         };
         for job in &live_jobs {
+            job.preempt_flags.fetch_or(
+                PREEMPT_BIT_SHUTDOWN | PREEMPT_BIT_CANCELLED,
+                Ordering::Release,
+            );
             job.cancel.store(true, Ordering::Release);
             cancel_in_flight_external(job);
         }
@@ -4540,7 +4552,7 @@ fn complete_external_request<const PROFILED: bool>(
     result: ExternalResult,
 ) -> bool {
     let Some(leased) = acquire_job_lease(shared, slot_idx, job_id) else {
-        drop(result.outcome);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result.outcome)));
         return false;
     };
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4759,6 +4771,10 @@ fn expire_external_deadlines<const PROFILED: bool>(
         }
 
         let id = entry.task;
+        if job.options.failure_policy == FailurePolicy::AbortRun {
+            job.preempt_flags
+                .fetch_or(PREEMPT_BIT_TIMED_OUT, Ordering::Release);
+        }
         push_external_span::<PROFILED>(
             job,
             rt,
@@ -5141,7 +5157,15 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 if let Some(local_prio) = highest_ready(&rt) {
                     let pool_top = shared.top_score.load(Ordering::Acquire);
                     if pool_top > pack_score(job.tier, local_prio as u8) {
+                        job.preempt_flags
+                            .fetch_or(PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
                         return false;
+                    }
+                    if (job.preempt_flags.load(Ordering::Acquire) & PREEMPT_BIT_HIGHER_PRIORITY)
+                        != 0
+                    {
+                        job.preempt_flags
+                            .fetch_and(!PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
                     }
                 }
                 let ready_started = if PROFILED && job.options.collect_worker_trace {

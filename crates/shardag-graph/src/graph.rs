@@ -693,6 +693,7 @@ pub(crate) struct BuilderCheckpoint {
     priorities: Vec<u8>,
     priority_explicit: Vec<bool>,
     task_phases: Vec<Option<TaskPhase>>,
+    skip: Vec<Option<SkipPolicy>>,
     external_inputs: BTreeSet<String>,
     retained_outputs: BTreeSet<(TaskId, String)>,
     retained_ids: BTreeSet<OutputId>,
@@ -740,6 +741,7 @@ impl DagBuilder {
             priorities: self.priorities.clone(),
             priority_explicit: self.priority_explicit.clone(),
             task_phases: self.task_phases.clone(),
+            skip: self.skip.clone(),
             external_inputs: self.external_inputs.clone(),
             retained_outputs: self.retained_outputs.clone(),
             retained_ids: self.retained_ids.clone(),
@@ -773,7 +775,7 @@ impl DagBuilder {
         self.reads.truncate(n);
         self.range_writes.truncate(n);
         self.range_reads.truncate(n);
-        self.skip.truncate(n);
+        self.skip = cp.skip;
         self.task_tags.truncate(n);
         self.after_task_tags.truncate(n);
         self.join_output_tags.truncate(n);

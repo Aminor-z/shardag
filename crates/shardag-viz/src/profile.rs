@@ -207,8 +207,9 @@ impl NodeAccumulator {
         } else {
             let mut samples = self.samples.clone();
             let len = samples.len();
-            let p50_idx = ((len as u128 * 50) / 100) as usize;
-            let p99_idx = (((len as u128 * 99) / 100) as usize).min(len - 1);
+            // Nearest-rank percentiles aligned with `parallel.rs::sorted_percentile_f32`.
+            let p50_idx = (((len - 1) as f64 * 0.50).round() as usize).min(len - 1);
+            let p99_idx = (((len - 1) as f64 * 0.99).round() as usize).min(len - 1);
             let (_, p50_val, right) = samples.select_nth_unstable(p50_idx);
             let p50 = *p50_val;
             let p99 = if p99_idx == p50_idx {
@@ -252,12 +253,12 @@ pub struct DagProfile {
 
 impl DagProfile {
     /// Build a profiler table for `dag`, retaining up to `sample_capacity` recent
-    /// samples per node (`0` is clamped to `1`).
+    /// samples per node (`0` disables per-node sample retention while keeping
+    /// aggregate counters and `min`/`max`).
     ///
-    /// Note: percentiles use floor indexing `(len * p / 100).min(len - 1)`,
-    /// which differs slightly from the nearest-rank formula used in `parallel.rs`.
+    /// Percentiles use nearest-rank indexing `((len - 1) * p).round()`, aligned
+    /// with `parallel.rs`.
     pub fn new(dag: &CompiledDag, sample_capacity: usize) -> Self {
-        let capacity = sample_capacity.max(1);
         let names = (0..dag.len())
             .map(|id| dag.task_key(TaskId::new(id)).to_string())
             .collect::<Vec<_>>();
@@ -266,7 +267,7 @@ impl DagProfile {
             .collect::<Vec<_>>();
         Self {
             runs: 0,
-            sample_capacity: capacity,
+            sample_capacity,
             names,
             nodes,
         }

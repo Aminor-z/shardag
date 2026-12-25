@@ -551,23 +551,18 @@ pub enum RunError {
         skipped: Vec<TaskId>,
     },
     /// A registered output was not retained in the report.
-    MissingOutput {
-        task: TaskId,
-    },
+    MissingOutput { task: TaskId },
+    /// Scheduler internal lock poisoned.
     Poisoned,
+    /// The worker pool is shutting down and cannot accept or continue this run.
+    Shutdown,
     /// Waiting for job completion exceeded `wait_timeout`.
-    TimedOut {
-        waited: Duration,
-    },
+    TimedOut { waited: Duration },
     /// All workers exited (panic/shutdown), so the job cannot complete.
-    WorkerDied {
-        live: usize,
-    },
+    WorkerDied { live: usize },
     /// A previous timed-out/aborted job still has workers holding a lease, or
     /// the runner's admission queue is full / sealed.
-    Busy {
-        active_workers: usize,
-    },
+    Busy { active_workers: usize },
     /// A job requested an admission resource that is not configured (capacity
     /// `0`) or exceeds the runner's total capacity.
     ResourceQuotaExceeded {
@@ -587,6 +582,7 @@ impl std::fmt::Display for RunError {
             ),
             RunError::MissingOutput { task } => write!(f, "output for task {task} is missing"),
             RunError::Poisoned => write!(f, "scheduler internal lock poisoned"),
+            RunError::Shutdown => write!(f, "scheduler worker pool is shutting down"),
             RunError::TimedOut { waited } => write!(
                 f,
                 "timed out waiting for job completion after {:.3}s",
@@ -621,6 +617,7 @@ impl RunError {
             RunError::TaskFailed { failure, .. } => Some(failure.id),
             RunError::MissingOutput { task } => Some(*task),
             RunError::Poisoned
+            | RunError::Shutdown
             | RunError::TimedOut { .. }
             | RunError::WorkerDied { .. }
             | RunError::Busy { .. }

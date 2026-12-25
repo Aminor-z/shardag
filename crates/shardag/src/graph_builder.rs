@@ -808,9 +808,9 @@ where
         self.registry
             .register_data_task_with_deps(name, deps, |ctx| {
                 if let Some(input) = ctx.env::<Vec<T>>() {
-                    DagRegistry::partition_input_slice(&input)
+                    DagRegistry::partition_input_arc(input)
                 } else if let Some(graph_env) = ctx.env::<GraphEnv<Vec<T>, E>>() {
-                    DagRegistry::partition_input_slice(&graph_env.input)
+                    DagRegistry::partition_input_arc(Arc::clone(&graph_env.input))
                 } else {
                     Err(TaskError::new(format!(
                         "missing graph input Vec<{}> (or GraphEnv<Vec<{}>, {}>)",

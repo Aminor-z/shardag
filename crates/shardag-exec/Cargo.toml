@@ -13,3 +13,7 @@ test-hooks = []
 [dependencies]
 shardag-graph.workspace = true
 shardag-plan.workspace = true
+
+[[test]]
+name = "subprocess_preempt"
+harness = false

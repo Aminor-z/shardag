@@ -102,3 +102,57 @@ fn task_observes_preemption_request_from_another_compute_dispatch() {
     runner.run_compiled(&compiled).unwrap();
     assert_eq!(yielded.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn compute_run_preemptible_stops_before_remaining_shards() {
+    let executor = ComputeExecutor::try_new(2).unwrap();
+    let cancel = AtomicBool::new(false);
+    let ran = AtomicUsize::new(0);
+    let completed = executor.run_preemptible(64, &cancel, |_| {
+        ran.fetch_add(1, Ordering::SeqCst);
+        cancel.store(true, Ordering::Release);
+    });
+    assert!(!completed, "dispatch should report preemption");
+    assert!(
+        ran.load(Ordering::SeqCst) < 64,
+        "preempted dispatch should stop launching remaining shards"
+    );
+}
+
+#[test]
+fn runner_timeout_signals_timed_out_preempt_reason() {
+    use shardag_exec::RunError;
+    use shardag_graph::PreemptReason;
+    use std::sync::Mutex;
+
+    let observed: Arc<Mutex<Option<PreemptReason>>> = Arc::new(Mutex::new(None));
+    let observed_w = Arc::clone(&observed);
+    let mut reg = DagRegistry::new("");
+    reg.register("wait_timeout", move |ctx| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Err(reason) = ctx.check_preempt() {
+                *observed_w.lock().unwrap() = Some(reason);
+                return Ok(output(1u32));
+            }
+            std::thread::yield_now();
+        }
+        Ok(output(0u32))
+    })
+    .unwrap();
+    let compiled = reg.compile().unwrap();
+    let runner = DagRunner::new(1).unwrap();
+    let err = runner
+        .run_compiled_with_timeout(
+            &compiled,
+            shardag_exec::RunOptions::default(),
+            Duration::from_millis(25),
+        )
+        .unwrap_err();
+    assert!(matches!(err, RunError::TimedOut { .. }));
+    let wait_end = Instant::now() + Duration::from_secs(2);
+    while observed.lock().unwrap().is_none() && Instant::now() < wait_end {
+        std::thread::yield_now();
+    }
+    assert_eq!(*observed.lock().unwrap(), Some(PreemptReason::TimedOut));
+}

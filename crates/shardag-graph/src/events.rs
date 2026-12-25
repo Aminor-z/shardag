@@ -434,12 +434,12 @@ impl EventBus {
     /// Advance to `step`, clear previous payloads, and reap expired keys in
     /// deterministic id order.
     ///
-    /// Calling with `step < self.step` is a no-op. Calling with `step == self.step`
-    /// clears transient payloads and resets the per-step new-key quota.
+    /// Calling with `step <= self.step` is a strict no-op (transient payloads
+    /// and per-step new-key quotas are preserved).
     /// Reaped slots whose `generation` has reached `u32::MAX` are permanently
     /// retired so stale handles can never alias a newly interned symbol.
     pub fn begin_step(&mut self, step: u64) {
-        if step < self.step {
+        if step <= self.step {
             return;
         }
         self.step = step;

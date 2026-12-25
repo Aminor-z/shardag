@@ -6,6 +6,7 @@ pub mod forkjoin;
 pub mod hetero;
 pub mod report;
 pub mod runner;
+pub mod subprocess;
 
 pub use compiled_graph::{CompiledGraph, GraphEnv};
 pub use compute::{
@@ -24,4 +25,8 @@ pub use report::{
 pub use runner::{
     AdmissionConfig, DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_WAIT_TIMEOUT, DagRunner, DagRunnerError,
     DagRunnerMode, FailurePolicy, OrderShim, RunOptions,
+};
+pub use subprocess::{
+    SubprocessBackend, SubprocessConfig, SubprocessRequest, SubprocessResponse,
+    run_subprocess_worker_loop, run_subprocess_worker_loop_with_limit,
 };

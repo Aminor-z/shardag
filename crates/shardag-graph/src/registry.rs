@@ -888,6 +888,26 @@ impl DagRegistry {
         self.register_data_task_with_deps(name, deps, source)
     }
 
+    /// Partition an owned vector using the registry's default shard layout without cloning.
+    pub fn partition_input<T>(items: Vec<T>) -> Result<ShardColumns<T>, TaskError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        Self::input_columns(items)
+    }
+
+    /// Partition an `Arc<Vec<T>>`, moving out of the vector when it is uniquely owned
+    /// (`Arc::strong_count == 1`) and cloning otherwise.
+    pub fn partition_input_arc<T>(items: Arc<Vec<T>>) -> Result<ShardColumns<T>, TaskError>
+    where
+        T: Any + Clone + Send + Sync + 'static,
+    {
+        match Arc::try_unwrap(items) {
+            Ok(vec) => Self::input_columns(vec),
+            Err(shared) => Self::input_slice_columns(&shared),
+        }
+    }
+
     /// Partition a borrowed slice using the registry's default shard layout.
     pub fn partition_input_slice<T>(items: &[T]) -> Result<ShardColumns<T>, TaskError>
     where

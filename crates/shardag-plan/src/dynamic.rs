@@ -65,6 +65,8 @@ pub enum DynamicError {
     NotAtStepBoundary,
     /// `max_graphs` or `max_registrations_per_step` was outside `1..=u32::MAX`.
     InvalidLimit { max_graphs: usize },
+    /// All `u32::MAX + 1` dynamic graph slots have been allocated and retired.
+    SlotSpaceExhausted,
 }
 
 impl std::fmt::Display for DynamicError {
@@ -89,6 +91,12 @@ impl std::fmt::Display for DynamicError {
                 write!(
                     f,
                     "dynamic graph limit / per-step quota {max_graphs} must be within 1..=u32::MAX"
+                )
+            }
+            DynamicError::SlotSpaceExhausted => {
+                write!(
+                    f,
+                    "dynamic graph GraphId space exhausted (u32::MAX + 1 slots)"
                 )
             }
         }
@@ -241,12 +249,13 @@ impl DynamicGraphs {
     }
 
     /// Fallible variant of [`Self::activate_due`] returning
-    /// [`DynamicError::NotAtStepBoundary`] instead of panicking.
+    /// [`DynamicError::NotAtStepBoundary`] or [`DynamicError::SlotSpaceExhausted`]
+    /// instead of panicking.
     pub fn try_activate_due(&mut self) -> Result<Vec<(GraphKey, GraphHandle)>, DynamicError> {
         if !self.at_boundary {
             return Err(DynamicError::NotAtStepBoundary);
         }
-        Ok(self.activate_due_inner())
+        self.activate_due_inner()
     }
 
     /// Activate pending graphs whose `activation_step <= self.step()`, ordered
@@ -258,9 +267,10 @@ impl DynamicGraphs {
             "dynamic graph activation must happen at a step boundary"
         );
         self.activate_due_inner()
+            .unwrap_or_else(|err| panic!("{err}"))
     }
 
-    fn activate_due_inner(&mut self) -> Vec<(GraphKey, GraphHandle)> {
+    fn activate_due_inner(&mut self) -> Result<Vec<(GraphKey, GraphHandle)>, DynamicError> {
         if self.budget_step != Some(self.step) {
             self.budget_step = Some(self.step);
             self.step_budget_remaining = self.max_registrations_per_step;
@@ -283,27 +293,31 @@ impl DynamicGraphs {
                 }
                 break;
             }
-            let ((_, key), compiled) = first_entry.remove_entry();
-            self.pending_keys.remove(&key);
             let (slot_id, generation) = if let Some(id) = self.free.pop() {
                 let slot = &mut self.slots[id as usize];
                 let generation = slot.generation.max(1);
+                (id, generation)
+            } else {
+                let index = u32::try_from(self.slots.len())
+                    .map_err(|_| DynamicError::SlotSpaceExhausted)?;
+                (index, 1)
+            };
+            let ((_, key), compiled) = first_entry.remove_entry();
+            self.pending_keys.remove(&key);
+            if (slot_id as usize) < self.slots.len() {
+                let slot = &mut self.slots[slot_id as usize];
                 slot.key = Some(key.clone());
                 slot.generation = generation;
                 slot.live = true;
                 slot.compiled = Some(compiled);
-                (id, generation)
             } else {
-                let index = u32::try_from(self.slots.len())
-                    .expect("dynamic graph GraphId space exhausted (u32::MAX + 1 slots)");
                 self.slots.push(Slot {
                     key: Some(key.clone()),
                     generation: 1,
                     live: true,
                     compiled: Some(compiled),
                 });
-                (index, 1)
-            };
+            }
             let handle = GraphHandle {
                 id: GraphId(slot_id),
                 generation,
@@ -312,7 +326,7 @@ impl DynamicGraphs {
             activated.push((key, handle));
             self.step_budget_remaining -= 1;
         }
-        activated
+        Ok(activated)
     }
 
     /// Close a dynamic graph and bump its slot generation so stale handles fail.

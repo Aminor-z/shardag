@@ -172,6 +172,11 @@ struct Lane {
     /// Set when a shard body panicked: remaining stages are skipped and the
     /// caller resumes the panic after every reader leaves.
     aborted: Padded<AtomicBool>,
+    /// Set when a preemptible dispatch's caller cancellation flag became true.
+    preempted: Padded<AtomicBool>,
+    /// Optional borrowed caller cancel flag valid while `_reader` is held;
+    /// cleared in `LaneCloseGuard::drop` after draining all readers.
+    cancel: AtomicPtr<AtomicBool>,
     /// Guards publication order: `job` may be swapped while `job_epoch` is 0;
     /// helpers only dereference it when `job_epoch == epoch`.
     job_epoch: AtomicU64,
@@ -197,6 +202,8 @@ impl Lane {
             job: AtomicPtr::new(std::ptr::null_mut()),
             closed: AtomicBool::new(true),
             aborted: Padded(AtomicBool::new(false)),
+            preempted: Padded(AtomicBool::new(false)),
+            cancel: AtomicPtr::new(std::ptr::null_mut()),
             job_epoch: AtomicU64::new(0),
             panic: Mutex::new(None),
             runner: AtomicPtr::new(std::ptr::null_mut()),
@@ -241,7 +248,7 @@ impl Lane {
         let completed = self.completed.load(Ordering::SeqCst);
         // Check `aborted` AFTER `completed` (SeqCst pairs with `run_shard`
         // `completed.fetch_add(Release)` + `fence(SeqCst)` + `pool_waiters.load(SeqCst)`).
-        if self.aborted.load(Ordering::Acquire) {
+        if self.aborted.load(Ordering::Acquire) || self.preempted.load(Ordering::Acquire) {
             return 0;
         }
         let stage = completed / shards;
@@ -271,7 +278,7 @@ impl Lane {
         // Check `aborted` AFTER `completed` (Acquire): `record_panic` stores
         // `aborted = true (Release)` before `completed.fetch_add(1, Release)`,
         // preventing stage `s+1` from running after a panic in stage `s`.
-        if self.aborted.load(Ordering::Acquire) {
+        if self.aborted.load(Ordering::Acquire) || self.preempted.load(Ordering::Acquire) {
             return None;
         }
         let stage = completed / shards;
@@ -700,6 +707,9 @@ impl Drop for LaneCloseGuard<'_> {
         self.lane.job.store(std::ptr::null_mut(), Ordering::Release);
         self.lane
             .runner
+            .store(std::ptr::null_mut(), Ordering::Release);
+        self.lane
+            .cancel
             .store(std::ptr::null_mut(), Ordering::Release);
         if self.published {
             self.shared
@@ -1202,25 +1212,63 @@ impl ComputeExecutor {
 
     #[cold]
     #[inline(never)]
+    /// Lane 0 dispatch with cooperative cancellation at shard boundaries.
+    ///
+    /// Returns `true` if all shards finished normally, or `false` if `cancel`
+    /// triggered before all shards started.
+    pub fn run_preemptible<F: Fn(usize) + Sync>(
+        &self,
+        parts: usize,
+        cancel: &AtomicBool,
+        f: F,
+    ) -> bool {
+        self.run_on_staged_preemptible(0, parts, 1, cancel, move |shard, _stage| f(shard))
+    }
+
+    /// Multi-stage dispatch with cooperative cancellation at shard boundaries.
+    ///
+    /// Returns `true` if all stages completed normally, or `false` if `cancel`
+    /// triggered before all shards started.
+    pub fn run_on_staged_preemptible<F: Fn(usize, usize) + Sync>(
+        &self,
+        lane_index: usize,
+        parts: usize,
+        stages: usize,
+        cancel: &AtomicBool,
+        f: F,
+    ) -> bool {
+        self.run_on_staged_with_cancel(lane_index, parts, stages, Some(cancel), f)
+    }
+
     fn run_on_staged_chunked<F: Fn(usize, usize) + Sync>(
         &self,
         lane_index: usize,
         parts: usize,
         stages: usize,
+        cancel: Option<&AtomicBool>,
         f: F,
-    ) {
+    ) -> bool {
         let num_chunks = POOL_MAX_SHARDS.min(parts);
         let base = parts / num_chunks;
         let rem = parts % num_chunks;
         let f_ref = &f;
-        self.run_on_staged_inner(lane_index, num_chunks, stages, move |chunk, stage| {
-            let start = chunk.saturating_mul(base).saturating_add(chunk.min(rem));
-            let len = base.saturating_add(usize::from(chunk < rem));
-            let end = start.saturating_add(len).min(parts);
-            for idx in start..end {
-                f_ref(idx, stage);
-            }
-        });
+        self.run_on_staged_inner(
+            lane_index,
+            num_chunks,
+            stages,
+            cancel,
+            move |chunk, stage| {
+                let start = chunk.saturating_mul(base).saturating_add(chunk.min(rem));
+                let len = base.saturating_add(usize::from(chunk < rem));
+                let end = start.saturating_add(len).min(parts);
+                for idx in start..end {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return;
+                    }
+                    f_ref(idx, stage);
+                }
+            },
+        )
     }
 
     fn run_on_staged<F: Fn(usize, usize) + Sync>(
@@ -1230,28 +1278,44 @@ impl ComputeExecutor {
         stages: usize,
         f: F,
     ) {
+        let _ = self.run_on_staged_with_cancel(lane_index, parts, stages, None, f);
+    }
+
+    fn run_on_staged_with_cancel<F: Fn(usize, usize) + Sync>(
+        &self,
+        lane_index: usize,
+        parts: usize,
+        stages: usize,
+        cancel: Option<&AtomicBool>,
+        f: F,
+    ) -> bool {
         if parts == 0 || stages == 0 {
-            return;
+            return true;
         }
         assert!(
             (1..=POOL_MAX_STAGES).contains(&stages),
             "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
         );
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return false;
+        }
         // Same-lane re-entrancy or inverted cross-lane nesting (`>= lane_index`)
         // could deadlock on `run_lock` / `LaneReader`; run sequentially inline.
         if lane_is_blocked_on_thread(executor_id(&self.shared), lane_index) {
             for stage in 0..stages {
                 for shard in 0..parts {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return false;
+                    }
                     f(shard, stage);
                 }
             }
-            return;
+            return true;
         }
         if parts > POOL_MAX_SHARDS {
-            self.run_on_staged_chunked(lane_index, parts, stages, f);
-            return;
+            return self.run_on_staged_chunked(lane_index, parts, stages, cancel, f);
         }
-        self.run_on_staged_inner(lane_index, parts, stages, f);
+        self.run_on_staged_inner(lane_index, parts, stages, cancel, f)
     }
 
     fn run_on_staged_inner<F: Fn(usize, usize) + Sync>(
@@ -1259,13 +1323,17 @@ impl ComputeExecutor {
         lane_index: usize,
         parts: usize,
         stages: usize,
+        cancel: Option<&AtomicBool>,
         f: F,
-    ) {
+    ) -> bool {
         let total = parts * stages;
         let _preempt = PreemptGuard::enter(&self.shared);
         let _dispatch_depth = DispatchDepthGuard::enter(executor_id(&self.shared), lane_index);
         let lane = &self.shared.lanes[lane_index];
         let _single_flight = pool_lock(&lane.run_lock);
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return false;
+        }
         if total == 1 {
             let trace = self
                 .shared
@@ -1294,7 +1362,7 @@ impl ComputeExecutor {
             if let Err(payload) = res {
                 resume_unwind(payload);
             }
-            return;
+            return cancel.is_none_or(|c| !c.load(Ordering::Acquire));
         }
         // `parts` is the number of shards, not the number of worker threads.
         let f_ref: &(dyn Fn(usize, usize) + Sync) = &f;
@@ -1339,6 +1407,11 @@ impl ComputeExecutor {
         }
         lane.completed.store(0, Ordering::Release);
         lane.aborted.store(false, Ordering::Release);
+        lane.preempted.store(false, Ordering::Release);
+        let cancel_ptr = cancel
+            .map(|c| c as *const AtomicBool as *mut AtomicBool)
+            .unwrap_or(std::ptr::null_mut());
+        lane.cancel.store(cancel_ptr, Ordering::Release);
         // Publish pointer and epoch while lane is still closed, then open the lane
         // so helpers never observe half-initialized shape/claimed/completed fields.
         lane.job
@@ -1384,7 +1457,12 @@ impl ComputeExecutor {
             }
             if lane.completed.load(Ordering::Acquire) >= total
                 || lane.aborted.load(Ordering::Acquire)
+                || lane.preempted.load(Ordering::Acquire)
+                || cancel.is_some_and(|c| c.load(Ordering::Acquire))
             {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    lane.preempted.store(true, Ordering::Release);
+                }
                 break;
             }
             if !self.shared.dead.is_empty()
@@ -1417,6 +1495,8 @@ impl ComputeExecutor {
             flush_trace(&self.shared, caller_slot, &mut local_trace);
         }
         let died = close_guard.died;
+        let was_preempted = lane.preempted.load(Ordering::Acquire)
+            || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         drop(close_guard);
         if lane.aborted.load(Ordering::Acquire) {
             resume_lane_panic(lane);
@@ -1424,6 +1504,7 @@ impl ComputeExecutor {
         if let Some(worker) = died {
             panic_worker_died(worker, parts);
         }
+        !was_preempted
     }
 
     pub fn job_derefs(&self) -> u64 {
@@ -1506,6 +1587,19 @@ fn run_shard(
     // caller only closes the lane after every shard has been claimed.
     let f = unsafe { &*job.f };
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
+    let cancel_ptr = lane.cancel.load(Ordering::Acquire);
+    if !cancel_ptr.is_null() {
+        // SAFETY: `cancel_ptr` stays valid until `LaneCloseGuard::drop` drains
+        // all `LaneReader`s, and workers/helpers hold a reader throughout `run_shard`.
+        if unsafe { &*cancel_ptr }.load(Ordering::Acquire) {
+            lane.preempted.store(true, Ordering::Release);
+            let _ = lane.completed.fetch_add(1, Ordering::Release);
+            if worker.is_some() {
+                wake_caller(lane);
+            }
+            return;
+        }
+    }
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
     let _ = catch_unwind(AssertUnwindSafe(|| f(shard, stage))).map_err(|payload| {
@@ -1518,7 +1612,17 @@ fn run_shard(
     let done = lane.completed.fetch_add(1, Ordering::Release) + 1;
     let shards = lane.shards_relaxed();
     let total = shards * lane.stages_relaxed();
-    if worker.is_some() && (done >= total || panicked) {
+    let preempted = if !cancel_ptr.is_null() {
+        // SAFETY: same `LaneReader` lifetime invariant as above.
+        let hit = unsafe { &*cancel_ptr }.load(Ordering::Acquire);
+        if hit {
+            lane.preempted.store(true, Ordering::Release);
+        }
+        hit
+    } else {
+        false
+    };
+    if worker.is_some() && (done >= total || panicked || preempted) {
         wake_caller(lane);
         return;
     }
