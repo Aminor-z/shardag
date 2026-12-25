@@ -163,8 +163,9 @@ where
     O: Any + Clone + Send + Sync + 'static,
 {
     /// Execute one run and return the registered output directly (zero-clone
-    /// input partitioning when a single [`DagGraph::input`] node is used
-    /// without `input_projected` or `disable_owned_input`).
+    /// input partitioning when a single [`DagGraph::input`] or
+    /// [`DagGraph::input_with_deps`] node is used without `input_projected`,
+    /// `register_input_with_env`, or `disable_owned_input`).
     #[inline]
     pub fn run(&self, input: I) -> Result<O, DagError> {
         let mut report = self.exec_report(input)?;
@@ -762,9 +763,9 @@ where
 {
     /// Run from a borrowed slice. Copies `input` into a `Vec<T>` once; when a
     /// single `DagGraph::input` / `input_with_deps` node is registered (without
-    /// `input_projected` or `disable_owned_input`), partitioning moves that
-    /// `Vec<T>` with no second clone. Otherwise `DagGraph::input` clones again
-    /// from `ctx.env`.
+    /// `input_projected`, `register_input_with_env`, or `disable_owned_input`),
+    /// partitioning moves that `Vec<T>` with no second clone. Otherwise
+    /// `DagGraph::input` clones again from `ctx.env`.
     #[inline]
     pub fn run_slice(&self, input: &[T]) -> Result<O, DagError> {
         self.run(input.to_vec())
@@ -909,8 +910,8 @@ where
     /// `run`, `run_owned`, `try_run_owned`, `run_report`, and `run_slice` move
     /// ownership directly via [`TaskContext::take_owned_input`] for zero-clone
     /// partitioning (rather than populating `ctx.env::<Vec<T>>()`). Multiple
-    /// input nodes, `input_projected`, `disable_owned_input`, `run_shared*`,
-    /// and `*_with_env` fall back to `ctx.env`.
+    /// input nodes, `input_projected`, `register_input_with_env`,
+    /// `disable_owned_input`, `run_shared*`, and `*_with_env` fall back to `ctx.env`.
     pub fn input(&mut self, name: &str) -> Result<DataHandle<ShardColumns<T>>, DagError> {
         self.input_with_deps(name, &[])
     }

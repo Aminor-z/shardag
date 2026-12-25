@@ -227,13 +227,22 @@ fn zero_sample_capacity_disables_sampling_and_percentiles_use_rounded_index() {
     par_win.record_stats(&lo);
     assert_eq!(par_win.snapshot().max_concurrency, 4);
 
-    // 5. Hand-constructed stats with workers == 0 are normalized to workers >= 1.
+    // 5. Hand-constructed stats with workers == 0 are normalized to workers >= 1,
+    //    drop out-of-range worker entries from total_cpu_busy, and exercise reset_for_workers(1).
     let mut zero_w = hi.clone();
     zero_w.workers = 0;
+    zero_w.elapsed = Duration::from_millis(10);
+    zero_w.per_worker[0].busy = Duration::from_millis(4);
+    zero_w.per_worker[1].busy = Duration::from_millis(5);
     let mut par_zw = shardag_viz::parallel::DagParallelProfile::new(0);
-    par_zw.record_stats(&zero_w);
+    par_zw.record_stats(&hi); // workers == 4
+    par_zw.record_stats(&zero_w); // resets down to workers == 1
     let zw_snap = par_zw.snapshot();
     assert_eq!(zw_snap.workers, 1);
     assert_eq!(zw_snap.per_worker.len(), 1);
     assert_eq!(zw_snap.max_concurrency, 4);
+    assert_eq!(
+        zw_snap.worker_utilization,
+        zw_snap.per_worker[0].utilization
+    );
 }

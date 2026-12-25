@@ -1461,6 +1461,10 @@ impl ComputeExecutor {
         for cursor in &lane.claimed[..stages] {
             cursor.store(0, Ordering::Release);
         }
+        if lane.aborted.load(Ordering::Relaxed) {
+            let stale = pool_lock(&lane.panic).take();
+            drop(stale);
+        }
         lane.completed.store(0, Ordering::Release);
         lane.aborted.store(false, Ordering::Release);
         lane.preempted.store(false, Ordering::Release);
@@ -1507,16 +1511,22 @@ impl ComputeExecutor {
                     wake_parked(&self.shared);
                 }
             }
-            let cancelled = cancel.is_cancelled();
-            if cancelled {
-                lane.preempted.store(true, Ordering::Release);
-                break;
-            }
             if lane.completed.load(Ordering::Acquire) >= total
                 || lane.aborted.load(Ordering::Acquire)
                 || lane.preempted.load(Ordering::Acquire)
             {
                 break;
+            }
+            match cancel.check_in_shard() {
+                Ok(true) => {
+                    lane.preempted.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(false) => {}
+                Err(payload) => {
+                    record_panic(lane, payload);
+                    break;
+                }
             }
             if !self.shared.dead.is_empty()
                 && (spins % DEATH_CHECK_EVERY == 0 || spins >= CALLER_SPIN)
@@ -1549,10 +1559,10 @@ impl ComputeExecutor {
         }
         let died = close_guard.died;
         drop(close_guard);
-        let was_preempted = lane.preempted.load(Ordering::Acquire) || cancel.is_cancelled();
         if lane.aborted.load(Ordering::Acquire) {
             resume_lane_panic(lane);
         }
+        let was_preempted = lane.preempted.load(Ordering::Acquire) || cancel.is_cancelled();
         if let Some(worker) = died {
             panic_worker_died(worker, parts);
         }

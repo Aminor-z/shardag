@@ -1286,9 +1286,11 @@ impl DagParallelProfile {
 
     /// Record already-computed stats. Useful for deterministic tests.
     ///
-    /// Note: if `stats.workers` differs from the previously recorded worker count,
-    /// all accumulated totals, per-worker counters, histograms, and samples are
-    /// automatically reset so metrics from incompatible pool sizes are never mixed.
+    /// Note: `stats.workers` is normalized to `stats.workers.max(1)` before
+    /// comparison, resetting, and capacity accumulation (so `0` and `1` are
+    /// treated as the same pool size `1`). If it differs from the previously
+    /// recorded worker count, all accumulated totals, per-worker counters,
+    /// histograms, samples, and peak `max_concurrency` are reset.
     pub fn record_stats(&mut self, stats: &DagParallelStats) {
         let workers = stats.workers.max(1);
         if self.workers != workers {

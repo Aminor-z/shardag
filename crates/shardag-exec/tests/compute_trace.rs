@@ -474,10 +474,39 @@ fn preempt_token_cancels_run_preemptible_with_bitmask() {
         executor.run_preemptible(4, &panic_sig, |_| {});
     }));
     assert!(panic_res.is_err());
-    // Owned pool remains fully reusable afterwards.
+    // Owned pool remains fully reusable and never retains the stale panic payload.
     let ok = AtomicUsize::new(0);
     executor.run(4, |_| {
         ok.fetch_add(1, Ordering::Relaxed);
     });
     assert_eq!(ok.load(Ordering::Relaxed), 4);
+    let fresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        executor.run(4, |_| panic!("fresh panic"));
+    }));
+    let fresh_msg = fresh
+        .expect_err("fresh panic must unwind")
+        .downcast_ref::<&str>()
+        .copied()
+        .unwrap_or("");
+    assert_eq!(fresh_msg, "fresh panic");
+
+    // External (lane-only) executor also isolates panicking CancelSignal without hanging.
+    let ext = Arc::new(ComputeExecutor::try_new_external(1).expect("external executor"));
+    let ext_help = Arc::clone(&ext);
+    let stop_ext = Arc::new(AtomicBool::new(false));
+    let stop_ext_c = Arc::clone(&stop_ext);
+    let helper = std::thread::spawn(move || {
+        while !stop_ext_c.load(Ordering::Acquire) {
+            if !ext_help.try_help_one(0) {
+                std::thread::yield_now();
+            }
+        }
+    });
+    let ext_sig = PanicAfterOne(AtomicUsize::new(0));
+    let ext_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ext.run_preemptible(4, &ext_sig, |_| {});
+    }));
+    stop_ext.store(true, Ordering::Release);
+    helper.join().unwrap();
+    assert!(ext_res.is_err());
 }
