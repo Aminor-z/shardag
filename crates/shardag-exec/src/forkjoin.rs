@@ -421,7 +421,7 @@ impl ForkJoin {
                 continue;
             }
             // 完成信号由「最后一个完成者」置位并按需 notify_one，超时只用于死亡检测粒度。
-            if park_for_finish(shared) {
+            if park_for_finish(shared, parts, epoch) {
                 break;
             }
         }
@@ -503,15 +503,18 @@ fn maybe_resume_panic(sh: &Shared) {
 #[cold]
 #[inline(never)]
 fn record_worker_panic(sh: &Shared, payload: Box<dyn std::any::Any + Send>) {
-    let mut slot = lock(&sh.panic);
-    if slot.is_none() {
-        *slot = Some(payload);
-    }
-    // 先置中止位再唤醒屏障等待者：所有参与者都必须走同一
-    // 条 abort 路径，绝不能让存活者继续下一个 stage（那会
-    // 在 stage 0 的半提交状态上继续写）。
-    sh.aborted.store(true, Ordering::Release);
-    {
+    let should_notify = {
+        let mut slot = lock(&sh.panic);
+        if slot.is_none() {
+            *slot = Some(payload);
+        }
+        // 先置中止位再唤醒屏障等待者：所有参与者都必须走同一
+        // 条 abort 路径，绝不能让存活者继续下一个 stage（那会
+        // 在 stage 0 的半提交状态上继续写）。
+        sh.aborted.store(true, Ordering::Release);
+        true
+    };
+    if should_notify {
         let _guard = lock(&sh.stage);
         sh.stage_cv.notify_all();
     }
@@ -519,11 +522,13 @@ fn record_worker_panic(sh: &Shared, payload: Box<dyn std::any::Any + Send>) {
 
 #[cold]
 #[inline(never)]
-fn park_for_finish(sh: &Shared) -> bool {
+fn park_for_finish(sh: &Shared, parts: usize, epoch: u64) -> bool {
     let guard = lock(&sh.done);
     sh.main_sleeping.store(true, Ordering::Release);
     fence(Ordering::SeqCst);
-    if sh.remaining.load(Ordering::Acquire) == 0 || sh.any_dead.load(Ordering::Acquire) {
+    if sh.remaining.load(Ordering::Acquire) == 0
+        || (sh.any_dead.load(Ordering::Acquire) && scan_dead_if_fatal(sh, parts, epoch).is_some())
+    {
         sh.main_sleeping.store(false, Ordering::Release);
         return sh.remaining.load(Ordering::Acquire) == 0;
     }
@@ -552,7 +557,7 @@ fn park_worker(sh: &Shared, w: usize, seen: u64) {
 
 /// 测试/故障注入：被点名的 worker 在下一个安全点 panic 退出。
 fn check_fault(w: usize, sh: &Shared) {
-    if sh.fault[w].swap(false, Ordering::AcqRel) {
+    if sh.fault[w].load(Ordering::Acquire) && sh.fault[w].swap(false, Ordering::AcqRel) {
         panic!("fork/join worker {w} 故障注入");
     }
 }
@@ -716,7 +721,7 @@ fn worker(w: usize, sh: Arc<Shared>) {
                     // so `scan_dead_if_fatal` observing `done_epoch[w] == e`
                     // guarantees this worker cannot issue a stale decrement into
                     // the next epoch after `WorkerDied`.
-                    let prev_remaining = sh.remaining.fetch_sub(1, Ordering::AcqRel);
+                    let prev_remaining = sh.remaining.fetch_sub(1, Ordering::Release);
                     sh.done_epoch[w].0.store(e, Ordering::Release);
                     if prev_remaining == 1 {
                         fence(Ordering::SeqCst);

@@ -522,7 +522,7 @@ impl ThreadedExternalBackend {
     {
         let deadline = Instant::now().checked_add(timeout);
         self.submit_fn_with_deadline(class, deadline, job)?
-            .wait_timeout(timeout)
+            .wait_until(deadline)
     }
 
     fn submit_fn_with_deadline<R, F>(
@@ -602,16 +602,20 @@ impl ThreadedExternalBackend {
                 compact_cancelled_tombstones(&mut guard, &mut stale_tombstones);
             }
             let id = req.request_id;
-            if guard.live_ids.contains_key(&id) {
-                return Err(
-                    TaskError::new(format!("external request id {id} is already live"))
-                        .with_code("external_duplicate_request_id"),
-                );
-            }
             let seq = guard.next_seq;
+            match guard.live_ids.entry(id) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return Err(TaskError::new(format!(
+                        "external request id {id} is already live"
+                    ))
+                    .with_code("external_duplicate_request_id"));
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(seq);
+                }
+            }
             guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
             guard.statuses.insert(seq, ReqStatus::Queued);
-            guard.live_ids.insert(id, seq);
             if let Some(cancel_fn) = direct_cancel {
                 guard.direct_cancels.insert(seq, cancel_fn);
             }
@@ -670,50 +674,37 @@ impl<R> ExternalCallHandle<R> {
     /// Poll for completion without blocking.
     pub fn try_recv(&self) -> Option<Result<R, TaskError>> {
         let mut guard = lock(&self.slot.result);
-        match std::mem::replace(&mut *guard, CallSlotState::Pending) {
-            CallSlotState::Ready(res) => {
-                *guard = CallSlotState::Taken;
-                Some(res)
-            }
-            other => {
-                *guard = other;
-                None
-            }
+        if !matches!(*guard, CallSlotState::Ready(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut *guard, CallSlotState::Taken) {
+            CallSlotState::Ready(res) => Some(res),
+            _ => unreachable!("verified Ready under lock"),
         }
     }
 
     /// Block until the request completes, is cancelled, or the backend shuts down.
     pub fn wait(self) -> Result<R, TaskError> {
-        let mut guard = lock(&self.slot.result);
-        loop {
-            match std::mem::replace(&mut *guard, CallSlotState::Pending) {
-                CallSlotState::Ready(res) => {
-                    *guard = CallSlotState::Taken;
-                    return res;
-                }
-                CallSlotState::Taken => {
-                    *guard = CallSlotState::Taken;
-                    return Err(TaskError::new("external call result already consumed")
-                        .with_code("external_result_consumed"));
-                }
-                CallSlotState::Pending => {}
-            }
-            guard = self.slot.cv.wait(guard).unwrap_or_else(recover_poisoned);
-        }
+        self.wait_until(None)
     }
 
     /// Wait up to `timeout` for completion; cancels the request on timeout.
     pub fn wait_timeout(self, timeout: Duration) -> Result<R, TaskError> {
-        let deadline = Instant::now().checked_add(timeout);
+        self.wait_until(Instant::now().checked_add(timeout))
+    }
+
+    /// Wait until an optional monotonic `deadline` for completion; cancels on expiry.
+    pub fn wait_until(self, deadline: Option<Instant>) -> Result<R, TaskError> {
         let mut guard = lock(&self.slot.result);
         loop {
-            match std::mem::replace(&mut *guard, CallSlotState::Pending) {
-                CallSlotState::Ready(res) => {
-                    *guard = CallSlotState::Taken;
-                    return res;
+            match &*guard {
+                CallSlotState::Ready(_) => {
+                    return match std::mem::replace(&mut *guard, CallSlotState::Taken) {
+                        CallSlotState::Ready(res) => res,
+                        _ => unreachable!("verified Ready under lock"),
+                    };
                 }
                 CallSlotState::Taken => {
-                    *guard = CallSlotState::Taken;
                     return Err(TaskError::new("external call result already consumed")
                         .with_code("external_result_consumed"));
                 }
@@ -1216,9 +1207,9 @@ struct PipelinedPoolState<Req, Resp> {
 
 /// Bounded consumer-pull worker pool implementing [`PipelinedBackend`].
 ///
-/// Workers pause pulling new requests when the completion buffer is full so
-/// memory stays strictly bounded. `poll` only notifies workers when the
-/// completion queue transitions out of the full state, avoiding notify storms.
+/// Workers pause pulling new requests when `completions.len() + in_flight >= completion_capacity`
+/// so memory stays strictly bounded. `poll` wakes up to `free_slots.min(requests.len())`
+/// workers whenever completions are drained and requests are waiting.
 pub struct ThreadedPipelinedBackend<Req, Resp> {
     state: Arc<(Mutex<PipelinedPoolState<Req, Resp>>, Condvar)>,
     handles: Mutex<Vec<JoinHandle<()>>>,

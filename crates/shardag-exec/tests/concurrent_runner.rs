@@ -813,3 +813,73 @@ fn drain_workers_is_refcounted_and_wakes_external_deadline_after_release() {
     ));
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn audit3b_u64_max_quota_and_env_drop_reentrancy() {
+    // 1. `u64::MAX` quota must not admit two jobs simultaneously or corrupt `used`.
+    let cfg = AdmissionConfig::new(2)
+        .with_max_pending_jobs(2)
+        .with_resource("mem", u64::MAX);
+    let runner = Arc::new(DagRunner::with_config(2, DagRunnerMode::Fast, cfg).unwrap());
+    let entered = Arc::new(Gate::new());
+    let release = Arc::new(Gate::new());
+    let mut b = DagBuilder::new();
+    b.add("hold", {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_| {
+            entered.open();
+            assert!(release.wait(Duration::from_secs(5)));
+            Ok(output(1u32))
+        }
+    });
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+    let r1 = Arc::clone(&runner);
+    let c1 = Arc::clone(&compiled);
+    let t1 = thread::spawn(move || {
+        let opts = RunOptions::default().with_resource("mem", u64::MAX);
+        r1.run_compiled_with(&c1, opts)
+    });
+    assert!(entered.wait(Duration::from_secs(2)));
+    let opts2 = RunOptions::default().with_resource("mem", u64::MAX);
+    let err2 = runner
+        .run_compiled_with_timeout(&compiled, opts2, Duration::from_millis(20))
+        .unwrap_err();
+    assert!(matches!(err2, RunError::TimedOut { .. }), "got {err2:?}");
+    release.open();
+    assert!(t1.join().unwrap().is_ok());
+    assert_eq!(runner.resource_usage().get("mem").copied(), Some(0));
+
+    // 2. Dropping `RunOptions.env` after a timed-out job must not self-deadlock
+    //    when its `Drop` calls `DagRunner` methods locking `shared.index`.
+    struct ReentrantEnv(Arc<DagRunner>, Arc<AtomicBool>);
+    impl Drop for ReentrantEnv {
+        fn drop(&mut self) {
+            let _ = self.0.active_jobs();
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+    let runner2 = Arc::new(DagRunner::new(1).unwrap());
+    let started = Arc::new(Gate::new());
+    let finish = Arc::new(Gate::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut b2 = DagBuilder::new();
+    b2.add("slow", {
+        let started = Arc::clone(&started);
+        let finish = Arc::clone(&finish);
+        move |_ctx| {
+            started.open();
+            assert!(finish.wait(Duration::from_secs(5)));
+            Ok(output(1u32))
+        }
+    });
+    let c2 = CompiledDag::compile(&b2.build().unwrap());
+    let env = Arc::new(ReentrantEnv(Arc::clone(&runner2), Arc::clone(&dropped)));
+    let opts = RunOptions::with_env(env);
+    let err = runner2
+        .run_compiled_with_timeout(&c2, opts, Duration::from_millis(30))
+        .unwrap_err();
+    assert!(matches!(err, RunError::TimedOut { .. }));
+    finish.open();
+    assert!(wait_until(Duration::from_secs(2), || dropped.load(Ordering::SeqCst)));
+}

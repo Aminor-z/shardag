@@ -69,6 +69,10 @@ where
     }
 
     /// Execute one run with explicit [`crate::runner::RunOptions`] and `input`.
+    ///
+    /// Note: `options.env` is replaced with `Some(Arc::new(input))`, and unlike
+    /// [`Self::run`] (which enables `collect_timings`), `options.collect_timings`
+    /// is respected as passed.
     #[inline]
     pub fn run_with_options(
         &self,
@@ -150,6 +154,57 @@ where
             env,
         });
         runner.run_compiled_with_env(&self.dag, combined)
+    }
+
+    /// Execute one run with [`GraphEnv`] and explicit [`crate::runner::RunOptions`].
+    ///
+    /// Note: `options.env` is replaced with `Arc::new(GraphEnv { input, env })`.
+    #[inline]
+    pub fn run_with_env_options(
+        &self,
+        input: I,
+        env: Arc<E>,
+        mut options: crate::runner::RunOptions,
+    ) -> Result<RunReport, RunError> {
+        options.env = Some(Arc::new(GraphEnv {
+            input: Arc::new(input),
+            env,
+        }));
+        self.runner.run_compiled_with(&self.dag, options)
+    }
+
+    /// Execute one run with [`GraphEnv`] and a bounded `wait_timeout`.
+    #[inline]
+    pub fn run_with_env_timeout(
+        &self,
+        input: I,
+        env: Arc<E>,
+        timeout: std::time::Duration,
+    ) -> Result<RunReport, RunError> {
+        let combined = Arc::new(GraphEnv {
+            input: Arc::new(input),
+            env,
+        });
+        self.runner.run_compiled_with_timeout(
+            &self.dag,
+            crate::runner::RunOptions::with_env(combined),
+            timeout,
+        )
+    }
+
+    /// Execute one run with [`GraphEnv`] and extract a `!Clone` typed output by value.
+    #[inline]
+    pub fn run_output_owned_with_env<T>(
+        &self,
+        input: I,
+        env: Arc<E>,
+        output: Output<T>,
+    ) -> Result<Result<T, shardag_graph::TaskError>, RunError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        let mut report = self.run_with_env(input, env)?;
+        Ok(report.take_output_owned(output))
     }
 
     /// Execute one run with [`GraphEnv`] and return a typed output directly

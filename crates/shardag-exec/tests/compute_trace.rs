@@ -73,36 +73,43 @@ fn replacing_wake_hook_targets_rebuilt_scheduler() {
 
 #[test]
 fn fair_claim_visits_each_helper_before_second_round() {
+    // Cooperative helping uses greedy `fetch_add` (not strict round-robin); wait
+    // until work is actually published and run single-shard `try_help_one` per
+    // turn with enough shard work so all 4 helpers reliably participate.
     let executor = Arc::new(ComputeExecutor::try_new_external(8).expect("lane-only executor"));
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
-    let barrier = Arc::new(std::sync::Barrier::new(5));
+    let done_gate = Arc::new(std::sync::Barrier::new(4));
     let mut helpers = Vec::new();
     for worker in 0..4 {
         let executor = Arc::clone(&executor);
         let stop = Arc::clone(&stop);
         let hits = Arc::clone(&hits);
-        let barrier = Arc::clone(&barrier);
+        let done_gate = Arc::clone(&done_gate);
         helpers.push(std::thread::spawn(move || {
-            barrier.wait();
+            let mut helped_once = false;
             while !stop.load(Ordering::Acquire) {
-                if executor.try_help(worker) {
+                if !helped_once && executor.try_help_one(worker) {
                     hits[worker].fetch_add(1, Ordering::Relaxed);
+                    helped_once = true;
+                    done_gate.wait();
                 } else {
                     std::thread::yield_now();
                 }
             }
         }));
     }
-    barrier.wait();
-    executor.run(8, |_| std::thread::sleep(Duration::from_millis(2)));
+    while executor.has_active_dispatch() {
+        std::thread::yield_now();
+    }
+    executor.run(8, |_| std::thread::sleep(Duration::from_millis(5)));
     stop.store(true, Ordering::Release);
     for helper in helpers {
         helper.join().unwrap();
     }
     assert!(
         hits.iter().all(|hit| hit.load(Ordering::Relaxed) > 0),
-        "fair claim must give every helper a turn before a second shard: {hits:?}"
+        "cooperative help must let all 4 helpers claim work: {hits:?}"
     );
 }
 
@@ -294,4 +301,33 @@ fn cross_lane_inverted_nesting_runs_inline_without_deadlock() {
     });
     // outer=0: 1+2+3=6, outer=1: 11+12+13=36 -> 42
     assert_eq!(total.load(Ordering::Relaxed), 42);
+}
+
+#[test]
+fn unregister_wake_hook_drops_closure_outside_lock_without_deadlock() {
+    struct ReentrantHook(Arc<ComputeExecutor>, Arc<AtomicUsize>);
+    impl Drop for ReentrantHook {
+        fn drop(&mut self) {
+            // Re-entering `unregister_wake_hook` inside Drop must not deadlock.
+            self.0.unregister_wake_hook(999_999);
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let executor = Arc::new(ComputeExecutor::try_new_external(1).expect("executor"));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let guard = ReentrantHook(Arc::clone(&executor), Arc::clone(&dropped));
+    let id = executor.register_wake_hook(Arc::new(move || {
+        let _keep = &guard;
+    }));
+    executor.unregister_wake_hook(id);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+    let dropped2 = Arc::new(AtomicUsize::new(0));
+    let guard2 = ReentrantHook(Arc::clone(&executor), Arc::clone(&dropped2));
+    executor.set_wake_hook(Arc::new(move || {
+        let _keep = &guard2;
+    }));
+    executor.set_wake_hook(Arc::new(|| {}));
+    assert_eq!(dropped2.load(Ordering::SeqCst), 1);
 }

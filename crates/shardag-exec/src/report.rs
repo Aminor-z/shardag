@@ -247,6 +247,13 @@ impl RunReport {
         self.get_slot(self.layout.slot(id, name)?)
     }
 
+    /// Remove a task's default output and return it without cloning when the
+    /// report owns the last reference.
+    #[inline]
+    pub fn take<T: Any + Send + Sync + Clone>(&mut self, id: TaskId) -> Option<T> {
+        self.take_named(id, DEFAULT_OUTPUT)
+    }
+
     /// Remove a named output and return it without cloning when the report
     /// owns the last reference. Falls back to a clone if another consumer still
     /// holds the `Arc`.
@@ -308,7 +315,7 @@ impl RunReport {
     fn take_slot_owned<T: Any + Send + Sync>(
         &mut self,
         slot: OutputSlot,
-        label: impl Fn() -> String,
+        label: impl FnOnce() -> String,
     ) -> Result<T, TaskError> {
         let Some(existing) = self.outputs.get(slot) else {
             return Err(TaskError::new(format!("{} has not been produced", label())));
@@ -328,7 +335,7 @@ impl RunReport {
             .expect("verified present before taking");
         let value = value
             .downcast::<T>()
-            .map_err(|_| TaskError::new(format!("{} type mismatch", label())))?;
+            .unwrap_or_else(|_| unreachable!("verified output type before taking"));
         match Arc::try_unwrap(value) {
             Ok(unwrapped) => Ok(unwrapped),
             Err(arc) => {
@@ -415,14 +422,20 @@ impl RunReport {
 
     #[inline]
     fn get_slot<T: Any + Send + Sync>(&self, slot: OutputSlot) -> Option<Arc<T>> {
-        self.outputs
-            .get(slot)
-            .cloned()
-            .and_then(|v| v.downcast::<T>().ok())
+        let existing = self.outputs.get(slot)?;
+        if !existing.as_ref().is::<T>() {
+            return None;
+        }
+        Arc::clone(existing).downcast::<T>().ok()
     }
 
     pub fn contains(&self, id: TaskId) -> bool {
         self.contains_named(id, DEFAULT_OUTPUT)
+    }
+
+    #[inline]
+    pub fn contains_output<T>(&self, output: Output<T>) -> bool {
+        self.contains(output.task())
     }
 
     pub fn contains_named(&self, id: TaskId, name: &str) -> bool {
