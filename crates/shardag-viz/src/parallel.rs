@@ -1638,8 +1638,9 @@ fn sorted_percentile_f32(values: &[f32], percentile: f32) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
-    let index = ((values.len() - 1) as f32 * percentile).round() as usize;
-    values[index.min(values.len() - 1)]
+    let index =
+        (((values.len() - 1) as f64 * percentile as f64).round() as usize).min(values.len() - 1);
+    values[index]
 }
 
 #[cfg(test)]

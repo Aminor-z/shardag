@@ -4774,6 +4774,7 @@ fn expire_external_deadlines<const PROFILED: bool>(
         if job.options.failure_policy == FailurePolicy::AbortRun {
             job.preempt_flags
                 .fetch_or(PREEMPT_BIT_TIMED_OUT, Ordering::Release);
+            job.cancel.store(true, Ordering::Release);
         }
         push_external_span::<PROFILED>(
             job,
@@ -5167,6 +5168,11 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                         job.preempt_flags
                             .fetch_and(!PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
                     }
+                } else if (job.preempt_flags.load(Ordering::Acquire) & PREEMPT_BIT_HIGHER_PRIORITY)
+                    != 0
+                {
+                    job.preempt_flags
+                        .fetch_and(!PREEMPT_BIT_HIGHER_PRIORITY, Ordering::Release);
                 }
                 let ready_started = if PROFILED && job.options.collect_worker_trace {
                     Some(after_lock.unwrap_or_else(Instant::now))

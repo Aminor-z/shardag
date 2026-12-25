@@ -18,6 +18,16 @@ fn worker_main() {
         b"spin" => loop {
             std::hint::spin_loop();
         },
+        b"grandchild" => {
+            // Spawn a grandchild inheriting stdout so only process-group killpg releases EOF.
+            let _ = std::process::Command::new("sleep")
+                .arg("60")
+                .stdout(std::process::Stdio::inherit())
+                .spawn();
+            loop {
+                std::hint::spin_loop();
+            }
+        }
         b"err" => Err("child rejected input".to_string()),
         b"crash" => std::process::exit(2),
         other => Ok(other.to_vec()),
@@ -182,6 +192,128 @@ fn test_hard_cancel_and_shutdown_drain() {
     assert_eq!(be.pending(), 0);
 }
 
+fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
+    // 1. Cancel + reuse request_id must preserve FIFO order (43 runs before reused 42).
+    let be = backend(1, 4);
+    let (order_tx, order_rx) = std::sync::mpsc::channel();
+    let tx_b = order_tx.clone();
+    let tx_c = order_tx.clone();
+    let tx_d = order_tx.clone();
+    be.submit(
+        ExternalSubmission {
+            request_id: 100,
+            generation: 1,
+            task: TaskId::new(0),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"spin".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(|_| {}),
+    )
+    .unwrap();
+    be.submit(
+        ExternalSubmission {
+            request_id: 42,
+            generation: 1,
+            task: TaskId::new(1),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"A".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_b.send((42u64, r.outcome.is_ok()));
+        }),
+    )
+    .unwrap();
+    be.submit(
+        ExternalSubmission {
+            request_id: 43,
+            generation: 1,
+            task: TaskId::new(2),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"B".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_c.send((43u64, r.outcome.is_ok()));
+        }),
+    )
+    .unwrap();
+    be.cancel(42);
+    be.submit(
+        ExternalSubmission {
+            request_id: 42,
+            generation: 2,
+            task: TaskId::new(3),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"C".to_vec())),
+            deadline: None,
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx_d.send((42u64, r.outcome.is_ok()));
+        }),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    be.cancel(100);
+    let first = order_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = order_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first, (43, true), "43 must execute before reused 42");
+    assert_eq!(second, (42, true));
+    be.shutdown();
+
+    // 2. respawn == false kills worker on cancel and rejects subsequent work with external_subprocess_dead.
+    let exe = std::env::current_exe().unwrap();
+    let no_respawn = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_workers(1)
+            .with_respawn(false),
+    )
+    .unwrap();
+    no_respawn
+        .submit(
+            ExternalSubmission {
+                request_id: 200,
+                generation: 1,
+                task: TaskId::new(0),
+                class: DeviceClass::Custom(1),
+                payload: Arc::new(SubprocessRequest::new(b"spin".to_vec())),
+                deadline: None,
+            },
+            CompletionSink::new(|_| {}),
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    no_respawn.cancel(200);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match no_respawn.call_bytes(b"after".to_vec(), Duration::from_millis(200)) {
+            Err(err) if err.code() == Some("external_subprocess_dead") => break,
+            Ok(_) => panic!("respawn=false must not respawn after cancel"),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+    }
+
+    // 3. On Unix, process-group killpg terminates grandchild inheriting stdout promptly.
+    #[cfg(unix)]
+    {
+        let gp_be = backend(1, 4);
+        let started = Instant::now();
+        let err = gp_be
+            .call_bytes(b"grandchild".to_vec(), Duration::from_millis(80))
+            .expect_err("grandchild must time out");
+        assert_eq!(err.code(), Some("external_timeout"));
+        gp_be.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "process-group killpg did not terminate grandchild promptly: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 fn main() {
     if std::env::var_os("SHARDAG_SUBPROC_WORKER").is_some() {
         worker_main();
@@ -191,5 +323,6 @@ fn main() {
     test_hard_timeout_kills_uncooperative_spin_and_respawns();
     test_error_and_crash_and_respawn();
     test_hard_cancel_and_shutdown_drain();
-    println!("subprocess_preempt: all 4 tests passed");
+    test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg();
+    println!("subprocess_preempt: all 5 tests passed");
 }

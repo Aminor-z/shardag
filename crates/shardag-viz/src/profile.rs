@@ -207,7 +207,7 @@ impl NodeAccumulator {
         } else {
             let mut samples = self.samples.clone();
             let len = samples.len();
-            // Nearest-rank percentiles aligned with `parallel.rs::sorted_percentile_f32`.
+            // Rounded-index percentile `round((len - 1) * p)` aligned with `parallel.rs::sorted_percentile_f32`.
             let p50_idx = (((len - 1) as f64 * 0.50).round() as usize).min(len - 1);
             let p99_idx = (((len - 1) as f64 * 0.99).round() as usize).min(len - 1);
             let (_, p50_val, right) = samples.select_nth_unstable(p50_idx);
@@ -256,8 +256,8 @@ impl DagProfile {
     /// samples per node (`0` disables per-node sample retention while keeping
     /// aggregate counters and `min`/`max`).
     ///
-    /// Percentiles use nearest-rank indexing `((len - 1) * p).round()`, aligned
-    /// with `parallel.rs`.
+    /// Percentiles use rounded-index calculation `((len - 1) * p).round()`,
+    /// aligned with `parallel.rs`.
     pub fn new(dag: &CompiledDag, sample_capacity: usize) -> Self {
         let names = (0..dag.len())
             .map(|id| dag.task_key(TaskId::new(id)).to_string())

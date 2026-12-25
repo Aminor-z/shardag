@@ -1210,12 +1210,11 @@ impl ComputeExecutor {
         self.run_on_staged(lane_index, parts, 1, move |shard, _stage| f(shard));
     }
 
-    #[cold]
-    #[inline(never)]
     /// Lane 0 dispatch with cooperative cancellation at shard boundaries.
     ///
-    /// Returns `true` if all shards finished normally, or `false` if `cancel`
-    /// triggered before all shards started.
+    /// `cancel` must be monotonic (once `true`, do not reset to `false` during
+    /// this dispatch). Returns `true` if the dispatch completed without
+    /// observing `cancel`, or `false` if `cancel` was observed before return.
     pub fn run_preemptible<F: Fn(usize) + Sync>(
         &self,
         parts: usize,
@@ -1227,8 +1226,9 @@ impl ComputeExecutor {
 
     /// Multi-stage dispatch with cooperative cancellation at shard boundaries.
     ///
-    /// Returns `true` if all stages completed normally, or `false` if `cancel`
-    /// triggered before all shards started.
+    /// `cancel` must be monotonic (once `true`, do not reset to `false` during
+    /// this dispatch). Returns `true` if the dispatch completed without
+    /// observing `cancel`, or `false` if `cancel` was observed before return.
     pub fn run_on_staged_preemptible<F: Fn(usize, usize) + Sync>(
         &self,
         lane_index: usize,
@@ -1240,6 +1240,8 @@ impl ComputeExecutor {
         self.run_on_staged_with_cancel(lane_index, parts, stages, Some(cancel), f)
     }
 
+    #[cold]
+    #[inline(never)]
     fn run_on_staged_chunked<F: Fn(usize, usize) + Sync>(
         &self,
         lane_index: usize,
@@ -1310,7 +1312,7 @@ impl ComputeExecutor {
                     f(shard, stage);
                 }
             }
-            return true;
+            return cancel.is_none_or(|c| !c.load(Ordering::Acquire));
         }
         if parts > POOL_MAX_SHARDS {
             return self.run_on_staged_chunked(lane_index, parts, stages, cancel, f);
@@ -1455,14 +1457,15 @@ impl ComputeExecutor {
                     wake_parked(&self.shared);
                 }
             }
+            let cancelled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            if cancelled {
+                lane.preempted.store(true, Ordering::Release);
+                break;
+            }
             if lane.completed.load(Ordering::Acquire) >= total
                 || lane.aborted.load(Ordering::Acquire)
                 || lane.preempted.load(Ordering::Acquire)
-                || cancel.is_some_and(|c| c.load(Ordering::Acquire))
             {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    lane.preempted.store(true, Ordering::Release);
-                }
                 break;
             }
             if !self.shared.dead.is_empty()
@@ -1587,7 +1590,9 @@ fn run_shard(
     // caller only closes the lane after every shard has been claimed.
     let f = unsafe { &*job.f };
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
-    let cancel_ptr = lane.cancel.load(Ordering::Acquire);
+    // `lane.cancel` is written before opening the lane and only read after
+    // `job_epoch` Acquire, so Relaxed suffices to load the pointer.
+    let cancel_ptr = lane.cancel.load(Ordering::Relaxed);
     if !cancel_ptr.is_null() {
         // SAFETY: `cancel_ptr` stays valid until `LaneCloseGuard::drop` drains
         // all `LaneReader`s, and workers/helpers hold a reader throughout `run_shard`.
@@ -1628,7 +1633,12 @@ fn run_shard(
     }
     // A stage barrier just flipped: helpers that scanned an empty queue while
     // waiting for it may have parked, and nobody publishes after stage 0.
-    if shards > 0 && done % shards == 0 && done < total && !lane.aborted.load(Ordering::Acquire) {
+    if shards > 0
+        && done % shards == 0
+        && done < total
+        && !lane.aborted.load(Ordering::Acquire)
+        && !lane.preempted.load(Ordering::Acquire)
+    {
         std::sync::atomic::fence(Ordering::SeqCst);
         wake_external_shared(shared);
         wake_parked(shared);

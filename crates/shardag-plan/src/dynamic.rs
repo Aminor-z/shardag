@@ -275,6 +275,20 @@ impl DynamicGraphs {
             self.budget_step = Some(self.step);
             self.step_budget_remaining = self.max_registrations_per_step;
         }
+        // Pre-check slot headroom so `SlotSpaceExhausted` fails atomically
+        // without partially activating earlier due entries.
+        let due_count = self
+            .pending
+            .keys()
+            .take_while(|(step, _)| *step <= self.step)
+            .count();
+        let to_activate = due_count.min(self.step_budget_remaining);
+        let new_slots_needed = to_activate.saturating_sub(self.free.len());
+        let max_slots = (u32::MAX as usize).saturating_add(1);
+        let available_new_slots = max_slots.saturating_sub(self.slots.len());
+        if new_slots_needed > available_new_slots {
+            return Err(DynamicError::SlotSpaceExhausted);
+        }
         let mut activated = Vec::new();
         while let Some(first_entry) = self.pending.first_entry() {
             if first_entry.key().0 > self.step {

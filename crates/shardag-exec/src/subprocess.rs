@@ -7,14 +7,20 @@
 //! worker process driven by [`run_subprocess_worker_loop`] and submit requests
 //! through [`SubprocessBackend`].
 //!
-//! Wire protocol (little-endian framing):
+//! Wire protocol (strictly half-duplex, little-endian framing):
 //! - Request (parent → child stdin): `[u64 request_id][u32 len][bytes]`
 //! - Response (child stdout → parent): `[u64 request_id][u8 status][u32 len][bytes]`
 //!   where `status == 0` carries the response payload and `status == 1` carries
 //!   a UTF-8 error message.
+//! - The child must read the complete request frame before writing the response
+//!   frame (otherwise large simultaneous writes could fill OS pipe buffers).
+//! - On Unix, each child runs in its own process group (`process_group(0)`) so
+//!   `cancel`/`timeout`/`shutdown` kills the entire group (including grandchildren
+//!   inheriting stdout/stdin). On non-Unix targets, only the direct child PID is
+//!   killed via `Child::kill()`.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -22,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shardag_graph::{DeviceClass, TaskError, TaskId, output};
+use shardag_graph::{DeviceClass, ExternalPayload, TaskError, TaskId, output};
 
 use crate::hetero::{
     CompletionSink, ExternalBackend, ExternalResult, ExternalSubmission, next_external_request_id,
@@ -134,19 +140,23 @@ struct WorkerProc {
 
 struct QueuedSubprocessReq {
     req: ExternalSubmission,
-    bytes: Vec<u8>,
     sink: CompletionSink,
-    cancelled: bool,
 }
 
 struct SubprocessState {
     config: SubprocessConfig,
+    next_seq: u64,
+    /// FIFO queue of monotonic sequence tokens (compacted on cancellation churn).
     queue: VecDeque<u64>,
+    /// Live queued payloads keyed by monotonic `seq`.
     queued: HashMap<u64, QueuedSubprocessReq>,
-    /// Maps live `request_id` to worker index while executing inside a child.
+    /// Maps live queued `request_id` to its `seq`.
+    queued_id_to_seq: HashMap<u64, u64>,
+    /// Maps live active `request_id` to worker index (covers `spawn_child` too).
     active_worker_by_id: HashMap<u64, usize>,
     workers: Vec<WorkerProc>,
     queued_count: usize,
+    live_workers: usize,
     shutdown: bool,
 }
 
@@ -154,8 +164,8 @@ struct SubprocessState {
 ///
 /// Active requests exceeding their deadline, cancelled via
 /// [`ExternalBackend::cancel`], or interrupted by [`ExternalBackend::shutdown`]
-/// are immediately terminated with `Child::kill()` (`SIGKILL` on Unix),
-/// preempting even tight CPU loops with no cooperative checkpoints.
+/// are immediately terminated (`killpg(..., SIGKILL)` on Unix, `Child::kill()`
+/// elsewhere), preempting even tight CPU loops with no cooperative checkpoints.
 pub struct SubprocessBackend {
     state: Arc<(Mutex<SubprocessState>, Condvar)>,
     reaper_cv: Arc<Condvar>,
@@ -170,8 +180,10 @@ impl SubprocessBackend {
         if config.queue_capacity == 0 {
             return Err("SubprocessBackend requires queue_capacity >= 1".to_string());
         }
-        if config.max_frame_bytes == 0 {
-            return Err("SubprocessBackend requires max_frame_bytes >= 1".to_string());
+        if config.max_frame_bytes == 0 || config.max_frame_bytes > isize::MAX as usize {
+            return Err(
+                "SubprocessBackend requires max_frame_bytes within 1..=isize::MAX".to_string(),
+            );
         }
         let workers_count = config.workers;
         let workers = (0..workers_count)
@@ -183,11 +195,14 @@ impl SubprocessBackend {
         let state = Arc::new((
             Mutex::new(SubprocessState {
                 config,
+                next_seq: 1,
                 queue: VecDeque::new(),
                 queued: HashMap::new(),
+                queued_id_to_seq: HashMap::new(),
                 active_worker_by_id: HashMap::new(),
                 workers,
                 queued_count: 0,
+                live_workers: workers_count,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -236,7 +251,7 @@ impl SubprocessBackend {
     }
 
     /// Direct non-DAG convenience call sending raw bytes and enforcing `timeout`
-    /// via OS-level kill (`SIGKILL` on Unix).
+    /// via OS-level kill (`killpg(..., SIGKILL)` on Unix).
     pub fn call_bytes(&self, bytes: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, TaskError> {
         let request_id = next_external_request_id();
         let deadline = Instant::now().checked_add(timeout);
@@ -246,9 +261,13 @@ impl SubprocessBackend {
         let sink = CompletionSink::new(move |res| {
             let mapped = match res.outcome {
                 Ok(outputs) => outputs
-                    .get(shardag_graph::DEFAULT_OUTPUT)
-                    .and_then(|v| v.downcast_ref::<SubprocessResponse>())
-                    .map(|r| r.bytes.clone())
+                    .into_parts()
+                    .0
+                    .and_then(|v| v.downcast::<SubprocessResponse>().ok())
+                    .map(|arc| match Arc::try_unwrap(arc) {
+                        Ok(resp) => resp.bytes,
+                        Err(shared) => shared.bytes.clone(),
+                    })
                     .ok_or_else(|| {
                         TaskError::new("subprocess response missing SubprocessResponse payload")
                             .with_code("external_payload_mismatch")
@@ -299,13 +318,17 @@ impl SubprocessBackend {
     }
 }
 
+fn payload_bytes(payload: &ExternalPayload) -> Option<&[u8]> {
+    if let Some(sr) = payload.downcast_ref::<SubprocessRequest>() {
+        Some(&sr.bytes)
+    } else {
+        payload.downcast_ref::<Vec<u8>>().map(Vec::as_slice)
+    }
+}
+
 impl ExternalBackend for SubprocessBackend {
     fn submit(&self, req: ExternalSubmission, sink: CompletionSink) -> Result<(), TaskError> {
-        let bytes = if let Some(sr) = req.payload.downcast_ref::<SubprocessRequest>() {
-            sr.bytes.clone()
-        } else if let Some(raw) = req.payload.downcast_ref::<Vec<u8>>() {
-            raw.clone()
-        } else {
+        let Some(bytes_len) = payload_bytes(&req.payload).map(<[u8]>::len) else {
             return Err(TaskError::new(
                 "SubprocessBackend expected SubprocessRequest or Vec<u8> payload",
             )
@@ -319,10 +342,12 @@ impl ExternalBackend for SubprocessBackend {
             if guard.shutdown {
                 return Err(err_shutdown());
             }
-            if bytes.len() > guard.config.max_frame_bytes || bytes.len() > u32::MAX as usize {
+            if guard.live_workers == 0 {
+                return Err(err_dead_pool());
+            }
+            if bytes_len > guard.config.max_frame_bytes || bytes_len > u32::MAX as usize {
                 return Err(TaskError::new(format!(
-                    "subprocess request size {} exceeds limit {}",
-                    bytes.len(),
+                    "subprocess request size {bytes_len} exceeds limit {}",
                     guard.config.max_frame_bytes
                 ))
                 .with_code("external_frame_too_large"));
@@ -331,24 +356,30 @@ impl ExternalBackend for SubprocessBackend {
                 return Err(TaskError::new("subprocess backend queue full")
                     .with_code("external_queue_full"));
             }
+            let tombstones = guard.queue.len().saturating_sub(guard.queued_count);
+            if guard.queue.len() >= guard.config.queue_capacity
+                && tombstones >= (guard.config.queue_capacity / 2).max(1)
+            {
+                let state_ref = &mut *guard;
+                state_ref
+                    .queue
+                    .retain(|seq| state_ref.queued.contains_key(seq));
+            }
             let id = req.request_id;
-            if guard.queued.contains_key(&id) || guard.active_worker_by_id.contains_key(&id) {
+            if guard.queued_id_to_seq.contains_key(&id)
+                || guard.active_worker_by_id.contains_key(&id)
+            {
                 return Err(
                     TaskError::new(format!("subprocess request id {id} is already live"))
                         .with_code("external_duplicate_request_id"),
                 );
             }
+            let seq = guard.next_seq;
+            guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
             guard.queued_count += 1;
-            guard.queue.push_back(id);
-            guard.queued.insert(
-                id,
-                QueuedSubprocessReq {
-                    req,
-                    bytes,
-                    sink,
-                    cancelled: false,
-                },
-            );
+            guard.queue.push_back(seq);
+            guard.queued_id_to_seq.insert(id, seq);
+            guard.queued.insert(seq, QueuedSubprocessReq { req, sink });
         }
         self.state.1.notify_one();
         Ok(())
@@ -358,10 +389,12 @@ impl ExternalBackend for SubprocessBackend {
     fn cancel(&self, request_id: u64) {
         let dropped = {
             let mut guard = lock(&self.state.0);
-            if let Some(mut entry) = guard.queued.remove(&request_id) {
-                entry.cancelled = true;
-                guard.queued_count = guard.queued_count.saturating_sub(1);
-                Some(entry)
+            if let Some(seq) = guard.queued_id_to_seq.remove(&request_id) {
+                let entry = guard.queued.remove(&seq);
+                if entry.is_some() {
+                    guard.queued_count = guard.queued_count.saturating_sub(1);
+                }
+                entry
             } else if let Some(&worker_idx) = guard.active_worker_by_id.get(&request_id) {
                 if let Some(worker) = guard.workers.get_mut(worker_idx)
                     && let Some(active) = worker.active.as_mut()
@@ -371,7 +404,7 @@ impl ExternalBackend for SubprocessBackend {
                         active.kill_reason = Some(KillReason::Cancelled);
                     }
                     if let Some(child) = worker.child.as_mut() {
-                        let _ = child.kill();
+                        kill_child_group(child);
                     }
                 }
                 None
@@ -379,22 +412,22 @@ impl ExternalBackend for SubprocessBackend {
                 None
             }
         };
-        drop(dropped);
+        if let Some(entry) = dropped {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(entry)));
+        }
     }
 
     #[cold]
     fn shutdown(&self) {
         let drained = shutdown_state(&self.state, &self.reaper_cv);
         for item in drained {
-            let _ = catch_unwind(AssertUnwindSafe(move || {
-                item.sink.complete(ExternalResult {
-                    request_id: item.req.request_id,
-                    generation: item.req.generation,
-                    outcome: Err(err_shutdown()),
-                    started_at: None,
-                    completed_at: Instant::now(),
-                });
-            }));
+            complete_safely(
+                item.sink,
+                item.req.request_id,
+                item.req.generation,
+                Err(err_shutdown()),
+                None,
+            );
         }
         let mut handles = lock(&self.handles);
         for h in handles.drain(..) {
@@ -409,6 +442,26 @@ impl Drop for SubprocessBackend {
     }
 }
 
+fn kill_child_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: POSIX `kill(-pgid, SIGKILL)` targets only the child's own
+            // dedicated process group created via `CommandExt::process_group(0)`.
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // SAFETY: `pid` is checked strictly positive and fits in `i32`.
+            unsafe {
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 fn shutdown_state(
     state: &(Mutex<SubprocessState>, Condvar),
     reaper_cv: &Condvar,
@@ -417,20 +470,23 @@ fn shutdown_state(
     {
         let mut guard = lock(&state.0);
         guard.shutdown = true;
-        while let Some(id) = guard.queue.pop_front() {
-            if let Some(item) = guard.queued.remove(&id) {
+        while let Some(seq) = guard.queue.pop_front() {
+            if let Some(item) = guard.queued.remove(&seq) {
                 guard.queued_count = guard.queued_count.saturating_sub(1);
-                if !item.cancelled {
-                    drained.push(item);
+                if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
+                    guard.queued_id_to_seq.remove(&item.req.request_id);
                 }
+                drained.push(item);
             }
         }
         for worker in &mut guard.workers {
-            if let Some(active) = worker.active.as_mut() {
+            if let Some(active) = worker.active.as_mut()
+                && active.kill_reason.is_none()
+            {
                 active.kill_reason = Some(KillReason::Shutdown);
             }
             if let Some(child) = worker.child.as_mut() {
-                let _ = child.kill();
+                kill_child_group(child);
             }
         }
     }
@@ -442,7 +498,7 @@ fn shutdown_state(
 fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_cv: Arc<Condvar>) {
     let mut guard = lock(&state.0);
     loop {
-        if guard.shutdown {
+        if guard.shutdown || guard.live_workers == 0 {
             return;
         }
         let now = Instant::now();
@@ -456,7 +512,7 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
                         active.kill_reason = Some(KillReason::TimedOut);
                     }
                     if let Some(child) = worker.child.as_mut() {
-                        let _ = child.kill();
+                        kill_child_group(child);
                     }
                 } else {
                     earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
@@ -477,12 +533,17 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
 }
 
 struct LiveProc {
-    stdin: ChildStdin,
+    stdin: BufWriter<ChildStdin>,
     stdout: ChildStdout,
 }
 
 fn spawn_child(config: &SubprocessConfig) -> io::Result<(Child, LiveProc)> {
     let mut cmd = Command::new(&config.program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.args(&config.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -503,7 +564,49 @@ fn spawn_child(config: &SubprocessConfig) -> io::Result<(Child, LiveProc)> {
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing child stdout"))?;
-    Ok((child, LiveProc { stdin, stdout }))
+    Ok((
+        child,
+        LiveProc {
+            stdin: BufWriter::new(stdin),
+            stdout,
+        },
+    ))
+}
+
+struct WorkerLiveGuard {
+    state: Arc<(Mutex<SubprocessState>, Condvar)>,
+    reaper_cv: Arc<Condvar>,
+}
+
+impl Drop for WorkerLiveGuard {
+    fn drop(&mut self) {
+        let mut drained = Vec::new();
+        {
+            let mut guard = lock(&self.state.0);
+            guard.live_workers = guard.live_workers.saturating_sub(1);
+            if guard.live_workers == 0 {
+                while let Some(seq) = guard.queue.pop_front() {
+                    if let Some(item) = guard.queued.remove(&seq) {
+                        guard.queued_count = guard.queued_count.saturating_sub(1);
+                        if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
+                            guard.queued_id_to_seq.remove(&item.req.request_id);
+                        }
+                        drained.push(item);
+                    }
+                }
+            }
+        }
+        self.reaper_cv.notify_all();
+        for item in drained {
+            complete_safely(
+                item.sink,
+                item.req.request_id,
+                item.req.generation,
+                Err(err_dead_pool()),
+                None,
+            );
+        }
+    }
 }
 
 fn subprocess_worker_loop(
@@ -511,22 +614,36 @@ fn subprocess_worker_loop(
     state: Arc<(Mutex<SubprocessState>, Condvar)>,
     reaper_cv: Arc<Condvar>,
 ) {
+    let _live = WorkerLiveGuard {
+        state: Arc::clone(&state),
+        reaper_cv: Arc::clone(&reaper_cv),
+    };
     let mut pipes: Option<LiveProc> = None;
     let mut config_cache: Option<SubprocessConfig> = None;
 
     loop {
-        let item = {
+        let picked = {
             let mut guard = lock(&state.0);
             if config_cache.is_none() {
                 config_cache = Some(guard.config.clone());
             }
             loop {
-                if let Some(id) = guard.queue.pop_front() {
-                    if let Some(item) = guard.queued.remove(&id) {
+                if let Some(seq) = guard.queue.pop_front() {
+                    if let Some(item) = guard.queued.remove(&seq) {
                         guard.queued_count = guard.queued_count.saturating_sub(1);
-                        if !item.cancelled {
-                            break Some(item);
+                        if guard.queued_id_to_seq.get(&item.req.request_id).copied() == Some(seq) {
+                            guard.queued_id_to_seq.remove(&item.req.request_id);
                         }
+                        // Atomically register as active BEFORE releasing `state.0`
+                        // so `cancel()` and `pending()` never miss the `spawn_child` window.
+                        let req_id = item.req.request_id;
+                        guard.active_worker_by_id.insert(req_id, worker_idx);
+                        guard.workers[worker_idx].active = Some(ActiveRequest {
+                            request_id: req_id,
+                            deadline: item.req.deadline,
+                            kill_reason: None,
+                        });
+                        break Some(item);
                     }
                     continue;
                 }
@@ -536,93 +653,132 @@ fn subprocess_worker_loop(
                 guard = state.1.wait(guard).unwrap_or_else(recover_poisoned);
             }
         };
-        let Some(item) = item else {
+        let Some(item) = picked else {
             kill_and_reap_worker(worker_idx, &state, &mut pipes);
             return;
         };
 
+        let req_id = item.req.request_id;
+        let generation = item.req.generation;
         let started_at = Instant::now();
         if item.req.deadline.is_some_and(|dl| started_at >= dl) {
+            clear_active(&state, worker_idx, req_id);
             complete_safely(
                 item.sink,
-                item.req.request_id,
-                item.req.generation,
+                req_id,
+                generation,
                 Err(err_timeout()),
                 Some(started_at),
             );
             continue;
+        }
+        let has_deadline = item.req.deadline.is_some();
+        if has_deadline {
+            reaper_cv.notify_one();
         }
 
         let config = config_cache.as_ref().expect("config cached");
         if pipes.is_none() {
             match spawn_child(config) {
                 Ok((child, live)) => {
-                    let mut guard = lock(&state.0);
-                    if guard.shutdown {
-                        drop(guard);
-                        let mut child = child;
-                        let _ = child.kill();
+                    let pre_killed = {
+                        let mut guard = lock(&state.0);
+                        let reason = if guard.shutdown {
+                            Some(KillReason::Shutdown)
+                        } else {
+                            guard.workers[worker_idx]
+                                .active
+                                .as_ref()
+                                .and_then(|a| a.kill_reason)
+                        };
+                        if let Some(reason) = reason {
+                            if guard.active_worker_by_id.get(&req_id).copied() == Some(worker_idx) {
+                                guard.active_worker_by_id.remove(&req_id);
+                            }
+                            guard.workers[worker_idx].active.take();
+                            Some((reason, child, live))
+                        } else {
+                            guard.workers[worker_idx].child = Some(child);
+                            pipes = Some(live);
+                            None
+                        }
+                    };
+                    if let Some((reason, mut child, live)) = pre_killed {
+                        drop(live);
+                        kill_child_group(&mut child);
                         let _ = child.wait();
-                        complete_safely(
-                            item.sink,
-                            item.req.request_id,
-                            item.req.generation,
-                            Err(err_shutdown()),
-                            Some(started_at),
-                        );
-                        return;
+                        match reason {
+                            KillReason::Cancelled => {
+                                let _ = catch_unwind(AssertUnwindSafe(move || drop(item)));
+                            }
+                            KillReason::TimedOut => {
+                                complete_safely(
+                                    item.sink,
+                                    req_id,
+                                    generation,
+                                    Err(err_timeout()),
+                                    Some(started_at),
+                                );
+                            }
+                            KillReason::Shutdown => {
+                                complete_safely(
+                                    item.sink,
+                                    req_id,
+                                    generation,
+                                    Err(err_shutdown()),
+                                    Some(started_at),
+                                );
+                            }
+                        }
+                        if matches!(reason, KillReason::Shutdown)
+                            || !config.respawn_on_kill_or_crash
+                        {
+                            return;
+                        }
+                        continue;
                     }
-                    guard.workers[worker_idx].child = Some(child);
-                    pipes = Some(live);
                 }
                 Err(err) => {
+                    clear_active(&state, worker_idx, req_id);
                     complete_safely(
                         item.sink,
-                        item.req.request_id,
-                        item.req.generation,
+                        req_id,
+                        generation,
                         Err(
                             TaskError::new(format!("failed to spawn subprocess worker: {err}"))
                                 .with_code("external_subprocess_spawn_failed"),
                         ),
                         Some(started_at),
                     );
+                    if !config.respawn_on_kill_or_crash {
+                        return;
+                    }
                     continue;
                 }
             }
         }
 
-        let req_id = item.req.request_id;
-        let has_deadline = item.req.deadline.is_some();
-        {
-            let mut guard = lock(&state.0);
+        // Re-check cancellation/shutdown right before writing the request frame.
+        let pre_write_reason = {
+            let guard = lock(&state.0);
             if guard.shutdown {
-                drop(guard);
-                kill_and_reap_worker(worker_idx, &state, &mut pipes);
-                complete_safely(
-                    item.sink,
-                    req_id,
-                    item.req.generation,
-                    Err(err_shutdown()),
-                    Some(started_at),
-                );
-                return;
+                Some(KillReason::Shutdown)
+            } else {
+                guard.workers[worker_idx]
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.kill_reason)
             }
-            guard.active_worker_by_id.insert(req_id, worker_idx);
-            guard.workers[worker_idx].active = Some(ActiveRequest {
-                request_id: req_id,
-                deadline: item.req.deadline,
-                kill_reason: None,
-            });
-        }
-        if has_deadline {
-            reaper_cv.notify_one();
-        }
-
-        let proc_io = pipes.as_mut().expect("child spawned");
-        let exchange_res =
-            write_request_frame(&mut proc_io.stdin, req_id, &item.bytes).and_then(|()| {
+        };
+        let exchange_res = if pre_write_reason.is_some() {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "preempted"))
+        } else {
+            let bytes = payload_bytes(&item.req.payload).expect("validated payload type");
+            let proc_io = pipes.as_mut().expect("child spawned");
+            write_request_frame(&mut proc_io.stdin, req_id, bytes).and_then(|()| {
                 read_response_frame(&mut proc_io.stdout, req_id, config.max_frame_bytes)
-            });
+            })
+        };
 
         let (kill_reason, broken) = {
             let mut guard = lock(&state.0);
@@ -632,7 +788,8 @@ fn subprocess_worker_loop(
             let reason = guard.workers[worker_idx]
                 .active
                 .take()
-                .and_then(|a| a.kill_reason);
+                .and_then(|a| a.kill_reason)
+                .or(pre_write_reason);
             (reason, exchange_res.is_err() || reason.is_some())
         };
 
@@ -640,29 +797,72 @@ fn subprocess_worker_loop(
             kill_and_reap_worker(worker_idx, &state, &mut pipes);
         }
 
-        let outcome = match (kill_reason, exchange_res) {
-            (Some(KillReason::Cancelled), _) => continue,
-            (Some(KillReason::TimedOut), _) => Err(err_timeout()),
-            (Some(KillReason::Shutdown), _) => Err(err_shutdown()),
-            (None, Ok(Ok(resp_bytes))) => Ok(output(SubprocessResponse { bytes: resp_bytes })),
-            (None, Ok(Err(msg))) => Err(TaskError::new(msg).with_code("external_subprocess_error")),
-            (None, Err(io_err)) => Err(TaskError::new(format!(
-                "subprocess worker terminated unexpectedly: {io_err}"
-            ))
-            .with_code("external_subprocess_crashed")),
-        };
-        complete_safely(
-            item.sink,
-            req_id,
-            item.req.generation,
-            outcome,
-            Some(started_at),
-        );
+        match (kill_reason, exchange_res) {
+            (Some(KillReason::Cancelled), _) => {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(item)));
+            }
+            (Some(KillReason::TimedOut), _) => {
+                complete_safely(
+                    item.sink,
+                    req_id,
+                    generation,
+                    Err(err_timeout()),
+                    Some(started_at),
+                );
+            }
+            (Some(KillReason::Shutdown), _) => {
+                complete_safely(
+                    item.sink,
+                    req_id,
+                    generation,
+                    Err(err_shutdown()),
+                    Some(started_at),
+                );
+            }
+            (None, Ok(Ok(resp_bytes))) => {
+                complete_safely(
+                    item.sink,
+                    req_id,
+                    generation,
+                    Ok(output(SubprocessResponse { bytes: resp_bytes })),
+                    Some(started_at),
+                );
+            }
+            (None, Ok(Err(msg))) => {
+                complete_safely(
+                    item.sink,
+                    req_id,
+                    generation,
+                    Err(TaskError::new(msg).with_code("external_subprocess_error")),
+                    Some(started_at),
+                );
+            }
+            (None, Err(io_err)) => {
+                complete_safely(
+                    item.sink,
+                    req_id,
+                    generation,
+                    Err(TaskError::new(format!(
+                        "subprocess worker terminated unexpectedly: {io_err}"
+                    ))
+                    .with_code("external_subprocess_crashed")),
+                    Some(started_at),
+                );
+            }
+        }
 
         if broken && !config.respawn_on_kill_or_crash {
             return;
         }
     }
+}
+
+fn clear_active(state: &(Mutex<SubprocessState>, Condvar), worker_idx: usize, req_id: u64) {
+    let mut guard = lock(&state.0);
+    if guard.active_worker_by_id.get(&req_id).copied() == Some(worker_idx) {
+        guard.active_worker_by_id.remove(&req_id);
+    }
+    guard.workers[worker_idx].active.take();
 }
 
 fn kill_and_reap_worker(
@@ -673,7 +873,7 @@ fn kill_and_reap_worker(
     pipes.take();
     let child = lock(&state.0).workers[worker_idx].child.take();
     if let Some(mut child) = child {
-        let _ = child.kill();
+        kill_child_group(&mut child);
         let _ = child.wait();
     }
 }
@@ -700,8 +900,10 @@ fn complete_safely(
 fn write_request_frame<W: Write>(w: &mut W, request_id: u64, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
-    w.write_all(&request_id.to_le_bytes())?;
-    w.write_all(&len.to_le_bytes())?;
+    let mut header = [0u8; 12];
+    header[0..8].copy_from_slice(&request_id.to_le_bytes());
+    header[8..12].copy_from_slice(&len.to_le_bytes());
+    w.write_all(&header)?;
     w.write_all(payload)?;
     w.flush()
 }
@@ -742,7 +944,7 @@ fn read_response_frame<R: Read>(
 
 /// Child-process entry loop matching [`SubprocessBackend`]'s framed stdin/stdout protocol.
 ///
-/// Returns `Ok(())` cleanly when the parent closes stdin.
+/// Returns `Ok(())` cleanly when the parent closes stdin at a frame boundary.
 pub fn run_subprocess_worker_loop<F>(handler: F) -> io::Result<()>
 where
     F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
@@ -758,21 +960,22 @@ pub fn run_subprocess_worker_loop_with_limit<F>(
 where
     F: FnMut(&[u8]) -> Result<Vec<u8>, String>,
 {
-    if max_frame_bytes == 0 {
+    if max_frame_bytes == 0 || max_frame_bytes > isize::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "max_frame_bytes must be >= 1",
+            "max_frame_bytes must be within 1..=isize::MAX",
         ));
     }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
-    let mut writer = io::BufWriter::new(stdout.lock());
+    let mut writer = BufWriter::new(stdout.lock());
     let mut header = [0u8; 12];
     loop {
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+        match reader.read(&mut header[..1]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => reader.read_exact(&mut header[1..])?,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
         let request_id = u64::from_le_bytes(header[0..8].try_into().expect("8 bytes"));
@@ -791,11 +994,30 @@ where
             Ok(bytes) => (STATUS_OK, bytes),
             Err(msg) => (STATUS_ERR, msg.into_bytes()),
         };
+        if body.len() > max_frame_bytes || body.len() > u32::MAX as usize {
+            let err_msg = format!(
+                "response frame {} exceeds max_frame_bytes {max_frame_bytes}",
+                body.len()
+            );
+            let err_bytes = err_msg.as_bytes();
+            let resp_len = u32::try_from(err_bytes.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "response too large"))?;
+            let mut out_hdr = [0u8; 13];
+            out_hdr[0..8].copy_from_slice(&request_id.to_le_bytes());
+            out_hdr[8] = STATUS_ERR;
+            out_hdr[9..13].copy_from_slice(&resp_len.to_le_bytes());
+            writer.write_all(&out_hdr)?;
+            writer.write_all(err_bytes)?;
+            writer.flush()?;
+            continue;
+        }
         let resp_len = u32::try_from(body.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "response too large"))?;
-        writer.write_all(&request_id.to_le_bytes())?;
-        writer.write_all(&[status])?;
-        writer.write_all(&resp_len.to_le_bytes())?;
+        let mut out_hdr = [0u8; 13];
+        out_hdr[0..8].copy_from_slice(&request_id.to_le_bytes());
+        out_hdr[8] = status;
+        out_hdr[9..13].copy_from_slice(&resp_len.to_le_bytes());
+        writer.write_all(&out_hdr)?;
         writer.write_all(&body)?;
         writer.flush()?;
     }
@@ -811,6 +1033,13 @@ fn err_timeout() -> TaskError {
 #[inline(never)]
 fn err_shutdown() -> TaskError {
     TaskError::new("subprocess backend shut down").with_code("external_shutdown")
+}
+
+#[cold]
+#[inline(never)]
+fn err_dead_pool() -> TaskError {
+    TaskError::new("subprocess backend has no live worker threads")
+        .with_code("external_subprocess_dead")
 }
 
 #[cold]
