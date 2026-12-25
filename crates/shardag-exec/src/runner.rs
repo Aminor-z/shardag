@@ -595,11 +595,17 @@ impl AdmissionState {
     }
 }
 
+struct ExclusivePoolTrace {
+    epoch: u64,
+    buffers: Vec<PoolSpanBuffer>,
+}
+
 struct PoolIndex {
     shutdown: bool,
-    draining: bool,
+    drain_count: usize,
     next_job_id: u64,
     next_ready_seq: u64,
+    next_trace_epoch: u64,
     slots: Vec<Option<SlotEntry>>,
     free_slots: Vec<usize>,
     ready_jobs: BTreeSet<PoolKey>,
@@ -618,9 +624,10 @@ impl PoolIndex {
         let free_slots = (0..cap).rev().collect();
         Self {
             shutdown: false,
-            draining: false,
+            drain_count: 0,
             next_job_id: 1,
             next_ready_seq: 1,
+            next_trace_epoch: 1,
             slots,
             free_slots,
             ready_jobs: BTreeSet::new(),
@@ -630,6 +637,11 @@ impl PoolIndex {
             exclusive_trace_owner: None,
             admission: AdmissionState::from_config(config),
         }
+    }
+
+    #[inline]
+    fn is_draining(&self) -> bool {
+        self.drain_count > 0
     }
 
     #[inline]
@@ -653,7 +665,7 @@ impl PoolIndex {
         let mut granted_any = false;
         let mut pos = 0;
         while pos < self.admission.pending.len() {
-            if self.shutdown || self.draining {
+            if self.shutdown || self.is_draining() {
                 break;
             }
             if self.admission.active_jobs >= self.admission.max_concurrent_jobs {
@@ -661,7 +673,7 @@ impl PoolIndex {
             }
             if self
                 .admission
-                .can_admit_pos(pos, self.draining, self.shutdown)
+                .can_admit_pos(pos, self.is_draining(), self.shutdown)
             {
                 let waiter = self
                     .admission
@@ -736,7 +748,11 @@ impl PoolIndex {
         };
         if self.exclusive_trace_owner == Some(job_id) {
             self.exclusive_trace_owner = None;
-            shared.trace_workers.store(false, Ordering::Release);
+            shared.trace_epoch.store(0, Ordering::Release);
+            *shared
+                .exclusive_trace
+                .write()
+                .unwrap_or_else(recover_poisoned) = None;
         }
         self.admission.release_resources(&claim);
         self.free_slots.push(slot_idx);
@@ -748,12 +764,14 @@ impl PoolIndex {
 
     fn disable_exclusive_trace(&mut self, shared: &PoolShared) {
         if self.exclusive_trace_owner.take().is_some() {
-            shared.trace_workers.store(false, Ordering::Release);
+            shared.trace_epoch.store(0, Ordering::Release);
+            *shared
+                .exclusive_trace
+                .write()
+                .unwrap_or_else(recover_poisoned) = None;
             for entry in self.slots.iter().flatten() {
                 if let SlotEntry::Active(slot) = entry {
-                    slot.job
-                        .used_exclusive_trace
-                        .store(false, Ordering::Release);
+                    *lock(&slot.job.pool_spans) = None;
                 }
             }
         }
@@ -778,7 +796,7 @@ struct PoolShared {
     pool_waiters: Padded<AtomicUsize>,
     /// Fast flag avoiding `compute.read()` when no compute executor is attached.
     has_compute: AtomicBool,
-    /// Mirror of `index.draining` for fast checks inside `work_job`.
+    /// Mirror of `index.drain_count > 0` for fast checks inside `work_job`.
     draining: AtomicBool,
     /// Unified CPU plane: optional lane-only [`ComputeExecutor`] whose shards
     /// are executed by idle DAG workers.
@@ -788,10 +806,10 @@ struct PoolShared {
     /// Previous `Profiled` runs' weighted bottom-level priority hints keyed by
     /// weak `CompiledPlan` identity.
     hints: Mutex<PriorityHintCache>,
-    /// Set only when exactly one `Profiled` job requested scheduler tracing.
-    trace_workers: AtomicBool,
-    /// Per-worker parked/compute intervals recorded while workers are between jobs.
-    pool_spans: Arc<Vec<PoolSpanBuffer>>,
+    /// Non-zero monotonic epoch while exactly one `Profiled` job owns pool tracing.
+    trace_epoch: AtomicU64,
+    /// Isolated per-epoch pool-level trace buffers (never reused across jobs).
+    exclusive_trace: RwLock<Option<Arc<ExclusivePoolTrace>>>,
     /// Number of live worker threads (decremented on exit or unwind).
     live: Padded<AtomicUsize>,
     /// Set on `DagRunner::drop`; stops all workers and cancels all live jobs.
@@ -886,10 +904,8 @@ struct Job {
     start: Instant,
     /// Per-worker trace buffers (avoids cross-worker mutex contention).
     worker_spans: Vec<Mutex<Vec<WorkerSpan>>>,
-    /// Per-worker pool-level parked/compute intervals shared with workers outside `work_job`.
-    pool_spans: Arc<Vec<PoolSpanBuffer>>,
-    /// True iff this job stayed the sole profiled tracing job for its run.
-    used_exclusive_trace: AtomicBool,
+    /// Private pool-level parked/compute trace owned by this job while solo.
+    pool_spans: Mutex<Option<Arc<ExclusivePoolTrace>>>,
     /// Actual count of outputs dropped early from `OutputStore` (avoids
     /// double-counting when a named consumer is skipped before its producer runs).
     released_outputs_dropped: AtomicUsize,
@@ -909,7 +925,6 @@ impl Job {
         preempt: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         priority_hints: Option<Arc<Vec<u8>>>,
-        pool_spans: Arc<Vec<PoolSpanBuffer>>,
         empty_events: &Arc<Mutex<EventStore>>,
         empty_event_emits: &Arc<Vec<Vec<(String, String)>>>,
         scratch: Option<RuntimeScratch>,
@@ -1096,8 +1111,7 @@ impl Job {
             compute,
             start: Instant::now(),
             worker_spans,
-            pool_spans,
-            used_exclusive_trace: AtomicBool::new(false),
+            pool_spans: Mutex::new(None),
             released_outputs_dropped: AtomicUsize::new(0),
             done: (Mutex::new(false), Condvar::new()),
             state: Mutex::new(runtime),
@@ -1343,8 +1357,8 @@ impl DagRunner {
             compute: RwLock::new(None),
             external_router: RwLock::new(None),
             hints: Mutex::new(PriorityHintCache::new(MAX_HINT_ENTRIES)),
-            trace_workers: AtomicBool::new(false),
-            pool_spans: Arc::new((0..workers).map(|_| Mutex::new(Vec::new())).collect()),
+            trace_epoch: AtomicU64::new(0),
+            exclusive_trace: RwLock::new(None),
             live: Padded(AtomicUsize::new(workers)),
             pool_cancel: AtomicBool::new(false),
             preempt: Arc::new(AtomicBool::new(false)),
@@ -1673,7 +1687,6 @@ impl DagRunner {
             Arc::clone(&self.shared.preempt),
             Arc::new(AtomicBool::new(false)),
             None,
-            Arc::clone(&self.shared.pool_spans),
             &self.empty_events,
             &self.empty_event_emits,
             scratch,
@@ -1755,7 +1768,6 @@ impl DagRunner {
             Arc::clone(&self.shared.preempt),
             Arc::new(AtomicBool::new(false)),
             priority_hints,
-            Arc::clone(&self.shared.pool_spans),
             &self.empty_events,
             &self.empty_event_emits,
             scratch,
@@ -1860,7 +1872,7 @@ impl DagRunner {
         if index.shutdown {
             return Err(RunError::Poisoned);
         }
-        let can_try_now = !index.draining
+        let can_try_now = !index.is_draining()
             && index.admission.active_jobs < index.admission.max_concurrent_jobs
             && index.admission.claim_fits(&claim);
         if can_try_now {
@@ -1879,7 +1891,7 @@ impl DagRunner {
                 .push_back(PendingWaiter { id, claim });
             if index
                 .admission
-                .can_admit_pos(pos, index.draining, index.shutdown)
+                .can_admit_pos(pos, index.is_draining(), index.shutdown)
             {
                 let waiter = index
                     .admission
@@ -2045,12 +2057,20 @@ impl DagRunner {
                 && self.mode == DagRunnerMode::Profiled
                 && job.options.collect_worker_trace
             {
+                let epoch = index.next_trace_epoch;
+                index.next_trace_epoch = epoch.wrapping_add(1).max(1);
+                let trace = Arc::new(ExclusivePoolTrace {
+                    epoch,
+                    buffers: (0..self.workers).map(|_| Mutex::new(Vec::new())).collect(),
+                });
                 index.exclusive_trace_owner = Some(job.job_id);
-                job.used_exclusive_trace.store(true, Ordering::Release);
-                for spans in self.shared.pool_spans.iter() {
-                    lock(spans).clear();
-                }
-                self.shared.trace_workers.store(true, Ordering::Release);
+                *lock(&job.pool_spans) = Some(Arc::clone(&trace));
+                *self
+                    .shared
+                    .exclusive_trace
+                    .write()
+                    .unwrap_or_else(recover_poisoned) = Some(trace);
+                self.shared.trace_epoch.store(epoch, Ordering::Release);
             } else {
                 index.disable_exclusive_trace(&self.shared);
             }
@@ -2220,7 +2240,7 @@ impl DagRunner {
             if index.shutdown {
                 return Err(RunError::Poisoned);
             }
-            index.draining = true;
+            index.drain_count = index.drain_count.saturating_add(1);
             self.shared.draining.store(true, Ordering::Release);
         }
         let _drain_guard = DrainGuard(&self.shared);
@@ -2320,11 +2340,19 @@ impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
         let (wake_adm, wake_workers) = {
             let mut index = lock(&self.0.index);
-            index.draining = false;
-            self.0.draining.store(false, Ordering::Release);
-            let granted = index.admit_next_waiters();
-            let wake_workers = !index.ready_jobs.is_empty() && index.pool_waiters > 0;
-            (granted, wake_workers)
+            index.drain_count = index.drain_count.saturating_sub(1);
+            let still_draining = index.is_draining();
+            self.0.draining.store(still_draining, Ordering::Release);
+            if still_draining {
+                (false, false)
+            } else {
+                let granted = index.admit_next_waiters();
+                let wake_workers = index.pool_waiters > 0
+                    && (!index.ready_jobs.is_empty()
+                        || index.peek_live_deadline().is_some()
+                        || self.0.has_compute.load(Ordering::Acquire));
+                (granted, wake_workers)
+            }
         };
         if wake_adm {
             self.0.admission_cv.notify_all();
@@ -2342,7 +2370,7 @@ impl Drop for DagRunner {
         let live_jobs: Vec<Arc<Job>> = {
             let mut index = lock(&self.shared.index);
             index.shutdown = true;
-            index.draining = true;
+            index.drain_count = index.drain_count.saturating_add(1);
             self.shared.draining.store(true, Ordering::Release);
             index.ready_jobs.clear();
             index.sync_top_score(&self.shared.top_score);
@@ -3247,8 +3275,8 @@ fn collect_report<const PROFILED: bool>(
             let mut local = std::mem::take(&mut *lock(spans));
             spans_out.append(&mut local);
         }
-        if job.used_exclusive_trace.load(Ordering::Acquire) {
-            for (worker, pool_buf) in job.pool_spans.iter().enumerate() {
+        if let Some(trace) = lock(&job.pool_spans).take() {
+            for (worker, pool_buf) in trace.buffers.iter().enumerate() {
                 let pool_spans = std::mem::take(&mut *lock(pool_buf));
                 for (started, ended, phase) in pool_spans {
                     if ended <= job.start {
@@ -3297,25 +3325,33 @@ fn collect_report<const PROFILED: bool>(
 }
 
 #[inline]
-fn pool_trace_now<const PROFILED: bool>(shared: &PoolShared) -> Option<Instant> {
-    if PROFILED && shared.trace_workers.load(Ordering::Acquire) {
-        Some(Instant::now())
-    } else {
-        None
+fn pool_trace_now<const PROFILED: bool>(shared: &PoolShared) -> Option<(u64, Instant)> {
+    if PROFILED {
+        let epoch = shared.trace_epoch.load(Ordering::Acquire);
+        if epoch != 0 {
+            return Some((epoch, Instant::now()));
+        }
     }
+    None
 }
 
 fn push_pool_span<const PROFILED: bool>(
     shared: &PoolShared,
     worker: usize,
-    started: Option<Instant>,
+    started: Option<(u64, Instant)>,
     ended: Instant,
     phase: WorkerPhase,
 ) {
     if PROFILED
-        && let Some(started) = started
-        && shared.trace_workers.load(Ordering::Acquire)
-        && let Some(buf) = shared.pool_spans.get(worker)
+        && let Some((epoch, started)) = started
+        && shared.trace_epoch.load(Ordering::Acquire) == epoch
+        && let Some(trace) = shared
+            .exclusive_trace
+            .read()
+            .unwrap_or_else(recover_poisoned)
+            .as_ref()
+            .filter(|t| t.epoch == epoch)
+        && let Some(buf) = trace.buffers.get(worker)
     {
         lock(buf).push((started, ended, phase));
     }
@@ -3455,12 +3491,12 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
             if let Some(compute) = compute.as_ref() {
                 let status = compute.try_help_one_status(worker);
                 let helped = status == HelpOutcome::Helped;
-                if PROFILED && let Some(started) = compute_started {
+                if PROFILED && compute_started.is_some() {
                     let ended = Instant::now();
                     push_pool_span::<PROFILED>(
                         shared,
                         worker,
-                        Some(started),
+                        compute_started,
                         ended,
                         if helped {
                             WorkerPhase::Compute
@@ -3495,7 +3531,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                 drop(index);
                 panic!("dag worker {worker} fault injection");
             }
-            let picked = if index.draining {
+            let picked = if index.is_draining() {
                 None
             } else {
                 index.ready_jobs.first().copied()
@@ -3550,7 +3586,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                     }
                 }
                 None => {
-                    if !index.draining
+                    if !index.is_draining()
                         && compute
                             .as_ref()
                             .is_some_and(|compute| compute.has_available_work())
@@ -3559,7 +3595,7 @@ fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
                         std::hint::spin_loop();
                         continue;
                     }
-                    let next_dl = if index.draining {
+                    let next_dl = if index.is_draining() {
                         None
                     } else {
                         index

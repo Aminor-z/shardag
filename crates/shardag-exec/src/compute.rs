@@ -238,27 +238,23 @@ impl Lane {
     /// is done or the next stage barrier has not turned over yet.
     #[inline]
     fn claimable(&self) -> usize {
-        if self.aborted.load(Ordering::Acquire) {
-            return 0;
-        }
         let shards = self.shards();
         if shards == 0 {
             return 0;
         }
         let stages = self.stages().min(POOL_MAX_STAGES);
         let completed = self.completed.load(Ordering::Acquire);
-        let mut claimable = 0;
-        let start_stage = completed / shards;
-        for stage in start_stage..stages {
-            if stage > 0 && completed < stage * shards {
-                break;
-            }
-            let taken = self.claimed[stage].load(Ordering::Acquire);
-            if taken < shards {
-                claimable += shards - taken;
-            }
+        // Check `aborted` AFTER `completed` (Acquire) so any panic that
+        // bumped `completed` past a stage boundary is guaranteed visible here.
+        if self.aborted.load(Ordering::Acquire) {
+            return 0;
         }
-        claimable
+        let stage = completed / shards;
+        if stage >= stages {
+            return 0;
+        }
+        let taken = self.claimed[stage].load(Ordering::Acquire);
+        shards.saturating_sub(taken)
     }
 
     /// Claim exactly one `(shard, stage)` pair, or `None` when the queue is
@@ -269,9 +265,6 @@ impl Lane {
     /// stage `s-1` completed (`completed >= s*shards`) — the stage barrier.
     #[inline]
     fn claim(&self) -> Option<(usize, usize)> {
-        if self.aborted.load(Ordering::Acquire) {
-            return None;
-        }
         // Callers either own the dispatch or already observed `job_epoch == epoch`
         // with Acquire, so the immutable-per-dispatch shape may be read Relaxed.
         let shards = self.shards_relaxed();
@@ -280,23 +273,25 @@ impl Lane {
         }
         let stages = self.stages_relaxed().min(POOL_MAX_STAGES);
         let completed = self.completed.load(Ordering::Acquire);
-        let start_stage = completed / shards;
-        if start_stage >= stages {
+        // Check `aborted` AFTER `completed` (Acquire): `record_panic` stores
+        // `aborted = true (Release)` before `completed.fetch_add(1, Release)`,
+        // preventing stage `s+1` from running after a panic in stage `s`.
+        if self.aborted.load(Ordering::Acquire) {
             return None;
         }
-        for stage in start_stage..stages {
-            if stage > 0 && completed < stage * shards {
-                break;
-            }
-            if self.claimed[stage].load(Ordering::Relaxed) >= shards {
-                continue;
-            }
-            let shard = self.claimed[stage].fetch_add(1, Ordering::AcqRel);
-            if shard < shards {
-                return Some((shard, stage));
-            }
+        let stage = completed / shards;
+        if stage >= stages {
+            return None;
         }
-        None
+        if self.claimed[stage].load(Ordering::Relaxed) >= shards {
+            return None;
+        }
+        let shard = self.claimed[stage].fetch_add(1, Ordering::AcqRel);
+        if shard < shards {
+            Some((shard, stage))
+        } else {
+            None
+        }
     }
 }
 
@@ -489,6 +484,10 @@ fn wake_parked(shared: &PoolShared) {
     if !shared.has_owned_workers {
         return;
     }
+    shared
+        .last_publish_nanos
+        .0
+        .store(shared.origin.elapsed().as_nanos() as u64, Ordering::Relaxed);
     shared.publish_seq.fetch_add(1, Ordering::Release);
     std::sync::atomic::fence(Ordering::SeqCst);
     if shared.publish_sleepers.load(Ordering::Acquire) > 0 {
@@ -532,33 +531,65 @@ impl Drop for LaneReader<'_> {
 }
 
 thread_local! {
-    /// Bitmask of lanes currently executing on this thread (caller, owned worker,
-    /// or helping external worker). Used to prevent single-lane re-entrancy deadlocks.
-    static ACTIVE_LANE_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Per-executor bitmask of lanes currently executing on this thread
+    /// (caller, owned worker, or helping external worker). Enforces strict
+    /// `0 -> 1` cross-lane ordering and prevents single-lane re-entrancy
+    /// deadlocks without false collisions across distinct executors.
+    static ACTIVE_LANES: std::cell::RefCell<Vec<(usize, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline]
-fn lane_is_active_on_thread(lane_index: usize) -> bool {
-    ACTIVE_LANE_MASK.with(|mask| (mask.get() & (1u8 << lane_index)) != 0)
+fn executor_id(shared: &Arc<PoolShared>) -> usize {
+    Arc::as_ptr(shared) as usize
+}
+
+/// True if this thread already holds a lane `>= lane_index` on `exec_id`.
+///
+/// Using `>= lane_index` enforces strict ascending lane order (`0 -> 1`),
+/// preventing both same-lane re-entrancy deadlocks and cross-lane AB-BA /
+/// `LaneReader`-`run_lock` deadlocks.
+#[inline]
+fn lane_is_blocked_on_thread(exec_id: usize, lane_index: usize) -> bool {
+    let blocked_mask = !((1u8 << lane_index) - 1);
+    ACTIVE_LANES.with(|entries| {
+        let entries = entries.borrow();
+        if entries.is_empty() {
+            return false;
+        }
+        entries
+            .iter()
+            .any(|&(id, mask)| id == exec_id && (mask & blocked_mask) != 0)
+    })
 }
 
 struct DispatchDepthGuard {
+    exec_id: usize,
     prev_mask: u8,
     prev_global: bool,
+    was_present: bool,
 }
 
 impl DispatchDepthGuard {
     #[inline]
-    fn enter(lane_index: usize) -> Self {
-        let prev_mask = ACTIVE_LANE_MASK.with(|mask| {
-            let prev = mask.get();
-            mask.set(prev | (1u8 << lane_index));
-            prev
+    fn enter(exec_id: usize, lane_index: usize) -> Self {
+        let bit = 1u8 << lane_index;
+        let (prev_mask, was_present) = ACTIVE_LANES.with(|entries| {
+            let mut entries = entries.borrow_mut();
+            if let Some(entry) = entries.iter_mut().find(|(id, _)| *id == exec_id) {
+                let prev = entry.1;
+                entry.1 = prev | bit;
+                (prev, true)
+            } else {
+                entries.push((exec_id, bit));
+                (0, false)
+            }
         });
         let prev_global = shardag_graph::set_local_dispatch_active(true);
         Self {
+            exec_id,
             prev_mask,
             prev_global,
+            was_present,
         }
     }
 }
@@ -566,7 +597,16 @@ impl DispatchDepthGuard {
 impl Drop for DispatchDepthGuard {
     #[inline]
     fn drop(&mut self) {
-        ACTIVE_LANE_MASK.with(|mask| mask.set(self.prev_mask));
+        ACTIVE_LANES.with(|entries| {
+            let mut entries = entries.borrow_mut();
+            if let Some(pos) = entries.iter().position(|(id, _)| *id == self.exec_id) {
+                if !self.was_present && self.prev_mask == 0 {
+                    entries.swap_remove(pos);
+                } else {
+                    entries[pos].1 = self.prev_mask;
+                }
+            }
+        });
         shardag_graph::set_local_dispatch_active(self.prev_global);
     }
 }
@@ -973,8 +1013,12 @@ impl ComputeExecutor {
         {
             return HelpOutcome::Idle;
         }
+        let exec_id = executor_id(&self.shared);
         let mut saw_busy = false;
         for (lane_index, lane) in self.shared.lanes.iter().enumerate() {
+            if lane_is_blocked_on_thread(exec_id, lane_index) {
+                continue;
+            }
             if lane.closed.load(Ordering::Acquire) {
                 continue;
             }
@@ -1023,10 +1067,12 @@ impl ComputeExecutor {
                         ran_count += 1;
                         waits = 0;
                         if ran_count >= max_shards {
-                            drop(_reader);
+                            // Flush trace BEFORE releasing `_reader` so the
+                            // dispatcher cannot return and miss these spans.
                             if !local_trace.is_empty() {
                                 flush_trace(&self.shared, slot, &mut local_trace);
                             }
+                            drop(_reader);
                             return HelpOutcome::Helped;
                         }
                     }
@@ -1048,10 +1094,10 @@ impl ComputeExecutor {
                     }
                 }
             }
-            drop(_reader);
             if !local_trace.is_empty() {
                 flush_trace(&self.shared, slot, &mut local_trace);
             }
+            drop(_reader);
             if ran {
                 return HelpOutcome::Helped;
             }
@@ -1098,9 +1144,13 @@ impl ComputeExecutor {
         if parts == 0 || stages == 0 {
             return;
         }
-        // Re-entrant dispatch on the same lane from a caller or worker thread
-        // would deadlock on `lane.run_lock`; run sequentially inline instead.
-        if lane_is_active_on_thread(lane_index) {
+        assert!(
+            (1..=POOL_MAX_STAGES).contains(&stages),
+            "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
+        );
+        // Same-lane re-entrancy or inverted cross-lane nesting (`>= lane_index`)
+        // could deadlock on `run_lock` / `LaneReader`; run sequentially inline.
+        if lane_is_blocked_on_thread(executor_id(&self.shared), lane_index) {
             for stage in 0..stages {
                 for shard in 0..parts {
                     f(shard, stage);
@@ -1108,10 +1158,6 @@ impl ComputeExecutor {
             }
             return;
         }
-        assert!(
-            (1..=POOL_MAX_STAGES).contains(&stages),
-            "ComputeExecutor stages {stages} must be within 1..={POOL_MAX_STAGES}"
-        );
         if parts > POOL_MAX_SHARDS {
             self.run_on_staged_chunked(lane_index, parts, stages, f);
             return;
@@ -1127,7 +1173,7 @@ impl ComputeExecutor {
         f: F,
     ) {
         let _preempt = PreemptGuard::enter(&self.shared);
-        let _dispatch_depth = DispatchDepthGuard::enter(lane_index);
+        let _dispatch_depth = DispatchDepthGuard::enter(executor_id(&self.shared), lane_index);
         let lane = &self.shared.lanes[lane_index];
         let _single_flight = pool_lock(&lane.run_lock);
         // `parts` is the number of shards, not the number of worker threads.
@@ -1338,7 +1384,7 @@ fn run_shard(
     shared.job_derefs[slot].fetch_add(1, Ordering::Relaxed);
     let trace_start = job.trace.map(|trace| trace.origin.elapsed());
     let mut panicked = false;
-    let _lane_guard = DispatchDepthGuard::enter(lane_index);
+    let _lane_guard = DispatchDepthGuard::enter(shared as *const PoolShared as usize, lane_index);
     let _ = catch_unwind(AssertUnwindSafe(|| f(shard, stage))).map_err(|payload| {
         panicked = true;
         record_panic(lane, payload);
@@ -1395,6 +1441,9 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
     let mut local_trace = Vec::new();
     let mut spins = 0u32;
     loop {
+        // Snapshot `publish_seq` BEFORE scanning lanes so a publish racing
+        // between the scan and parking never gets missed.
+        let seen_publish = sh.publish_seq.load(Ordering::Acquire);
         let mut worked = false;
         for (index, lane) in sh.lanes.iter().enumerate() {
             if lane.closed.load(Ordering::Acquire) {
@@ -1436,10 +1485,10 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                     &mut local_trace,
                 );
             }
-            drop(_reader);
             if !local_trace.is_empty() {
                 flush_trace(&sh, slot, &mut local_trace);
             }
+            drop(_reader);
             if claimed_any {
                 worked = true;
             }
@@ -1467,7 +1516,6 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
                 std::hint::spin_loop();
                 continue;
             }
-            let seen_publish = sh.publish_seq.load(Ordering::Acquire);
             let guard = pool_lock(&sh.publish_lock);
             sh.publish_sleepers.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);

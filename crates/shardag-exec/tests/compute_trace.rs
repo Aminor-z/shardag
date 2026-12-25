@@ -280,3 +280,18 @@ fn concurrent_profiled_jobs_isolate_compute_spans_by_job_id() {
     assert!(spans_b.iter().all(|s| s.job_id == Some(rep_b.job_id())));
     assert!(compute.take_trace().is_empty());
 }
+
+#[test]
+fn cross_lane_inverted_nesting_runs_inline_without_deadlock() {
+    let executor = Arc::new(ComputeExecutor::try_new(2).expect("compute executor"));
+    let total = Arc::new(AtomicUsize::new(0));
+    let inner = Arc::clone(&executor);
+    let inner_total = Arc::clone(&total);
+    executor.run_secondary(2, move |outer| {
+        inner.run(3, |i| {
+            inner_total.fetch_add(outer * 10 + i + 1, Ordering::Relaxed);
+        });
+    });
+    // outer=0: 1+2+3=6, outer=1: 11+12+13=36 -> 42
+    assert_eq!(total.load(Ordering::Relaxed), 42);
+}

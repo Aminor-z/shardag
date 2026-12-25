@@ -108,8 +108,7 @@ struct Shared {
     stage_cv: Condvar,
     /// 屏障等待者计数（只在 >0 时才需要 `notify_all`）。
     stage_sleepers: Padded<AtomicUsize>,
-    /// 任务完成快路径标志 + 主线程睡眠位（避免未睡眠时的 `done` 锁与 `notify_one`）。
-    done_flag: Padded<AtomicBool>,
+    /// 主线程睡眠位（避免未睡眠时的 `done` 锁与 `notify_one`）。
     main_sleeping: Padded<AtomicBool>,
     done: Mutex<()>,
     finish: Condvar,
@@ -188,7 +187,6 @@ impl ForkJoin {
             stage: Mutex::new(()),
             stage_cv: Condvar::new(),
             stage_sleepers: Padded(AtomicUsize::new(0)),
-            done_flag: Padded(AtomicBool::new(false)),
             main_sleeping: Padded(AtomicBool::new(false)),
             done: Mutex::new(()),
             finish: Condvar::new(),
@@ -368,7 +366,6 @@ impl ForkJoin {
         shared.remaining.store(parts, Ordering::Relaxed);
         shared.barrier.store(0, Ordering::Relaxed);
         shared.aborted.store(false, Ordering::Relaxed);
-        shared.done_flag.store(false, Ordering::Relaxed);
         shared.main_sleeping.store(false, Ordering::Relaxed);
         // 顺序很重要：`run_parts` 必须**先于** epoch 发布落盘，否则 worker 看到
         // 新 epoch 却读到旧分片数会把自己判成旁观者、永不递减 `remaining`
@@ -521,9 +518,9 @@ fn park_for_finish(sh: &Shared) -> bool {
     let guard = lock(&sh.done);
     sh.main_sleeping.store(true, Ordering::Release);
     fence(Ordering::SeqCst);
-    if sh.done_flag.load(Ordering::Acquire) {
+    if sh.remaining.load(Ordering::Acquire) == 0 {
         sh.main_sleeping.store(false, Ordering::Release);
-        return sh.remaining.load(Ordering::Acquire) == 0;
+        return true;
     }
     let _ = sh
         .finish
@@ -703,7 +700,6 @@ fn worker(w: usize, sh: Arc<Shared>) {
                     }
                     sh.done_epoch[w].store(e, Ordering::Release);
                     if sh.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        sh.done_flag.store(true, Ordering::Release);
                         fence(Ordering::SeqCst);
                         if sh.main_sleeping.load(Ordering::Acquire) {
                             let _done = lock(&sh.done);

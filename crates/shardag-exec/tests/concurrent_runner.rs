@@ -767,3 +767,49 @@ fn retiring_job_keeps_admission_slot_and_resource_quota_and_drops_aborted_output
         runner.active_jobs() == 0 && runner.resource_usage().get("vram_mb") == Some(&0)
     }));
 }
+
+#[test]
+fn drain_workers_is_refcounted_and_wakes_external_deadline_after_release() {
+    let runner =
+        Arc::new(DagRunner::with_config(1, DagRunnerMode::Fast, AdmissionConfig::new(2)).unwrap());
+    let backend = Arc::new(ManualExternalBackend::new());
+    runner.attach_external_backend(DeviceClass::NetIo, Arc::clone(&backend) as _);
+
+    let mut b = DagBuilder::new();
+    b.add_external(
+        "short_dl",
+        DeviceClass::NetIo,
+        &[],
+        Arc::new(|_| {
+            Ok(ExternalSubmitRequest::typed(DeviceClass::NetIo, 1u32)
+                .with_deadline(Duration::from_millis(80)))
+        }),
+    );
+    let compiled = Arc::new(CompiledDag::compile(&b.build().unwrap()));
+
+    let r = Arc::clone(&runner);
+    let c = Arc::clone(&compiled);
+    let job_t = thread::spawn(move || {
+        r.run_compiled_with_timeout(&c, RunOptions::default(), Duration::from_secs(5))
+    });
+    assert!(wait_until(Duration::from_secs(2), || {
+        backend.pending_count() == 1
+    }));
+
+    // Overlapping drains must both succeed without unsealing early, and once
+    // both finish, idle workers must wake up so the 80ms external deadline fires.
+    let r_d1 = Arc::clone(&runner);
+    let r_d2 = Arc::clone(&runner);
+    let d1 = thread::spawn(move || r_d1.drain_workers(Duration::from_millis(30)));
+    let d2 = thread::spawn(move || r_d2.drain_workers(Duration::from_millis(30)));
+    d1.join().unwrap().expect("drain 1");
+    d2.join().unwrap().expect("drain 2");
+
+    let start = Instant::now();
+    let res = job_t.join().unwrap();
+    assert!(matches!(
+        res,
+        Err(RunError::TaskFailed { failure, .. }) if failure.code() == Some("external_timeout")
+    ));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}

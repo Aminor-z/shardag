@@ -1220,3 +1220,66 @@ fn threaded_closure_backend_direct_submit_call_and_timeout_share_ids_with_runner
     assert_eq!(sum, (0..20u64).sum::<u64>());
     shardag_exec::ExternalBackend::shutdown(&*backend);
 }
+
+#[test]
+fn direct_call_cancel_resolves_promptly_and_reports_mismatch_on_non_closure_backend() {
+    struct ReentrantDrop(Arc<ThreadedExternalBackend>, u64);
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            // Must not deadlock when dropping cancelled request payload outside lock.
+            let _ = self.0.pending();
+            shardag_exec::ExternalBackend::cancel(&*self.0, self.1);
+        }
+    }
+
+    let backend = Arc::new(ThreadedExternalBackend::for_closures(1, 8).unwrap());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_w = Arc::clone(&gate);
+    let blocker = backend
+        .submit_fn(DeviceClass::DiskIo, move || {
+            let _ = started_tx.send(());
+            let mut open = gate_w.0.lock().unwrap();
+            while !*open {
+                open = gate_w.1.wait(open).unwrap();
+            }
+            Ok(1u32)
+        })
+        .expect("blocker");
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let drop_probe = ReentrantDrop(Arc::clone(&backend), 999_999);
+    let queued = backend
+        .submit_fn(DeviceClass::DiskIo, move || {
+            let _keep = drop_probe;
+            Ok(2u32)
+        })
+        .expect("queued");
+    queued.cancel();
+    let q_err = queued
+        .wait_timeout(Duration::from_secs(1))
+        .expect_err("queued cancel resolves immediately");
+    assert_eq!(q_err.code(), Some("external_cancelled"));
+
+    // Cancelling the active direct call resolves immediately and suppresses `Ok(1)`.
+    blocker.cancel();
+    let a_err = blocker
+        .wait_timeout(Duration::from_secs(1))
+        .expect_err("active cancel resolves immediately");
+    assert_eq!(a_err.code(), Some("external_cancelled"));
+    {
+        let mut open = gate.0.lock().unwrap();
+        *open = true;
+        gate.1.notify_all();
+    }
+    shardag_exec::ExternalBackend::shutdown(&*backend);
+
+    // Calling `submit_fn` against a non-closure backend returning `Ok` reports mismatch.
+    let non_closure =
+        ThreadedExternalBackend::new(1, 4, |_| Ok(output(123u32))).expect("non-closure backend");
+    let err = non_closure
+        .call_fn(DeviceClass::Gpu, || Ok(9u32))
+        .expect_err("non-closure backend must report mismatch");
+    assert_eq!(err.code(), Some("external_payload_mismatch"));
+    shardag_exec::ExternalBackend::shutdown(&non_closure);
+}
