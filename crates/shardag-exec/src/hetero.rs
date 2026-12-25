@@ -852,18 +852,18 @@ where
                                 }
                                 continue;
                             }
-                            Some(entry) if entry.status == ReqStatus::Active => {
-                                if let Some(payload) = entry.payload.take() {
-                                    dropped.push((Some(payload), None));
-                                }
-                                continue;
-                            }
-                            Some(_) | None => {
+                            Some(entry) => {
+                                debug_assert_ne!(
+                                    entry.status,
+                                    ReqStatus::Active,
+                                    "active entry must be popped before becoming Active"
+                                );
                                 if let Some(removed) = guard.entries.remove(&seq) {
                                     dropped.push((removed.payload, removed.direct_cancel));
                                 }
                                 continue;
                             }
+                            None => continue,
                         }
                     }
                     if guard.shutdown {
@@ -937,14 +937,12 @@ impl ExternalBackend for ThreadedExternalBackend {
             let mut guard = lock(&self.state.0);
             guard.shutdown = true;
             while let Some(seq) = guard.queue.pop_front() {
-                if let Some(entry) = guard.entries.get(&seq) {
+                if let Some(removed) = guard.entries.remove(&seq) {
                     debug_assert_ne!(
-                        entry.status,
+                        removed.status,
                         ReqStatus::Active,
                         "active entry must be popped before becoming Active"
                     );
-                }
-                if let Some(removed) = guard.entries.remove(&seq) {
                     if removed.status == ReqStatus::Queued {
                         guard.queued_count = guard.queued_count.saturating_sub(1);
                         if let Some((req, sink)) = removed.payload {

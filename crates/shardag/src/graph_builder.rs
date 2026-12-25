@@ -45,6 +45,7 @@ use crate::error::DagError;
 pub struct DagGraph<I, E = ()> {
     registry: DagRegistry,
     input_node_count: usize,
+    has_env_input: bool,
     _marker: PhantomData<fn() -> (I, E)>,
 }
 
@@ -208,6 +209,7 @@ where
                 Ok(TaskOutputs::single(graph_env.input.as_ref().clone()))
             })
             .map_err(DagError::Registry)?;
+        self.has_env_input = true;
         Ok(Output::new(id))
     }
 
@@ -242,6 +244,7 @@ where
         Self {
             registry: DagRegistry::new(namespace),
             input_node_count: 0,
+            has_env_input: false,
             _marker: PhantomData,
         }
     }
@@ -476,7 +479,7 @@ where
         O: Any + Send + Sync + 'static,
     {
         self.retain_output(output);
-        let uses_owned_input = self.input_node_count == 1;
+        let uses_owned_input = self.input_node_count == 1 && !self.has_env_input;
         let dag = compile_registry(self.registry).map_err(DagError::Registry)?;
         let runner = DagRunner::new(workers).map_err(DagError::Runner)?;
         let graph = CompiledGraph::new(dag, runner);
@@ -525,6 +528,10 @@ where
         self.compile_run(2, output)
     }
 
+    /// Register a projected input reading from `ctx.env::<I>()`.
+    ///
+    /// Disables the single-node `owned_input` zero-clone fast path on
+    /// [`DagGraph<Vec<T>, E>::input`] so both nodes can read `ctx.env`.
     pub fn input_projected<T, F>(
         &mut self,
         name: &str,
@@ -534,9 +541,20 @@ where
         T: Any + Clone + Send + Sync + 'static,
         F: for<'a> Fn(&'a I) -> &'a [T] + Send + Sync + 'static,
     {
-        self.registry
+        let handle = self
+            .registry
             .register_input_projected(name, source)
-            .map_err(DagError::Registry)
+            .map_err(DagError::Registry)?;
+        self.has_env_input = true;
+        Ok(handle)
+    }
+
+    /// Explicitly opt out of the zero-clone `owned_input` fast path (for
+    /// example when a task registered via [`Self::registry_mut`] or a manual
+    /// closure reads `ctx.env::<Vec<T>>()` alongside [`DagGraph<Vec<T>, E>::input`]).
+    #[inline]
+    pub fn disable_owned_input(&mut self) {
+        self.has_env_input = true;
     }
 
     pub fn data<T, It>(
@@ -742,8 +760,10 @@ where
     O: Any + Clone + Send + Sync + 'static,
 {
     /// Run from a borrowed slice; copies `input` into a `Vec<T>`, and
-    /// `DagGraph::input` / `input_with_deps` clones again when partitioning into
-    /// `ShardColumns`.
+    /// Copies `input` into a `Vec<T>` once; when a single `DagGraph::input` /
+    /// `input_with_deps` node is registered (without `input_projected` or
+    /// `disable_owned_input`), partitioning moves that `Vec<T>` with no second
+    /// clone. Otherwise `DagGraph::input` clones again from `ctx.env`.
     #[inline]
     pub fn run_slice(&self, input: &[T]) -> Result<O, DagError> {
         self.run(input.to_vec())

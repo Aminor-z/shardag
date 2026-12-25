@@ -627,6 +627,14 @@ fn facade_reexports_preemption_and_subprocess_items() {
 
     let _reason = PreemptReason::Compute;
     let _stop_mask = PREEMPT_STOP_MASK;
+    let _bits = PREEMPT_BIT_COMPUTE
+        | PREEMPT_BIT_HIGHER_PRIORITY
+        | PREEMPT_BIT_CANCELLED
+        | PREEMPT_BIT_TIMED_OUT
+        | PREEMPT_BIT_SHUTDOWN;
+    assert!(is_stopped_mask(PREEMPT_BIT_CANCELLED));
+    assert!(!is_stopped_mask(PREEMPT_BIT_COMPUTE));
+    let _ = _bits;
     let _cfg = SubprocessConfig::new("/bin/true");
     let _req = SubprocessRequest::new(vec![1u8, 2u8]);
     let _resp = SubprocessResponse { bytes: vec![3u8] };
@@ -769,4 +777,33 @@ fn dag_graph_vec_input_zero_clone_and_shared_parity() {
             .unwrap(),
         30
     );
+
+    // Mixing `DagGraph::input` with `input_projected` disables owned_input so both succeed.
+    let mut gm = DagGraph::<Vec<u32>>::new("mixed_input_and_projected");
+    let di_m = gm.input("owned").expect("input");
+    let dp_m = gm
+        .input_projected("proj", |v: &Vec<u32>| v.as_slice())
+        .expect("input_projected");
+    let both = gm
+        .register_with_deps("both", &[di_m.task(), dp_m.task()], move |ctx| {
+            let a: u32 = ctx
+                .get::<ShardColumns<u32>>(di_m.task())?
+                .values()
+                .iter()
+                .copied()
+                .sum();
+            let b: u32 = ctx
+                .get::<ShardColumns<u32>>(dp_m.task())?
+                .values()
+                .iter()
+                .copied()
+                .sum();
+            Ok(TaskOutputs::single(a + b))
+        })
+        .expect("both");
+    let runm = gm
+        .compile_run(2, Output::<u32>::new(both))
+        .expect("compile mixed");
+    assert_eq!(runm.run(vec![1, 2, 3]).expect("mixed run"), 12);
+    assert_eq!(runm.run_slice(&[4, 5]).expect("mixed slice"), 18);
 }

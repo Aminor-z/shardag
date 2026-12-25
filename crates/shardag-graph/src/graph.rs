@@ -2804,5 +2804,19 @@ mod tests {
             dag2.retained_outputs().is_empty(),
             "rolling back the last output must remove the empty TaskId entry"
         );
+
+        // Nested checkpoint: committing inner then rolling back outer reverts both.
+        let mut b3 = DagBuilder::new();
+        let n = b3.add("n", |_| {
+            Ok(TaskOutputs::new().with("a", 1u32).with("b", 2u32))
+        });
+        let cp_outer = b3.checkpoint();
+        b3.retain_output(n, "a");
+        let cp_inner = b3.checkpoint();
+        b3.retain_output(n, "b");
+        b3.commit_checkpoint(cp_inner);
+        b3.rollback(cp_outer);
+        let dag3 = b3.build().unwrap();
+        assert!(dag3.retained_outputs().is_empty());
     }
 }

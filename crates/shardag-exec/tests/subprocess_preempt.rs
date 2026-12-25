@@ -16,6 +16,25 @@ use shardag_exec::{
 use shardag_graph::{DagBuilder, DeviceClass, ExternalSubmitRequest, TaskId};
 use shardag_plan::CompiledDag;
 
+fn write_ready_atomic(path: &std::path::Path, content: &str) {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::write(&tmp, content);
+    let _ = std::fs::rename(&tmp, path);
+}
+
+fn write_ready_env(var: &str, content: &str) {
+    if let Some(path) = std::env::var_os(var) {
+        write_ready_atomic(std::path::Path::new(&path), content);
+    }
+}
+
+struct TempFileGuard(std::path::PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn worker_main() {
     if std::env::var_os("SHARDAG_SUBPROC_MUX").is_some() {
         let concurrency = std::env::var("SHARDAG_SUBPROC_MUX")
@@ -23,24 +42,21 @@ fn worker_main() {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(4);
         let pid = std::process::id();
+        let pid_s = pid.to_string();
         let res = run_subprocess_multiplexed_worker_loop(
             concurrency,
             move |req: &[u8], cancel: &AtomicBool| match req {
                 b"pid" => Ok(pid.to_le_bytes().to_vec()),
                 b"fast" => Ok(format!("fast:{pid}").into_bytes()),
                 b"coop_slow" => {
-                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
-                        let _ = std::fs::write(path, pid.to_string());
-                    }
+                    write_ready_env("SHARDAG_SUBPROC_READY_FILE", &pid_s);
                     while !cancel.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     Err("cancelled cooperatively".to_string())
                 }
                 b"coop_delayed" => {
-                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
-                        let _ = std::fs::write(path, pid.to_string());
-                    }
+                    write_ready_env("SHARDAG_SUBPROC_READY_FILE", &pid_s);
                     while !cancel.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
@@ -48,17 +64,13 @@ fn worker_main() {
                     Ok(b"OLD".to_vec())
                 }
                 b"spin_ready" => {
-                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
-                        let _ = std::fs::write(path, pid.to_string());
-                    }
+                    write_ready_env("SHARDAG_SUBPROC_READY_FILE", &pid_s);
                     loop {
                         std::hint::spin_loop();
                     }
                 }
                 b"wait_sibling" => {
-                    if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_SIBLING_READY") {
-                        let _ = std::fs::write(path, pid.to_string());
-                    }
+                    write_ready_env("SHARDAG_SUBPROC_SIBLING_READY", &pid_s);
                     while !cancel.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -75,9 +87,7 @@ fn worker_main() {
             std::hint::spin_loop();
         },
         b"spin_ready" => {
-            if let Some(path) = std::env::var_os("SHARDAG_SUBPROC_READY_FILE") {
-                let _ = std::fs::write(path, b"ready");
-            }
+            write_ready_env("SHARDAG_SUBPROC_READY_FILE", "ready");
             loop {
                 std::hint::spin_loop();
             }
@@ -88,11 +98,13 @@ fn worker_main() {
                 .arg("60")
                 .stdout(std::process::Stdio::inherit())
                 .spawn();
+            write_ready_env("SHARDAG_SUBPROC_READY_FILE", "grandchild_ready");
             loop {
                 std::hint::spin_loop();
             }
         }
         b"err" => Err("child rejected input".to_string()),
+        b"!" => Err("overflow".to_string()),
         b"big_err" => Err("E".repeat(64)),
         b"panic" => panic!("boom in child handler with a message longer than sixteen bytes"),
         b"crash" => std::process::exit(2),
@@ -191,15 +203,28 @@ fn test_error_and_crash_and_respawn() {
 }
 
 fn test_hard_cancel_and_shutdown_drain() {
-    let be = backend(1, 4);
-    let (tx_done, _rx_done) = std::sync::mpsc::channel();
+    let ready_file = unique_temp_path("hard-cancel");
+    let _guard = TempFileGuard(ready_file.clone());
+    let exe = std::env::current_exe().expect("current_exe");
+    let be = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_file.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_queue_capacity(4),
+    )
+    .expect("SubprocessBackend::new");
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
     be.submit(
         ExternalSubmission {
             request_id: 99_001,
             generation: 1,
             task: TaskId::new(0),
             class: DeviceClass::Custom(1),
-            payload: Arc::new(SubprocessRequest::new(b"spin".to_vec())),
+            payload: Arc::new(SubprocessRequest::new(b"spin_ready".to_vec())),
             deadline: None,
         },
         CompletionSink::new(move |r| {
@@ -207,24 +232,28 @@ fn test_hard_cancel_and_shutdown_drain() {
         }),
     )
     .expect("submit spin");
-    std::thread::sleep(Duration::from_millis(30));
+    let _ = wait_for_file(&ready_file);
     be.cancel(99_001);
 
-    // Verify backend respawns cleanly right after cancel().
+    // Verify backend respawns cleanly right after cancel() and cancelled sink stayed silent.
     let ok = be
         .call_bytes(b"post-cancel".to_vec(), Duration::from_secs(5))
         .expect("post cancel");
     assert_eq!(ok, b"post-cancel");
+    assert!(
+        rx_done.try_recv().is_err(),
+        "cancelled request must not invoke completion sink"
+    );
 
-    // Queue a spin and a follower, then shut down immediately; follower fails with external_shutdown.
-    let (tx1, _rx1) = std::sync::mpsc::channel();
+    // Queue a spin and a follower, then shut down; both fail with external_shutdown.
+    let (tx1, rx1) = std::sync::mpsc::channel();
     be.submit(
         ExternalSubmission {
             request_id: 99_002,
             generation: 1,
             task: TaskId::new(0),
             class: DeviceClass::Custom(1),
-            payload: Arc::new(SubprocessRequest::new(b"spin".to_vec())),
+            payload: Arc::new(SubprocessRequest::new(b"spin_ready".to_vec())),
             deadline: None,
         },
         CompletionSink::new(move |r| {
@@ -232,6 +261,7 @@ fn test_hard_cancel_and_shutdown_drain() {
         }),
     )
     .expect("submit active spin");
+    let _ = wait_for_file(&ready_file);
     let (tx2, rx2) = std::sync::mpsc::channel();
     be.submit(
         ExternalSubmission {
@@ -255,6 +285,15 @@ fn test_hard_cancel_and_shutdown_drain() {
         "shutdown hung on spinning child: {:?}",
         shut_start.elapsed()
     );
+    let r1 = rx1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("active shutdown completion");
+    assert_eq!(
+        r1.outcome
+            .expect_err("active should fail on shutdown")
+            .code(),
+        Some("external_shutdown")
+    );
     let r2 = rx2
         .recv_timeout(Duration::from_secs(2))
         .expect("queued shutdown completion");
@@ -267,7 +306,20 @@ fn test_hard_cancel_and_shutdown_drain() {
 
 fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
     // 1. Cancel + reuse request_id must preserve FIFO order (43 runs before reused 42).
-    let be = backend(1, 4);
+    let ready_fifo = unique_temp_path("fifo-ready");
+    let _guard_fifo = TempFileGuard(ready_fifo.clone());
+    let exe = std::env::current_exe().unwrap();
+    let be = SubprocessBackend::new(
+        SubprocessConfig::new(exe.clone())
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_fifo.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_queue_capacity(4),
+    )
+    .unwrap();
     let (order_tx, order_rx) = std::sync::mpsc::channel();
     let tx_b = order_tx.clone();
     let tx_c = order_tx.clone();
@@ -278,12 +330,13 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
             generation: 1,
             task: TaskId::new(0),
             class: DeviceClass::Custom(1),
-            payload: Arc::new(SubprocessRequest::new(b"spin".to_vec())),
+            payload: Arc::new(SubprocessRequest::new(b"spin_ready".to_vec())),
             deadline: None,
         },
         CompletionSink::new(|_| {}),
     )
     .unwrap();
+    let _ = wait_for_file(&ready_fifo);
     be.submit(
         ExternalSubmission {
             request_id: 42,
@@ -294,7 +347,7 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
             deadline: None,
         },
         CompletionSink::new(move |r| {
-            let _ = tx_b.send((42u64, r.outcome.is_ok()));
+            let _ = tx_b.send((42u64, r.generation, Vec::new()));
         }),
     )
     .unwrap();
@@ -308,7 +361,17 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
             deadline: None,
         },
         CompletionSink::new(move |r| {
-            let _ = tx_c.send((43u64, r.outcome.is_ok()));
+            let bytes = r
+                .outcome
+                .unwrap()
+                .into_parts()
+                .0
+                .unwrap()
+                .downcast::<SubprocessResponse>()
+                .unwrap()
+                .bytes
+                .clone();
+            let _ = tx_c.send((43u64, r.generation, bytes));
         }),
     )
     .unwrap();
@@ -323,23 +386,41 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
             deadline: None,
         },
         CompletionSink::new(move |r| {
-            let _ = tx_d.send((42u64, r.outcome.is_ok()));
+            let bytes = r
+                .outcome
+                .unwrap()
+                .into_parts()
+                .0
+                .unwrap()
+                .downcast::<SubprocessResponse>()
+                .unwrap()
+                .bytes
+                .clone();
+            let _ = tx_d.send((42u64, r.generation, bytes));
         }),
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(30));
     be.cancel(100);
     let first = order_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let second = order_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(first, (43, true), "43 must execute before reused 42");
-    assert_eq!(second, (42, true));
+    assert_eq!(
+        first,
+        (43, 1, b"B".to_vec()),
+        "43 must execute before reused 42"
+    );
+    assert_eq!(second, (42, 2, b"C".to_vec()));
     be.shutdown();
 
     // 2. respawn == false kills worker on cancel and rejects subsequent work with external_subprocess_dead.
-    let exe = std::env::current_exe().unwrap();
+    let ready_no_respawn = unique_temp_path("no-respawn");
+    let _guard_nr = TempFileGuard(ready_no_respawn.clone());
     let no_respawn = SubprocessBackend::new(
-        SubprocessConfig::new(exe)
+        SubprocessConfig::new(exe.clone())
             .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready_no_respawn.to_string_lossy().into_owned(),
+            )
             .with_workers(1)
             .with_respawn(false),
     )
@@ -351,13 +432,13 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
                 generation: 1,
                 task: TaskId::new(0),
                 class: DeviceClass::Custom(1),
-                payload: Arc::new(SubprocessRequest::new(b"spin".to_vec())),
+                payload: Arc::new(SubprocessRequest::new(b"spin_ready".to_vec())),
                 deadline: None,
             },
             CompletionSink::new(|_| {}),
         )
         .unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    let _ = wait_for_file(&ready_no_respawn);
     no_respawn.cancel(200);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -372,12 +453,38 @@ fn test_fifo_after_cancel_reuse_no_respawn_and_grandchild_killpg() {
     // 3. On Unix, process-group killpg terminates grandchild inheriting stdout promptly.
     #[cfg(unix)]
     {
-        let gp_be = backend(1, 4);
+        let ready_gp = unique_temp_path("grandchild");
+        let _guard_gp = TempFileGuard(ready_gp.clone());
+        let gp_be = SubprocessBackend::new(
+            SubprocessConfig::new(exe)
+                .with_env("SHARDAG_SUBPROC_WORKER", "1")
+                .with_env(
+                    "SHARDAG_SUBPROC_READY_FILE",
+                    ready_gp.to_string_lossy().into_owned(),
+                )
+                .with_workers(1)
+                .with_queue_capacity(4),
+        )
+        .unwrap();
+        let (tx_gp, _rx_gp) = std::sync::mpsc::channel();
+        gp_be
+            .submit(
+                ExternalSubmission {
+                    request_id: 300,
+                    generation: 1,
+                    task: TaskId::new(0),
+                    class: DeviceClass::Custom(1),
+                    payload: Arc::new(SubprocessRequest::new(b"grandchild".to_vec())),
+                    deadline: None,
+                },
+                CompletionSink::new(move |r| {
+                    let _ = tx_gp.send(r);
+                }),
+            )
+            .unwrap();
+        let _ = wait_for_file(&ready_gp);
         let started = Instant::now();
-        let err = gp_be
-            .call_bytes(b"grandchild".to_vec(), Duration::from_millis(80))
-            .expect_err("grandchild must time out");
-        assert_eq!(err.code(), Some("external_timeout"));
+        gp_be.cancel(300);
         gp_be.shutdown();
         assert!(
             started.elapsed() < Duration::from_secs(3),
@@ -403,13 +510,15 @@ fn test_small_max_frame_bytes_and_expired_queue_eviction() {
         .call_bytes(b"big_err".to_vec(), Duration::from_secs(5))
         .expect_err("oversized err");
     assert_eq!(big_err.code(), Some("external_subprocess_error"));
-    assert!(big_err.message.len() <= 16);
+    assert!(!big_err.message.is_empty() && big_err.message.len() <= 16);
+    assert!(big_err.message.starts_with("response frame "));
 
     let panic_err = small
         .call_bytes(b"panic".to_vec(), Duration::from_secs(5))
         .expect_err("oversized panic");
     assert_eq!(panic_err.code(), Some("external_subprocess_error"));
-    assert!(panic_err.message.len() <= 16);
+    assert!(!panic_err.message.is_empty() && panic_err.message.len() <= 16);
+    assert!(panic_err.message.starts_with("response frame "));
 
     let ok = small
         .call_bytes(b"ok".to_vec(), Duration::from_secs(5))
@@ -531,12 +640,20 @@ fn unique_temp_path(tag: &str) -> std::path::PathBuf {
 
 fn wait_for_file(path: &std::path::Path) -> String {
     let end = Instant::now() + Duration::from_secs(5);
-    while !path.exists() && Instant::now() < end {
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path)
+            && !content.trim().is_empty()
+        {
+            let _ = std::fs::remove_file(path);
+            return content;
+        }
+        assert!(
+            Instant::now() < end,
+            "ready file did not appear with content: {}",
+            path.display()
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let content = std::fs::read_to_string(path).expect("ready file must appear");
-    let _ = std::fs::remove_file(path);
-    content
 }
 
 fn parse_pid_bytes(bytes: &[u8]) -> u32 {
@@ -619,6 +736,7 @@ fn test_multiplexed_out_of_order_and_cooperative_cancel_and_timeout() {
     );
 
     // 2. Cooperative timeout on slow request leaves sibling and child PID healthy.
+    let _guard_to = TempFileGuard(ready_file.clone());
     let (tx_to, rx_to) = std::sync::mpsc::channel();
     be.submit(
         ExternalSubmission {
@@ -627,7 +745,7 @@ fn test_multiplexed_out_of_order_and_cooperative_cancel_and_timeout() {
             task: TaskId::new(1),
             class: DeviceClass::Custom(1),
             payload: Arc::new(SubprocessRequest::new(b"coop_slow".to_vec())),
-            deadline: Some(Instant::now() + Duration::from_millis(60)),
+            deadline: Some(Instant::now() + Duration::from_millis(250)),
         },
         CompletionSink::new(move |r| {
             let _ = tx_to.send(r);
@@ -757,7 +875,7 @@ fn test_multiplexed_cancel_grace_escalation_and_zero_grace() {
             .unwrap(),
     );
     let err = zero_be
-        .call_bytes(b"coop_slow".to_vec(), Duration::from_millis(60))
+        .call_bytes(b"coop_slow".to_vec(), Duration::from_millis(200))
         .expect_err("zero grace must hard timeout");
     assert_eq!(err.code(), Some("external_timeout"));
     let pid1 = parse_pid_bytes(
@@ -852,6 +970,98 @@ fn test_config_validation_max_inflight_zero() {
     assert!(SubprocessBackend::new(cfg).is_err());
 }
 
+fn test_multi_worker_one_byte_frame_and_infinite_grace_overflow() {
+    // 1. workers = 2 runs concurrently without deadlock or lost wakeups.
+    let multi = Arc::new(backend(2, 8));
+    let mut threads = Vec::new();
+    for i in 0..8u8 {
+        let m = Arc::clone(&multi);
+        threads.push(std::thread::spawn(move || {
+            let msg = vec![i; 4];
+            let got = m.call_bytes(msg.clone(), Duration::from_secs(5)).unwrap();
+            assert_eq!(got, msg);
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(multi.pending(), 0);
+    multi.shutdown();
+
+    // 2. max_frame_bytes == 1 truncates error cleanly to 1 byte without breaking the worker.
+    let exe = std::env::current_exe().unwrap();
+    let one = SubprocessBackend::new(
+        SubprocessConfig::new(exe.clone())
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MAX_FRAME", "1")
+            .with_workers(1)
+            .with_max_frame_bytes(1),
+    )
+    .expect("1-byte frame backend");
+    let err = one
+        .call_bytes(b"!".to_vec(), Duration::from_secs(5))
+        .expect_err("1-byte truncated err");
+    assert_eq!(err.code(), Some("external_subprocess_error"));
+    assert_eq!(err.message, "r");
+    assert_eq!(
+        one.call_bytes(b"x".to_vec(), Duration::from_secs(5))
+            .expect("1-byte echo after truncated err"),
+        b"x"
+    );
+    one.shutdown();
+
+    // 3. Duration::MAX cancel_grace handles checked_add overflow cleanly without duplicate cancel/panic.
+    let ready = unique_temp_path("inf-grace");
+    let _guard = TempFileGuard(ready.clone());
+    let inf = SubprocessBackend::new(
+        SubprocessConfig::new(exe)
+            .with_env("SHARDAG_SUBPROC_WORKER", "1")
+            .with_env("SHARDAG_SUBPROC_MUX", "2")
+            .with_env(
+                "SHARDAG_SUBPROC_READY_FILE",
+                ready.to_string_lossy().into_owned(),
+            )
+            .with_workers(1)
+            .with_max_inflight_per_process(2)
+            .with_cancel_grace(Duration::MAX),
+    )
+    .expect("inf grace backend");
+    let initial_pid = parse_pid_bytes(
+        &inf.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    inf.submit(
+        ExternalSubmission {
+            request_id: 888,
+            generation: 1,
+            task: TaskId::new(0),
+            class: DeviceClass::Custom(1),
+            payload: Arc::new(SubprocessRequest::new(b"coop_slow".to_vec())),
+            deadline: Some(Instant::now() + Duration::from_millis(200)),
+        },
+        CompletionSink::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    )
+    .unwrap();
+    let _ = wait_for_file(&ready);
+    // Timeout triggers cooperative cancel with Duration::MAX grace (checked_add == None).
+    let res = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("cooperative timeout with Duration::MAX grace");
+    assert_eq!(
+        res.outcome.expect_err("timeout").code(),
+        Some("external_timeout")
+    );
+    let after_pid = parse_pid_bytes(
+        &inf.call_bytes(b"pid".to_vec(), Duration::from_secs(5))
+            .unwrap(),
+    );
+    assert_eq!(after_pid, initial_pid);
+    inf.shutdown();
+}
+
 fn main() {
     if std::env::var_os("SHARDAG_SUBPROC_WORKER").is_some() {
         worker_main();
@@ -867,5 +1077,6 @@ fn main() {
     test_multiplexed_cancel_grace_escalation_and_zero_grace();
     test_multiplexed_cancel_reuse_request_id_no_stale_collision();
     test_config_validation_max_inflight_zero();
-    println!("subprocess_preempt: all 10 tests passed");
+    test_multi_worker_one_byte_frame_and_infinite_grace_overflow();
+    println!("subprocess_preempt: all 11 tests passed");
 }

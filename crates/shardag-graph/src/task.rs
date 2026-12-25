@@ -1610,12 +1610,23 @@ pub fn is_stopped_mask(bits: u8) -> bool {
     (bits & PREEMPT_STOP_MASK) != 0
 }
 
+/// Typed borrowed cancellation source exposed by [`CancelSignal::as_flag_ref`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum CancelFlagRef<'a> {
+    Bool(&'a std::sync::atomic::AtomicBool),
+    Mask(&'a std::sync::atomic::AtomicU8, u8),
+    Never,
+}
+
 /// Shared cancellation signal accepted by `ComputeExecutor::run_preemptible`
 /// and `ComputeExecutor::run_on_staged_preemptible`.
 pub trait CancelSignal: Sync {
     fn is_cancelled(&self) -> bool;
     #[doc(hidden)]
-    fn as_raw_flag(&self) -> (*const (), u8);
+    fn as_flag_ref(&self) -> Option<CancelFlagRef<'_>> {
+        None
+    }
 }
 
 impl CancelSignal for std::sync::atomic::AtomicBool {
@@ -1625,13 +1636,13 @@ impl CancelSignal for std::sync::atomic::AtomicBool {
     }
 
     #[inline]
-    fn as_raw_flag(&self) -> (*const (), u8) {
-        (self as *const _ as *const (), 0)
+    fn as_flag_ref(&self) -> Option<CancelFlagRef<'_>> {
+        Some(CancelFlagRef::Bool(self))
     }
 }
 
-/// Lightweight handle over a shared preemption-reason bitmask implementing
-/// [`CancelSignal`]. Returned by [`TaskContext::cancel_token`].
+/// Read-only lightweight handle over a shared preemption-reason bitmask
+/// implementing [`CancelSignal`]. Returned by [`TaskContext::cancel_token`].
 #[derive(Clone, Debug)]
 pub struct PreemptToken {
     flags: Arc<std::sync::atomic::AtomicU8>,
@@ -1646,12 +1657,13 @@ impl PreemptToken {
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        (self.flags.load(std::sync::atomic::Ordering::Acquire) & self.mask) != 0
+        (self.bits() & self.mask) != 0
     }
 
+    /// Snapshot the underlying preemption bitmask with `Acquire` ordering.
     #[inline]
-    pub fn flags(&self) -> &Arc<std::sync::atomic::AtomicU8> {
-        &self.flags
+    pub fn bits(&self) -> u8 {
+        self.flags.load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[inline]
@@ -1667,8 +1679,12 @@ impl CancelSignal for PreemptToken {
     }
 
     #[inline]
-    fn as_raw_flag(&self) -> (*const (), u8) {
-        (Arc::as_ptr(&self.flags) as *const (), self.mask)
+    fn as_flag_ref(&self) -> Option<CancelFlagRef<'_>> {
+        if self.mask == 0 {
+            Some(CancelFlagRef::Never)
+        } else {
+            Some(CancelFlagRef::Mask(&self.flags, self.mask))
+        }
     }
 }
 
@@ -1794,7 +1810,7 @@ impl TaskContext {
             let packed = top_score.load(std::sync::atomic::Ordering::Acquire);
             let top_val = packed >> PREEMPT_SCORE_SHIFT;
             let top_tag = packed & PREEMPT_JOB_TAG_MASK;
-            let my_score = (1u64 << 16) | ((*job_tier as u64) << 8) | (self.task_prio as u64);
+            let my_score = pack_preempt_score(*job_tier, self.task_prio) as u64;
             if top_tag != *job_tag && top_val > my_score {
                 return Some(PreemptReason::HigherPriority);
             }
@@ -1841,26 +1857,27 @@ impl TaskContext {
     /// dropped/shut down.
     #[inline]
     pub fn cancelled(&self) -> bool {
-        (self
-            .shared
-            .preempt_flags
-            .load(std::sync::atomic::Ordering::Acquire)
-            & PREEMPT_STOP_MASK)
-            != 0
+        is_stopped_mask(
+            self.shared
+                .preempt_flags
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// Take the single-consumer owned input value injected for this run without
-    /// cloning. If the stored value has a different type, it is put back intact
-    /// and `None` is returned.
+    /// cloning. If the stored value has a different type, it is left intact and
+    /// `None` is returned.
     #[inline]
     pub fn take_owned_input<T: Any + Send + Sync>(&self) -> Option<T> {
         let slot = self.shared.owned_input.as_ref()?;
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = guard.as_ref().is_some_and(|v| v.is::<T>());
-        if !matches {
-            return None;
-        }
-        guard.take()?.downcast::<T>().ok().map(|b| *b)
+        let taken = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.as_ref().is_some_and(|v| v.is::<T>()) {
+                return None;
+            }
+            guard.take()
+        };
+        taken?.downcast::<T>().ok().map(|b| *b)
     }
 
     /// Executor plumbing: derive a task-scoped context with a single `Arc::clone`.

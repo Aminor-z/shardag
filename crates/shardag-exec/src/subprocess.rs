@@ -90,6 +90,9 @@ pub struct SubprocessConfig {
     /// hard kill (`killpg(..., SIGKILL)` on Unix, `Child::kill()` elsewhere).
     ///
     /// `Duration::ZERO` skips cooperative cancel and hard-kills immediately.
+    /// Values large enough to overflow `Instant::now().checked_add(grace)`
+    /// (such as `Duration::MAX`) disable automatic hard-kill escalation and
+    /// wait cooperatively until the child responds or `shutdown()` runs.
     pub cancel_grace: Duration,
     pub respawn_on_kill_or_crash: bool,
     pub inherit_stderr: bool,
@@ -172,6 +175,7 @@ struct InFlightEntry {
     started_at: Instant,
     /// False only while `spawn_child` is running with no live child/reader yet.
     send_started: bool,
+    cancel_sent: bool,
     kill_reason: Option<KillReason>,
     grace_deadline: Option<Instant>,
 }
@@ -211,6 +215,8 @@ struct SubprocessState {
     deadlined_queued: usize,
     /// Conservative lower bound on queued deadlines; `None` when unknown or empty.
     earliest_queued_dl: Option<Instant>,
+    reaper_sleeping: bool,
+    reaper_next_wake: Option<Instant>,
     live_workers: usize,
     shutdown: bool,
 }
@@ -388,8 +394,27 @@ fn drain_worker_in_flight(
     drained
 }
 
+#[inline]
+fn should_wake_reaper(guard: &mut SubprocessState, deadline: Instant) -> bool {
+    if !guard.reaper_sleeping {
+        return false;
+    }
+    match guard.reaper_next_wake {
+        None => {
+            guard.reaper_next_wake = Some(deadline);
+            true
+        }
+        Some(prev) if deadline < prev => {
+            guard.reaper_next_wake = Some(deadline);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
 fn fail_drained_entries(drained: Vec<(u64, InFlightEntry)>, reason_msg: &str) {
     for (_, entry) in drained {
+        let started_at = entry.send_started.then_some(entry.started_at);
         match entry.kill_reason {
             Some(KillReason::Cancelled) => {
                 let _ = catch_unwind(AssertUnwindSafe(move || drop(entry)));
@@ -400,7 +425,7 @@ fn fail_drained_entries(drained: Vec<(u64, InFlightEntry)>, reason_msg: &str) {
                     entry.request_id,
                     entry.generation,
                     Err(err_timeout()),
-                    Some(entry.started_at),
+                    started_at,
                 );
             }
             Some(KillReason::Shutdown) => {
@@ -409,7 +434,7 @@ fn fail_drained_entries(drained: Vec<(u64, InFlightEntry)>, reason_msg: &str) {
                     entry.request_id,
                     entry.generation,
                     Err(err_shutdown()),
-                    Some(entry.started_at),
+                    started_at,
                 );
             }
             None => {
@@ -421,7 +446,7 @@ fn fail_drained_entries(drained: Vec<(u64, InFlightEntry)>, reason_msg: &str) {
                         "subprocess worker terminated unexpectedly: {reason_msg}"
                     ))
                     .with_code("external_subprocess_crashed")),
-                    Some(entry.started_at),
+                    started_at,
                 );
             }
         }
@@ -488,6 +513,8 @@ impl SubprocessBackend {
                 queued_count: 0,
                 deadlined_queued: 0,
                 earliest_queued_dl: None,
+                reaper_sleeping: false,
+                reaper_next_wake: None,
                 live_workers: workers_count,
                 shutdown: false,
             }),
@@ -629,6 +656,7 @@ impl ExternalBackend for SubprocessBackend {
             return Err(err_timeout());
         }
         let mut evicted = Vec::new();
+        let mut wake_reaper = false;
         {
             let mut guard = lock(&self.state.0);
             if guard.shutdown {
@@ -645,8 +673,9 @@ impl ExternalBackend for SubprocessBackend {
                 .with_code("external_frame_too_large"));
             }
             if guard.queued_count >= guard.config.queue_capacity {
-                if guard.deadlined_queued > 0 || guard.queue.len() > guard.queued_count {
-                    let ts = now.unwrap_or_else(Instant::now);
+                let ts = now.unwrap_or_else(Instant::now);
+                if guard.deadlined_queued > 0 && guard.earliest_queued_dl.is_some_and(|dl| ts >= dl)
+                {
                     let _ = evict_expired_queued_subproc(&mut guard, ts, &mut evicted);
                 }
                 if guard.queued_count >= guard.config.queue_capacity {
@@ -680,14 +709,15 @@ impl ExternalBackend for SubprocessBackend {
             if let Some(dl) = req.deadline {
                 guard.deadlined_queued += 1;
                 guard.earliest_queued_dl = Some(guard.earliest_queued_dl.map_or(dl, |e| e.min(dl)));
+                wake_reaper = should_wake_reaper(&mut guard, dl);
             }
             guard.queue.push_back(seq);
             guard.queued_id_to_seq.insert(id, seq);
             guard.queued.insert(seq, QueuedSubprocessReq { req, sink });
         }
-        // Wake worker(s) (and reaper when a deadline is queued) BEFORE completing evicted sinks.
+        // Wake worker(s) (and reaper when an earlier deadline arrived) BEFORE completing evicted sinks.
         notify_workers(&self.state, self.workers_count);
-        if has_deadline {
+        if wake_reaper {
             self.reaper_cv.notify_one();
         }
         complete_evicted_subproc_timeouts(evicted);
@@ -727,6 +757,7 @@ impl ExternalBackend for SubprocessBackend {
                 } else {
                     dropped_unstarted = None;
                     guard.active_by_id.remove(&request_id);
+                    let mut new_grace_dl = None;
                     let worker = &mut guard.workers[worker_idx];
                     if let Some(entry) = worker.in_flight.get_mut(&wire_id)
                         && entry.request_id == request_id
@@ -740,13 +771,18 @@ impl ExternalBackend for SubprocessBackend {
                                 kill_child_group(child);
                             }
                             wake_worker = true;
-                        } else if entry.grace_deadline.is_none() {
+                        } else if !entry.cancel_sent {
+                            entry.cancel_sent = true;
                             let now = Instant::now();
-                            entry.grace_deadline = now.checked_add(cancel_grace);
+                            let gdl = now.checked_add(cancel_grace);
+                            entry.grace_deadline = gdl;
                             worker.pending_cancels.push_back(wire_id);
                             wake_worker = true;
-                            wake_reaper = entry.grace_deadline.is_some();
+                            new_grace_dl = gdl;
                         }
+                    }
+                    if let Some(gdl) = new_grace_dl {
+                        wake_reaper = should_wake_reaper(&mut guard, gdl);
                     }
                 }
             } else {
@@ -872,7 +908,7 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
                     if let Some(gdl) = entry.grace_deadline {
                         if now >= gdl {
                             kill_this_worker = true;
-                            break;
+                            continue;
                         }
                         earliest = Some(earliest.map_or(gdl, |e| e.min(gdl)));
                         continue;
@@ -883,18 +919,20 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
                         if now >= dl {
                             if !entry.send_started {
                                 to_remove_unstarted.push((worker_idx, wire_id));
-                            } else if cancel_grace.is_zero() {
+                            } else if cancel_grace.is_zero() || kill_this_worker {
                                 entry.kill_reason = Some(KillReason::TimedOut);
                                 kill_this_worker = true;
-                                break;
                             } else {
                                 entry.kill_reason = Some(KillReason::TimedOut);
-                                let gdl = now.checked_add(cancel_grace);
-                                entry.grace_deadline = gdl;
-                                worker.pending_cancels.push_back(wire_id);
-                                wake_workers = true;
-                                if let Some(gdl) = gdl {
-                                    earliest = Some(earliest.map_or(gdl, |e| e.min(gdl)));
+                                if !entry.cancel_sent {
+                                    entry.cancel_sent = true;
+                                    let gdl = now.checked_add(cancel_grace);
+                                    entry.grace_deadline = gdl;
+                                    worker.pending_cancels.push_back(wire_id);
+                                    wake_workers = true;
+                                    if let Some(gdl) = gdl {
+                                        earliest = Some(earliest.map_or(gdl, |e| e.min(gdl)));
+                                    }
                                 }
                             }
                         } else {
@@ -948,9 +986,11 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
             guard = lock(&state.0);
             continue;
         }
+        guard.reaper_sleeping = true;
+        guard.reaper_next_wake = earliest;
         guard = match earliest {
             Some(dl) => {
-                let wait = dl.saturating_duration_since(Instant::now());
+                let wait = dl.saturating_duration_since(now);
                 reaper_cv
                     .wait_timeout(guard, wait)
                     .unwrap_or_else(recover_poisoned)
@@ -958,6 +998,8 @@ fn subprocess_reaper_loop(state: Arc<(Mutex<SubprocessState>, Condvar)>, reaper_
             }
             None => reaper_cv.wait(guard).unwrap_or_else(recover_poisoned),
         };
+        guard.reaper_sleeping = false;
+        guard.reaper_next_wake = None;
     }
 }
 
@@ -1009,7 +1051,7 @@ struct ReaderExitGuard {
 
 impl Drop for ReaderExitGuard {
     fn drop(&mut self) {
-        let (drained, workers_count) = {
+        let (drained, reason, workers_count) = {
             let mut guard = lock(&self.state.0);
             let wc = guard.workers.len();
             if guard.workers[self.worker_idx].child_epoch != self.epoch {
@@ -1021,12 +1063,13 @@ impl Drop for ReaderExitGuard {
                     .last_error
                     .get_or_insert_with(|| self.reason.clone());
             }
+            let reason = guard.workers[self.worker_idx].last_error.take();
             let drained = drain_worker_in_flight(&mut guard, self.worker_idx);
-            (drained, wc)
+            (drained, reason, wc)
         };
         notify_workers(&self.state, workers_count);
         self.reaper_cv.notify_all();
-        fail_drained_entries(drained, &self.reason);
+        fail_drained_entries(drained, reason.as_deref().unwrap_or(&self.reason));
     }
 }
 
@@ -1186,7 +1229,6 @@ enum WorkerAction {
     SendOnWarm {
         wire_id: u64,
         payload: ExternalPayload,
-        has_deadline: bool,
     },
     SpawnAndSend {
         wire_id: u64,
@@ -1234,14 +1276,14 @@ fn subprocess_worker_loop(
                 {
                     // Check deadline BEFORE registering `in_flight` so an already-expired
                     // queued item can never disturb or kill a healthy warm child process.
-                    if item.req.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    let now = Instant::now();
+                    if item.req.deadline.is_some_and(|dl| now >= dl) {
                         break WorkerAction::ExpiredBeforeSend(item);
                     }
                     let wire_id = guard.next_wire_id;
                     guard.next_wire_id = guard.next_wire_id.wrapping_add(1).max(1);
                     let req_id = item.req.request_id;
-                    let has_deadline = item.req.deadline.is_some();
-                    let started_at = Instant::now();
+                    let started_at = now;
                     let send_started = pipes.is_some();
                     let payload = if send_started {
                         Some(Arc::clone(&item.req.payload))
@@ -1259,16 +1301,13 @@ fn subprocess_worker_loop(
                             sink: item.sink,
                             started_at,
                             send_started,
+                            cancel_sent: false,
                             kill_reason: None,
                             grace_deadline: None,
                         },
                     );
                     if let Some(payload) = payload {
-                        break WorkerAction::SendOnWarm {
-                            wire_id,
-                            payload,
-                            has_deadline,
-                        };
+                        break WorkerAction::SendOnWarm { wire_id, payload };
                     }
                     break WorkerAction::SpawnAndSend {
                         wire_id,
@@ -1321,14 +1360,7 @@ fn subprocess_worker_loop(
                     }
                 }
             }
-            WorkerAction::SendOnWarm {
-                wire_id,
-                payload,
-                has_deadline,
-            } => {
-                if has_deadline {
-                    reaper_cv.notify_one();
-                }
+            WorkerAction::SendOnWarm { wire_id, payload } => {
                 let bytes = payload_bytes(&payload).expect("validated payload type");
                 let proc_io = pipes.as_mut().expect("warm child present");
                 if let Err(io_err) = write_request_frame(&mut proc_io.stdin, wire_id, bytes) {
@@ -1347,9 +1379,6 @@ fn subprocess_worker_loop(
                 }
             }
             WorkerAction::SpawnAndSend { wire_id, req } => {
-                if req.deadline.is_some() {
-                    reaper_cv.notify_one();
-                }
                 let (mut child, stdin, stdout) = match spawn_child_pipes(config) {
                     Ok(spawned) => spawned,
                     Err(err) => {
@@ -1368,7 +1397,7 @@ fn subprocess_worker_loop(
                                         entry.request_id,
                                         entry.generation,
                                         Err(err_timeout()),
-                                        Some(entry.started_at),
+                                        None,
                                     );
                                 }
                                 Some(KillReason::Shutdown) => {
@@ -1377,7 +1406,7 @@ fn subprocess_worker_loop(
                                         entry.request_id,
                                         entry.generation,
                                         Err(err_shutdown()),
-                                        Some(entry.started_at),
+                                        None,
                                     );
                                 }
                                 None => {
@@ -1389,7 +1418,7 @@ fn subprocess_worker_loop(
                                             "failed to spawn subprocess worker: {err}"
                                         ))
                                         .with_code("external_subprocess_spawn_failed")),
-                                        Some(entry.started_at),
+                                        None,
                                     );
                                 }
                             }
@@ -1465,7 +1494,7 @@ fn subprocess_worker_loop(
                                         entry.request_id,
                                         entry.generation,
                                         Err(err_timeout()),
-                                        Some(entry.started_at),
+                                        None,
                                     );
                                 }
                                 Some(KillReason::Shutdown) => {
@@ -1474,7 +1503,7 @@ fn subprocess_worker_loop(
                                         entry.request_id,
                                         entry.generation,
                                         Err(err_shutdown()),
-                                        Some(entry.started_at),
+                                        None,
                                     );
                                 }
                                 None => {
@@ -1486,7 +1515,7 @@ fn subprocess_worker_loop(
                                             "failed to spawn subprocess reader thread: {err}"
                                         ))
                                         .with_code("external_subprocess_spawn_failed")),
-                                        Some(entry.started_at),
+                                        None,
                                     );
                                 }
                             }
@@ -1753,7 +1782,13 @@ struct MuxState {
     queue: VecDeque<MuxRequest>,
     active_cancels: HashMap<u64, Arc<AtomicBool>>,
     closed: bool,
-    io_error: Option<String>,
+    io_error: Option<(io::ErrorKind, String)>,
+}
+
+struct MuxSync {
+    state: Mutex<MuxState>,
+    job_cv: Condvar,
+    space_cv: Condvar,
 }
 
 /// Full-duplex multiplexed child-process entry loop matching
@@ -1797,15 +1832,16 @@ where
 
     let handler = Arc::new(handler);
     let writer = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
-    let mux = Arc::new((
-        Mutex::new(MuxState {
+    let mux = Arc::new(MuxSync {
+        state: Mutex::new(MuxState {
             queue: VecDeque::new(),
             active_cancels: HashMap::new(),
             closed: false,
             io_error: None,
         }),
-        Condvar::new(),
-    ));
+        job_cv: Condvar::new(),
+        space_cv: Condvar::new(),
+    });
 
     let mut workers = Vec::with_capacity(concurrency);
     for idx in 0..concurrency {
@@ -1817,16 +1853,24 @@ where
             .spawn(move || {
                 loop {
                     let job = {
-                        let mut guard = lock(&worker_mux.0);
+                        let mut guard = lock(&worker_mux.state);
                         loop {
+                            if guard.closed && guard.io_error.is_some() {
+                                break None;
+                            }
                             if let Some(job) = guard.queue.pop_front() {
-                                worker_mux.1.notify_all();
+                                if guard.queue.len() + 1 == concurrency {
+                                    worker_mux.space_cv.notify_one();
+                                }
                                 break Some(job);
                             }
                             if guard.closed {
                                 break None;
                             }
-                            guard = worker_mux.1.wait(guard).unwrap_or_else(recover_poisoned);
+                            guard = worker_mux
+                                .job_cv
+                                .wait(guard)
+                                .unwrap_or_else(recover_poisoned);
                         }
                     };
                     let Some(job) = job else {
@@ -1835,7 +1879,7 @@ where
                     let res = catch_unwind(AssertUnwindSafe(|| handler(&job.payload, &job.cancel)))
                         .unwrap_or_else(|_| Err("subprocess worker handler panicked".to_string()));
                     {
-                        let mut guard = lock(&worker_mux.0);
+                        let mut guard = lock(&worker_mux.state);
                         guard.active_cancels.remove(&job.wire_id);
                     }
                     let write_res = {
@@ -1843,10 +1887,13 @@ where
                         write_child_response_checked(&mut *out, job.wire_id, res, max_frame_bytes)
                     };
                     if let Err(err) = write_res {
-                        let mut guard = lock(&worker_mux.0);
-                        guard.io_error.get_or_insert_with(|| err.to_string());
+                        let mut guard = lock(&worker_mux.state);
+                        guard
+                            .io_error
+                            .get_or_insert_with(|| (err.kind(), err.to_string()));
                         guard.closed = true;
-                        worker_mux.1.notify_all();
+                        worker_mux.job_cv.notify_all();
+                        worker_mux.space_cv.notify_all();
                         return;
                     }
                 }
@@ -1854,10 +1901,11 @@ where
             Ok(h) => workers.push(h),
             Err(err) => {
                 {
-                    let mut guard = lock(&mux.0);
+                    let mut guard = lock(&mux.state);
                     guard.closed = true;
                 }
-                mux.1.notify_all();
+                mux.job_cv.notify_all();
+                mux.space_cv.notify_all();
                 for h in workers {
                     let _ = h.join();
                 }
@@ -1889,7 +1937,7 @@ where
                     ));
                     break;
                 }
-                let guard = lock(&mux.0);
+                let guard = lock(&mux.state);
                 if let Some(flag) = guard.active_cancels.get(&wire_id) {
                     flag.store(true, Ordering::Release);
                 }
@@ -1908,9 +1956,9 @@ where
                     break;
                 }
                 let cancel = Arc::new(AtomicBool::new(false));
-                let mut guard = lock(&mux.0);
+                let mut guard = lock(&mux.state);
                 while !guard.closed && guard.queue.len() >= concurrency {
-                    guard = mux.1.wait(guard).unwrap_or_else(recover_poisoned);
+                    guard = mux.space_cv.wait(guard).unwrap_or_else(recover_poisoned);
                 }
                 if guard.closed {
                     break;
@@ -1928,7 +1976,7 @@ where
                     payload,
                     cancel,
                 });
-                mux.1.notify_all();
+                mux.job_cv.notify_one();
             }
             other => {
                 read_err = Some(io::Error::new(
@@ -1941,18 +1989,19 @@ where
     }
 
     {
-        let mut guard = lock(&mux.0);
+        let mut guard = lock(&mux.state);
         guard.closed = true;
     }
-    mux.1.notify_all();
+    mux.job_cv.notify_all();
+    mux.space_cv.notify_all();
     for h in workers {
         let _ = h.join();
     }
     if let Some(err) = read_err {
         return Err(err);
     }
-    if let Some(msg) = lock(&mux.0).io_error.take() {
-        return Err(io::Error::new(io::ErrorKind::BrokenPipe, msg));
+    if let Some((kind, msg)) = lock(&mux.state).io_error.take() {
+        return Err(io::Error::new(kind, msg));
     }
     Ok(())
 }

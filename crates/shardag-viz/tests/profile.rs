@@ -207,12 +207,23 @@ fn zero_sample_capacity_disables_sampling_and_percentiles_use_rounded_index() {
     assert_eq!(snap.nodes[0].p50, Duration::from_millis(3));
     assert_eq!(snap.nodes[0].p99, Duration::from_millis(4));
 
-    // 3. DagParallelProfile::new(0) also disables sample retention.
+    // 3. DagParallelProfile::new(0) disables sample retention while preserving exact max_concurrency.
     let mut par_no_samples = shardag_viz::parallel::DagParallelProfile::new(0);
+    assert_eq!(par_no_samples.sample_capacity(), 0);
     assert!(par_no_samples.record(&r, 1).is_some());
     let par_snap = par_no_samples.snapshot();
     assert_eq!(par_snap.runs, 1);
     assert_eq!(par_snap.p50_worker_utilization, 0.0);
     assert_eq!(par_snap.p99_worker_utilization, 0.0);
-    assert_eq!(par_snap.max_concurrency, 0);
+    assert_eq!(par_snap.max_concurrency, 1);
+
+    // 4. Peak max_concurrency persists even after earlier samples are evicted.
+    let mut par_win = shardag_viz::parallel::DagParallelProfile::new(1);
+    let mut hi = shardag_viz::parallel::DagParallelStats::from_report(&r, 4).unwrap();
+    hi.max_concurrency = 4;
+    let mut lo = hi.clone();
+    lo.max_concurrency = 1;
+    par_win.record_stats(&hi);
+    par_win.record_stats(&lo);
+    assert_eq!(par_win.snapshot().max_concurrency, 4);
 }

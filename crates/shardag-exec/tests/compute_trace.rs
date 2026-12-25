@@ -409,4 +409,31 @@ fn preempt_token_cancels_run_preemptible_with_bitmask() {
     });
     assert!(!done2);
     assert_eq!(ran_after_stop.load(Ordering::Relaxed), 4);
+    assert_eq!(stop_token.bits(), PREEMPT_BIT_CANCELLED);
+
+    // Zero mask must never alias AtomicBool (even when flags holds bits >= 2) or cancel.
+    let zero_token = PreemptToken::new(Arc::clone(&flags), 0);
+    assert!(!zero_token.is_cancelled());
+    let ran_zero = Arc::new(AtomicUsize::new(0));
+    let ran_zero_c = Arc::clone(&ran_zero);
+    assert!(executor.run_preemptible(4, &zero_token, move |_| {
+        ran_zero_c.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert_eq!(ran_zero.load(Ordering::Relaxed), 4);
+    flags.store(PREEMPT_BIT_COMPUTE, Ordering::Release);
+    assert!(executor.run_preemptible(2, &zero_token, |_| {}));
+
+    // Safe custom CancelSignal relying on default `as_flag_ref() -> None` cancels soundly.
+    struct CustomSignal(AtomicBool);
+    impl shardag_graph::CancelSignal for CustomSignal {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    let custom = CustomSignal(AtomicBool::new(true));
+    let custom_ran = AtomicUsize::new(0);
+    assert!(!executor.run_preemptible(4, &custom, |_| {
+        custom_ran.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert_eq!(custom_ran.load(Ordering::Relaxed), 0);
 }

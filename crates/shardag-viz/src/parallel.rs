@@ -1201,6 +1201,7 @@ pub struct DagParallelProfile {
     runs: u64,
     idle_runs: u64,
     workers: usize,
+    max_concurrency: usize,
     total_elapsed: Duration,
     total_busy: Duration,
     total_cpu_busy: Duration,
@@ -1228,6 +1229,7 @@ impl DagParallelProfile {
             runs: 0,
             idle_runs: 0,
             workers: 1,
+            max_concurrency: 0,
             total_elapsed: Duration::ZERO,
             total_busy: Duration::ZERO,
             total_cpu_busy: Duration::ZERO,
@@ -1252,13 +1254,22 @@ impl DagParallelProfile {
         Some(stats)
     }
 
+    /// Configured per-run sample ring-buffer capacity (`0` disables retaining samples).
+    #[inline]
+    pub fn sample_capacity(&self) -> usize {
+        self.sample_capacity
+    }
+
     #[cold]
     #[inline(never)]
     fn reset_for_workers(&mut self, workers: usize) {
         self.workers = workers;
-        self.worker_busy = vec![Duration::ZERO; workers];
-        self.worker_tasks = vec![0; workers];
+        self.worker_busy.resize(workers, Duration::ZERO);
+        self.worker_busy.fill(Duration::ZERO);
+        self.worker_tasks.resize(workers, 0);
+        self.worker_tasks.fill(0);
         self.samples.clear();
+        self.max_concurrency = 0;
         self.total_elapsed = Duration::ZERO;
         self.total_busy = Duration::ZERO;
         self.total_cpu_busy = Duration::ZERO;
@@ -1279,13 +1290,16 @@ impl DagParallelProfile {
     /// all accumulated totals, per-worker counters, histograms, and samples are
     /// automatically reset so metrics from incompatible pool sizes are never mixed.
     pub fn record_stats(&mut self, stats: &DagParallelStats) {
-        if self.runs == 0 || self.workers != stats.workers {
+        if self.workers != stats.workers {
             self.reset_for_workers(stats.workers);
+        } else if self.runs == 0 {
+            self.reset();
         }
         self.runs += 1;
         if stats.tasks == 0 {
             self.idle_runs += 1;
         }
+        self.max_concurrency = self.max_concurrency.max(stats.max_concurrency);
         self.total_elapsed = self.total_elapsed.saturating_add(stats.elapsed);
         self.total_busy = self.total_busy.saturating_add(stats.busy);
         let run_cpu_busy = if stats.per_worker.is_empty() {
@@ -1339,6 +1353,7 @@ impl DagParallelProfile {
         self.samples.clear();
         self.runs = 0;
         self.idle_runs = 0;
+        self.max_concurrency = 0;
         self.total_elapsed = Duration::ZERO;
         self.total_busy = Duration::ZERO;
         self.total_cpu_busy = Duration::ZERO;
@@ -1356,12 +1371,11 @@ impl DagParallelProfile {
     pub fn snapshot(&self) -> DagParallelSnapshot {
         let mut worker_utilization = Vec::with_capacity(self.samples.len());
         let mut critical_utilization = Vec::with_capacity(self.samples.len());
-        let mut max_concurrency = 0;
         for sample in &self.samples {
             worker_utilization.push(sample.worker_utilization);
             critical_utilization.push(sample.critical_path_utilization);
-            max_concurrency = max_concurrency.max(sample.max_concurrency);
         }
+        let max_concurrency = self.max_concurrency;
         worker_utilization.sort_unstable_by(f32::total_cmp);
         critical_utilization.sort_unstable_by(f32::total_cmp);
         let p50_worker_utilization = sorted_percentile_f32(&worker_utilization, 0.50_f64);

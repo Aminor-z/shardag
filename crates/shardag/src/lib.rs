@@ -45,11 +45,12 @@ pub use shardag_graph::{
     DagTaskGroup, DataHandle, DataInput, DeviceClass, DynExternalJob, EnvKey, EventBus,
     EventBusError, EventTopic, ExecKind, ExternalOp, ExternalPayload, ExternalSubmitRequest,
     GraphError, LocalDispatchGuard, Output, OutputHandle, OutputId, OutputKey, OwnedReq,
-    PREEMPT_STOP_MASK, PreemptReason, PreemptToken, PruneReason, RegistryError, ResourceId,
-    ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded, SkipPolicy, StageAccess,
-    StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId, TaskOutputs, TaskPhase,
-    TaskRegistration, TaskResult, TypedOutput, TypedSymbol, WriteScope, local_dispatch_active,
-    named_output, output,
+    PREEMPT_BIT_CANCELLED, PREEMPT_BIT_COMPUTE, PREEMPT_BIT_HIGHER_PRIORITY, PREEMPT_BIT_SHUTDOWN,
+    PREEMPT_BIT_TIMED_OUT, PREEMPT_STOP_MASK, PreemptReason, PreemptToken, PruneReason,
+    RegistryError, ResourceId, ResourceLock, ScopeName, ShardColumns, ShardLayout, Sharded,
+    SkipPolicy, StageAccess, StageLoad, StagePolicy, SymbolHandle, TaskContext, TaskError, TaskId,
+    TaskOutputs, TaskPhase, TaskRegistration, TaskResult, TypedOutput, TypedSymbol, WriteScope,
+    is_stopped_mask, local_dispatch_active, named_output, output,
 };
 
 // Layer 2: shardag-plan

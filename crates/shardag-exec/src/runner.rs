@@ -17,10 +17,9 @@ use std::time::{Duration, Instant};
 
 use shardag_graph::{
     AlignedAtomicU64, Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PREEMPT_BIT_CANCELLED,
-    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PREEMPT_SCORE_SHIFT, PREEMPT_STOP_MASK,
-    PruneReason, ResourceId, TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput,
-    TaskOutputs, TaskResult, pack_preempt_score, pack_preempt_top_score,
-    validate_and_record_outputs_ref,
+    PREEMPT_BIT_SHUTDOWN, PREEMPT_BIT_TIMED_OUT, PREEMPT_SCORE_SHIFT, PruneReason, ResourceId,
+    TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
+    pack_preempt_score, pack_preempt_top_score, validate_and_record_outputs_ref,
 };
 use shardag_plan::{CompiledDag, CompiledPlan};
 
@@ -2543,7 +2542,7 @@ impl DagRunner {
                 let (next, _) = self
                     .shared
                     .leases_cv
-                    .wait_timeout(index, (deadline - now).min(POLL_SLICE))
+                    .wait_timeout(index, deadline - now)
                     .unwrap_or_else(recover_poisoned);
                 index = next;
             } else {
@@ -2705,10 +2704,8 @@ impl Drop for DagRunner {
                 .collect()
         };
         for job in &live_jobs {
-            job.preempt_flags.fetch_or(
-                PREEMPT_BIT_SHUTDOWN | PREEMPT_BIT_CANCELLED,
-                Ordering::Release,
-            );
+            job.preempt_flags
+                .fetch_or(PREEMPT_BIT_SHUTDOWN, Ordering::Release);
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cancel_in_flight_external(job);
             }));
@@ -2726,13 +2723,15 @@ impl Drop for DagRunner {
                 let _ = handle.join();
             }
         } else {
-            eprintln!(
-                "DagRunner::drop: {} worker thread(s) still active after {:?} ({} lease(s)); \
-                 detaching workers instead of joining forever",
-                self.live_workers(),
-                DEFAULT_SHUTDOWN_TIMEOUT,
-                self.active_workers()
-            );
+            let active = self.live_workers();
+            if active > 0 {
+                eprintln!(
+                    "DagRunner::drop: {active} worker thread(s) still active after {:?} ({} lease(s)); \
+                     detaching workers instead of joining forever",
+                    DEFAULT_SHUTDOWN_TIMEOUT,
+                    self.active_workers()
+                );
+            }
         }
         for job in live_jobs {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(job)));
@@ -5273,7 +5272,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         }
         if let Some(compute) = job.compute.as_deref()
             && compute.has_active_dispatch()
-            && (job.preempt_flags.load(Ordering::Acquire) & PREEMPT_STOP_MASK) == 0
+            && !shardag_graph::is_stopped_mask(job.preempt_flags.load(Ordering::Acquire))
         {
             let phase_started = trace_now::<PROFILED>(job);
             let status = compute.try_help_one_status(worker);
@@ -5312,7 +5311,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                 execute_finalize_actions(job, shared, actions, &[], &[], &mut garbage);
                 return finish;
             }
-            if (job.preempt_flags.load(Ordering::Acquire) & PREEMPT_STOP_MASK) != 0 {
+            if shardag_graph::is_stopped_mask(job.preempt_flags.load(Ordering::Acquire)) {
                 return false;
             }
 
@@ -5899,9 +5898,12 @@ fn push_successors(plan: &CompiledPlan, rt: &mut Runtime, id: TaskId) -> usize {
         if rt.state[next.index()] != TaskState::Pending {
             continue;
         }
-        if rt.indegree[next.index()] > 0 {
-            rt.indegree[next.index()] -= 1;
-        }
+        debug_assert_ne!(
+            rt.indegree[next.index()],
+            0,
+            "pending dependent must have non-zero indegree before predecessor completes"
+        );
+        rt.indegree[next.index()] -= 1;
         if rt.indegree[next.index()] == 0 {
             push_ready(rt, next);
             pushes += 1;
