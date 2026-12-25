@@ -1173,12 +1173,15 @@ impl Default for OutputStore {
     }
 }
 
-/// Compile-time output liveness flags powering [`TaskContext::is_consumed`].
+/// Compile-time output liveness flags powering [`TaskContext::is_consumed`]
+/// and sole-consumer safety checks in `TaskContext::take*`.
 ///
 /// Exposed as `pub` for `shardag-plan` and `shardag-exec` plumbing.
 pub struct OutputLiveness {
     default_consumed: Vec<bool>,
     named_consumed: Vec<bool>,
+    default_sole_consumer: Vec<bool>,
+    named_sole_consumer: Vec<bool>,
 }
 
 impl OutputLiveness {
@@ -1186,7 +1189,21 @@ impl OutputLiveness {
         OutputLiveness {
             default_consumed,
             named_consumed,
+            default_sole_consumer: Vec::new(),
+            named_sole_consumer: Vec::new(),
         }
+    }
+
+    /// Attach compile-time sole-consumer flags (`consumer_count == 1 && !retained`)
+    /// so `TaskContext::take*` refuses to steal multi-consumer or retained outputs.
+    pub fn with_sole_consumer(
+        mut self,
+        default_sole_consumer: Vec<bool>,
+        named_sole_consumer: Vec<bool>,
+    ) -> Self {
+        self.default_sole_consumer = default_sole_consumer;
+        self.named_sole_consumer = named_sole_consumer;
+        self
     }
 
     #[inline]
@@ -1198,6 +1215,33 @@ impl OutputLiveness {
                 .copied()
                 .unwrap_or(false),
             OutputSlot::Named(slot) => self.named_consumed.get(slot).copied().unwrap_or(false),
+        }
+    }
+
+    /// True if `slot` has exactly one static consumer and is not retained.
+    ///
+    /// Returns `true` when constructed via [`Self::new`] without sole-consumer
+    /// metadata (for unit tests without a compiled plan).
+    #[inline]
+    pub fn is_sole_consumer(&self, slot: OutputSlot) -> bool {
+        match slot {
+            OutputSlot::Default(task) => {
+                if self.default_sole_consumer.is_empty() {
+                    true
+                } else {
+                    self.default_sole_consumer
+                        .get(task.index())
+                        .copied()
+                        .unwrap_or(false)
+                }
+            }
+            OutputSlot::Named(slot) => {
+                if self.named_sole_consumer.is_empty() {
+                    true
+                } else {
+                    self.named_sole_consumer.get(slot).copied().unwrap_or(false)
+                }
+            }
         }
     }
 }
@@ -1605,6 +1649,12 @@ impl TaskContext {
         slot: OutputSlot,
         label: impl Fn() -> String,
     ) -> Result<T, TaskError> {
+        if !self.shared.liveness.is_sole_consumer(slot) {
+            return Err(TaskError::new(format!(
+                "{} has multiple consumers or is retained, cannot take ownership",
+                label()
+            )));
+        }
         let value = {
             let mut guard = self
                 .shared

@@ -551,3 +551,52 @@ fn compile_run_retains_non_leaf_output_and_validates_before_spawning() {
         ))
     ));
 }
+
+#[test]
+fn dag_graph_vec_input_and_run_helpers_support_custom_env() {
+    struct Scale(u32);
+
+    let mut g = DagGraph::<Vec<u32>, Scale>::with_env("vec_env");
+    let data = g.input("items").expect("input with custom env");
+    let sum = g
+        .register_with_env("sum", &[data.task()], move |ctx, scale| {
+            let cols = ctx.get::<ShardColumns<u32>>(data.task())?;
+            let total: u32 = cols.values().iter().copied().sum();
+            Ok(total * scale.0)
+        })
+        .expect("sum");
+    let run = g.compile_run(2, sum).expect("compile_run");
+
+    assert_eq!(
+        run.run_with_env(vec![1, 2, 3], Arc::new(Scale(10)))
+            .expect("run_with_env"),
+        60
+    );
+    assert_eq!(
+        run.run_shared_with_env(Arc::new(vec![4, 5]), Arc::new(Scale(3)))
+            .expect("run_shared_with_env"),
+        27
+    );
+
+    // Non-env paths (`run_slice` / `run_shared`) also work on `GraphRun<Vec<T>, O, E>`.
+    let mut g_plain = DagGraph::<Vec<u32>, Scale>::with_env("vec_plain");
+    let data_plain = g_plain.input("items").expect("input plain");
+    let raw_sum_id = g_plain
+        .register_with_deps("raw_sum", &[data_plain.task()], move |ctx| {
+            let cols = ctx.get::<ShardColumns<u32>>(data_plain.task())?;
+            Ok(TaskOutputs::single(
+                cols.values().iter().copied().sum::<u32>(),
+            ))
+        })
+        .expect("raw_sum");
+    let run_plain = g_plain
+        .compile_run(2, Output::<u32>::new(raw_sum_id))
+        .expect("compile_run plain");
+    assert_eq!(run_plain.run_slice(&[2, 3, 4]).expect("run_slice"), 9);
+    assert_eq!(
+        run_plain
+            .run_shared(Arc::new(vec![7, 8]))
+            .expect("run_shared"),
+        15
+    );
+}

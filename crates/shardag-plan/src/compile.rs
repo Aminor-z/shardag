@@ -697,7 +697,20 @@ impl CompiledPlan {
             .zip(&named_retained)
             .map(|(&count, &retained)| count > 0 || retained)
             .collect();
-        let liveness = Arc::new(OutputLiveness::new(default_consumed, named_consumed));
+        let default_sole_consumer: Vec<bool> = default_consumer_counts
+            .iter()
+            .zip(&default_retained)
+            .map(|(&count, &retained)| count == 1 && !retained)
+            .collect();
+        let named_sole_consumer: Vec<bool> = named_consumer_counts
+            .iter()
+            .zip(&named_retained)
+            .map(|(&count, &retained)| count == 1 && !retained)
+            .collect();
+        let liveness = Arc::new(
+            OutputLiveness::new(default_consumed, named_consumed)
+                .with_sole_consumer(default_sole_consumer, named_sole_consumer),
+        );
 
         let mut indegree = initial_indegree.clone();
         let mut current: Vec<TaskId> = (0..n)

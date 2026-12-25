@@ -679,10 +679,11 @@ where
     }
 }
 
-impl<T, O> GraphRun<Vec<T>, O>
+impl<T, O, E> GraphRun<Vec<T>, O, E>
 where
     T: Any + Clone + Send + Sync + 'static,
     O: Any + Clone + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
 {
     /// Run from a borrowed slice; only the shard input is cloned internally.
     #[inline]
@@ -704,17 +705,36 @@ where
             })
         })
     }
+
+    /// Run from shared input paired with a shared environment (`GraphEnv<Vec<T>, E>`)
+    /// without cloning the underlying vector.
+    #[inline]
+    pub fn run_shared_with_env(&self, input: Arc<Vec<T>>, env: Arc<E>) -> Result<O, DagError> {
+        let combined = Arc::new(GraphEnv { input, env });
+        let mut report = self
+            .graph
+            .runner()
+            .run_compiled_with_env(self.graph.dag(), combined)
+            .map_err(DagError::Run)?;
+        report.take_output(self.output).ok_or({
+            DagError::Run(shardag_exec::RunError::MissingOutput {
+                task: self.output.task(),
+            })
+        })
+    }
 }
 
-impl<T> DagGraph<Vec<T>>
+impl<T, E> DagGraph<Vec<T>, E>
 where
     T: Any + Clone + Send + Sync + 'static,
+    E: Any + Send + Sync + 'static,
 {
     /// Register the graph's whole `Vec<T>` input without a projection closure.
+    ///
+    /// Reads `Vec<T>` directly when called via `run`/`run_slice`/`run_shared`,
+    /// or `GraphEnv<Vec<T>, E>::input` when called via `run_with_env`/`run_shared_with_env`.
     pub fn input(&mut self, name: &str) -> Result<DataHandle<ShardColumns<T>>, DagError> {
-        self.registry
-            .register_input::<T>(name)
-            .map_err(DagError::Registry)
+        self.input_with_deps(name, &[])
     }
 
     pub fn input_with_deps(
@@ -723,7 +743,20 @@ where
         deps: &[TaskId],
     ) -> Result<DataHandle<ShardColumns<T>>, DagError> {
         self.registry
-            .register_input_with_deps::<T>(name, deps)
+            .register_data_task_with_deps(name, deps, |ctx| {
+                if let Some(input) = ctx.env::<Vec<T>>() {
+                    DagRegistry::partition_input_slice(&input)
+                } else if let Some(graph_env) = ctx.env::<GraphEnv<Vec<T>, E>>() {
+                    DagRegistry::partition_input_slice(&graph_env.input)
+                } else {
+                    Err(TaskError::new(format!(
+                        "missing graph input Vec<{}> (or GraphEnv<Vec<{}>, {}>)",
+                        std::any::type_name::<T>(),
+                        std::any::type_name::<T>(),
+                        std::any::type_name::<E>(),
+                    )))
+                }
+            })
             .map_err(DagError::Registry)
     }
 }

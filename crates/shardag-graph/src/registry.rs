@@ -820,6 +820,14 @@ impl DagRegistry {
         self.register_data_task_with_deps(name, deps, source)
     }
 
+    /// Partition a borrowed slice using the registry's default shard layout.
+    pub fn partition_input_slice<T>(items: &[T]) -> Result<ShardColumns<T>, TaskError>
+    where
+        T: Clone,
+    {
+        Self::input_slice_columns(items)
+    }
+
     fn input_slice_columns<T>(items: &[T]) -> Result<ShardColumns<T>, TaskError>
     where
         T: Clone,

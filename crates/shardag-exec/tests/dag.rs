@@ -487,6 +487,38 @@ fn taking_a_named_output_fails_while_another_reader_holds_it() {
 }
 
 #[test]
+fn taking_multi_consumer_or_retained_output_is_rejected() {
+    // Multi-consumer: `c1` attempts `take` before sibling `c2` runs (single worker).
+    let mut b = DagBuilder::new();
+    let src = b.add("src", |_| Ok(output("shared".to_string())));
+    let c1 = b.add_with_deps("c1", &[src], move |ctx| {
+        assert!(ctx.take::<String>(src).is_err());
+        Ok(output(ctx.get::<String>(src)?.len()))
+    });
+    let c2 = b.add_with_deps("c2", &[src, c1], move |ctx| {
+        Ok(output(ctx.get::<String>(src)?.as_str().to_owned()))
+    });
+    b.retain_output(c1, DEFAULT_OUTPUT);
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    let report = DagRunner::new(1).unwrap().run_compiled(&compiled).unwrap();
+    assert_eq!(*report.get::<usize>(c1).unwrap(), 6);
+    assert_eq!(&*report.get::<String>(c2).unwrap(), "shared");
+
+    // Retained sole-consumer: `take` is refused so `RunReport` keeps the output.
+    let mut b2 = DagBuilder::new();
+    let src2 = b2.add("src", |_| Ok(output("pinned".to_string())));
+    let dst2 = b2.add_with_deps("dst", &[src2], move |ctx| {
+        assert!(ctx.take::<String>(src2).is_err());
+        Ok(output(ctx.get::<String>(src2)?.len()))
+    });
+    b2.retain_output(src2, DEFAULT_OUTPUT);
+    let compiled2 = CompiledDag::compile(&b2.build().unwrap());
+    let report2 = DagRunner::new(1).unwrap().run_compiled(&compiled2).unwrap();
+    assert_eq!(*report2.get::<usize>(dst2).unwrap(), 6);
+    assert_eq!(&*report2.get::<String>(src2).unwrap(), "pinned");
+}
+
+#[test]
 fn output_is_kept_until_last_consumer_finishes() {
     let mut b = DagBuilder::new();
     let a = b.add_with_output_deps("A", &[], &[], |_| {
