@@ -598,3 +598,96 @@ fn mixed_worker_compute_phases_and_overlapping_critical_edge_render_accurately()
         "critical edge must remain visible even when target.start < source.end"
     );
 }
+
+#[test]
+fn audit2_batch2_parent_overlap_mixed_job_id_inverted_span_and_yield_segments() {
+    use shardag_viz::summarize_compute_trace;
+
+    // 1. Overlapping attempts: span at 12ms belongs to attempt [0, 20] on worker 0,
+    //    not attempt [5, 10] on worker 1.
+    let overlap_timings = vec![
+        timing(TaskId::new(0), 0, 0, 20),
+        timing(TaskId::new(0), 1, 5, 5),
+    ];
+    let overlap_timeline =
+        DagTimeline::from_timings(&overlap_timings, Duration::from_millis(20)).expect("timeline");
+    let overlap_svg = render_timeline_svg(
+        &overlap_timeline,
+        &SvgOptions::new().with_compute_spans(vec![ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: None,
+            start: Duration::from_millis(12),
+            end: Duration::from_millis(15),
+        }]),
+    );
+    assert!(overlap_svg.contains("worker 0 borrowed by compute"));
+    assert!(!overlap_svg.contains("worker 1 borrowed by compute"));
+
+    // 2. Mixed job_id: Some/None in render_run_svg excludes untagged None spans.
+    let mut builder = DagBuilder::new();
+    builder.add("only", |_| Ok(output(1u32)));
+    let compiled = CompiledDag::compile(&builder.build().unwrap());
+    let runner = DagRunner::profiled(1).unwrap();
+    let report = runner
+        .run_compiled_with(
+            &compiled,
+            RunOptions {
+                collect_timings: true,
+                ..RunOptions::default()
+            },
+        )
+        .expect("run");
+    let mixed_svg = render_run_svg(
+        &report,
+        &compiled,
+        vec![
+            ComputeSpan {
+                job_id: Some(report.job_id()),
+                parent: Some(0),
+                lane: 0,
+                shard: 0,
+                worker: Some(0),
+                start: Duration::ZERO,
+                end: Duration::from_millis(1),
+            },
+            ComputeSpan {
+                job_id: None,
+                parent: Some(0),
+                lane: 0,
+                shard: 1,
+                worker: Some(0),
+                start: Duration::ZERO,
+                end: Duration::from_millis(2),
+            },
+        ],
+        None,
+    )
+    .expect("svg");
+    assert!(mixed_svg.contains("1 compute shards"));
+
+    // 3. Inverted ComputeSpan ignored by summarize_compute_trace.
+    let stats = summarize_compute_trace(&[ComputeSpan {
+        job_id: None,
+        parent: Some(0),
+        lane: 0,
+        shard: 0,
+        worker: Some(0),
+        start: Duration::from_millis(10),
+        end: Duration::from_millis(5),
+    }]);
+    assert!(stats.is_empty());
+
+    // 4. `push_segment` preserves active_workers change across yielded slices.
+    let yield_timings = vec![
+        timing(TaskId::new(0), 0, 0, 5),
+        timing(TaskId::new(0), 1, 5, 5),
+    ];
+    let yield_tl =
+        DagTimeline::from_timings(&yield_timings, Duration::from_millis(10)).expect("timeline");
+    assert_eq!(yield_tl.segments.len(), 2);
+    assert_eq!(yield_tl.active_workers_at(Duration::from_millis(2)), &[0]);
+    assert_eq!(yield_tl.active_workers_at(Duration::from_millis(7)), &[1]);
+}

@@ -292,6 +292,8 @@ impl DagModules {
 impl DagRegistry {
     /// Return the module prefix of `task` if its key contains a `'/'` separator
     /// (after stripping the registry's namespace prefix, if any).
+    ///
+    /// Non-module task names should not contain `'/'`.
     pub fn module_of(&self, task: TaskId) -> Option<&str> {
         let key = self.task_key(task)?;
         let ns = self.namespace().trim_end_matches('.');

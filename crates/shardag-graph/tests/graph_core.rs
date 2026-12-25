@@ -1007,3 +1007,45 @@ fn owned_req_supports_non_sync_and_dyn_external_job_is_single_use() {
         "ok"
     );
 }
+
+#[test]
+fn audit2_batch2_ranged_scope_forged_retain_and_shared_data_arc() {
+    // 1. Inverted RangedScope stays empty and never overlaps.
+    let inv = RangedScope::new("buf", 10, 5);
+    let normal = RangedScope::new("buf", 0, 20);
+    assert!(!inv.overlaps(&normal));
+    assert!(!normal.overlaps(&inv));
+
+    // 2. `retain_id_output` rejects forged producer handles.
+    let mut b = DagBuilder::new();
+    let a = b.add_id_task("a", &[], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 1u32))
+    });
+    let c = b.add_id_task("c", &[], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 2u32))
+    });
+    let forged = OutputHandle::new(c.default.id(), a.task);
+    b.retain_id_output(forged);
+    assert!(matches!(b.build(), Err(GraphError::MissingOutputId { .. })));
+
+    // 3. `register_data_with_deps` shares one Arc across runs without deep-cloning.
+    let mut reg = DagRegistry::new("shared_data");
+    let gate = reg.register("gate", |_| Ok(output(1u32))).unwrap();
+    let data = reg
+        .register_data_with_deps("items", &[gate], vec![10u32, 20, 30])
+        .unwrap();
+    let dag = reg.build().unwrap();
+    assert_eq!(dag.dependencies(data.task()), &[gate]);
+    let layout = Arc::new(OutputLayout::new(dag.len(), 0));
+    let liveness = Arc::new(OutputLiveness::new(vec![false; dag.len()], vec![]));
+    let (root, _) = make_ctx(dag.len(), layout, liveness, None, vec![vec![]; dag.len()]);
+    let ctx = root.for_task(data.task());
+    let o1 = dag.task(data.task()).run(&ctx).unwrap();
+    let o2 = dag.task(data.task()).run(&ctx).unwrap();
+    assert!(Arc::ptr_eq(
+        o1.get(DEFAULT_OUTPUT).unwrap(),
+        o2.get(DEFAULT_OUTPUT).unwrap()
+    ));
+}

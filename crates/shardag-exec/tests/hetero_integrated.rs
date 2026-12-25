@@ -1346,3 +1346,94 @@ fn threaded_external_backend_skips_expired_queued_requests() {
     );
     shardag_exec::ExternalBackend::shutdown(&backend);
 }
+
+#[test]
+fn audit2_batch2_direct_call_consumed_and_pipelined_partial_poll_wakes() {
+    use shardag_exec::{PipelinedBackend, PipelinedRequest, ThreadedPipelinedBackend};
+
+    // 1. `wait` / `wait_timeout` after `try_recv` returns `external_result_consumed`.
+    let backend = ThreadedExternalBackend::for_closures(1, 4).expect("closures");
+    let handle = backend
+        .submit_fn(DeviceClass::Gpu, || Ok(42u32))
+        .expect("submit_fn");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(res) = handle.try_recv() {
+            assert_eq!(res.unwrap(), 42u32);
+            break;
+        }
+        assert!(Instant::now() < deadline, "direct call timed out");
+        thread::yield_now();
+    }
+    assert_eq!(
+        handle.wait().unwrap_err().code(),
+        Some("external_result_consumed")
+    );
+    let handle2 = backend
+        .submit_fn(DeviceClass::Gpu, || Ok(43u32))
+        .expect("submit_fn 2");
+    loop {
+        if let Some(res) = handle2.try_recv() {
+            assert_eq!(res.unwrap(), 43u32);
+            break;
+        }
+        assert!(Instant::now() < deadline, "direct call 2 timed out");
+        thread::yield_now();
+    }
+    assert_eq!(
+        handle2
+            .wait_timeout(Duration::from_millis(50))
+            .unwrap_err()
+            .code(),
+        Some("external_result_consumed")
+    );
+    shardag_exec::ExternalBackend::shutdown(&backend);
+
+    // 2. `ThreadedPipelinedBackend::poll(1)` keeps waking workers across
+    //    consecutive non-full polls when completions were buffered.
+    let pipe =
+        ThreadedPipelinedBackend::new(1, 4, 2, |req: PipelinedRequest<u32>| Ok(req.payload * 10))
+            .expect("pipe");
+    assert!(
+        pipe.submit(PipelinedRequest {
+            id: 1,
+            class: DeviceClass::Gpu,
+            payload: 1
+        })
+        .is_ok()
+    );
+    assert!(
+        pipe.submit(PipelinedRequest {
+            id: 2,
+            class: DeviceClass::Gpu,
+            payload: 2
+        })
+        .is_ok()
+    );
+    assert!(
+        pipe.submit(PipelinedRequest {
+            id: 3,
+            class: DeviceClass::Gpu,
+            payload: 3
+        })
+        .is_ok()
+    );
+    let mut got = Vec::new();
+    let p_deadline = Instant::now() + Duration::from_secs(2);
+    while got.len() < 3 {
+        let batch = pipe.poll(1);
+        for item in batch {
+            got.push((item.id, item.result.unwrap()));
+        }
+        if got.len() < 3 {
+            assert!(
+                Instant::now() < p_deadline,
+                "pipelined poll stalled: {got:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    got.sort_unstable();
+    assert_eq!(got, vec![(1, 10), (2, 20), (3, 30)]);
+    pipe.shutdown();
+}

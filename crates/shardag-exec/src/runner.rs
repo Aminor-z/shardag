@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use shardag_graph::{
     Dag, DeviceClass, EventStore, OutputSlot, OutputStore, PruneReason, ResourceId, TaskContext,
     TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputs, TaskResult,
-    validate_task_outputs,
+    validate_and_record_outputs_ref,
 };
 use shardag_plan::{CompiledDag, CompiledPlan};
 
@@ -193,6 +193,8 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
+    /// Create options carrying `env` with `collect_timings` enabled by default
+    /// (unlike `RunOptions::default()`, which disables timings).
     pub fn with_env(env: Arc<dyn Any + Send + Sync>) -> Self {
         RunOptions {
             collect_timings: true,
@@ -297,6 +299,8 @@ pub struct DagRunner {
     workers: usize,
     mode: DagRunnerMode,
     admission_config: AdmissionConfig,
+    admission_resource_index: HashMap<String, usize>,
+    admission_capacities: Vec<u64>,
     shared: Arc<PoolShared>,
     handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
     compute_attachment: Mutex<Option<ComputeAttachment>>,
@@ -439,7 +443,6 @@ struct AdmissionState {
     max_concurrent_jobs: usize,
     max_pending_jobs: usize,
     resource_names: Vec<String>,
-    resource_index: HashMap<String, usize>,
     capacities: Vec<u64>,
     used: Vec<u64>,
     active_jobs: usize,
@@ -452,11 +455,9 @@ struct AdmissionState {
 impl AdmissionState {
     fn from_config(config: &AdmissionConfig) -> Self {
         let mut resource_names = Vec::with_capacity(config.resources.len());
-        let mut resource_index = HashMap::with_capacity(config.resources.len());
         let mut capacities = Vec::with_capacity(config.resources.len());
-        for (idx, (name, &cap)) in config.resources.iter().enumerate() {
+        for (name, &cap) in &config.resources {
             resource_names.push(name.clone());
-            resource_index.insert(name.clone(), idx);
             capacities.push(cap);
         }
         let used = vec![0u64; capacities.len()];
@@ -464,7 +465,6 @@ impl AdmissionState {
             max_concurrent_jobs: config.max_concurrent_jobs,
             max_pending_jobs: config.max_pending_jobs,
             resource_names,
-            resource_index,
             capacities,
             used,
             active_jobs: 0,
@@ -472,35 +472,6 @@ impl AdmissionState {
             pending: VecDeque::new(),
             granted: HashMap::new(),
         }
-    }
-
-    fn validate_and_build_claim(
-        &self,
-        demand: &BTreeMap<String, u64>,
-    ) -> Result<Vec<u64>, RunError> {
-        if demand.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut claim = vec![0u64; self.capacities.len()];
-        for (name, &requested) in demand {
-            let Some(&idx) = self.resource_index.get(name) else {
-                return Err(RunError::ResourceQuotaExceeded {
-                    resource: name.clone(),
-                    requested,
-                    capacity: 0,
-                });
-            };
-            let capacity = self.capacities[idx];
-            if requested > capacity {
-                return Err(RunError::ResourceQuotaExceeded {
-                    resource: name.clone(),
-                    requested,
-                    capacity,
-                });
-            }
-            claim[idx] = requested;
-        }
-        Ok(claim)
     }
 
     #[inline]
@@ -679,7 +650,6 @@ impl PoolIndex {
         };
         let mut granted_any = false;
         let mut pos = 0;
-        let mut fifo_blocked = false;
         while pos < self.admission.pending.len() {
             if self.admission.active_jobs >= self.admission.max_concurrent_jobs {
                 break;
@@ -693,7 +663,7 @@ impl PoolIndex {
                     .iter()
                     .enumerate()
                     .any(|(r, &req)| req > 0 && contested[r]);
-            if !fifo_blocked && fits_now && !conflicts_contested {
+            if fits_now && !conflicts_contested {
                 let waiter = self
                     .admission
                     .pending
@@ -711,13 +681,7 @@ impl PoolIndex {
                 .admission
                 .step_contested(&self.admission.pending[pos].claim, contested)
             {
-                // An earlier waiter already fits and is not contested; it must
-                // wait for a free job slot ahead of everyone behind it.
-                fifo_blocked = true;
-                if fits_now {
-                    // Nothing behind it can legally bypass an unblocked waiter.
-                    break;
-                }
+                break;
             }
             pos += 1;
         }
@@ -729,7 +693,9 @@ impl PoolIndex {
             Some(key) => pack_score(key.tier.0, key.prio.0),
             None => 0,
         };
-        top_score.store(score, Ordering::Release);
+        if top_score.load(Ordering::Relaxed) != score {
+            top_score.store(score, Ordering::Release);
+        }
     }
 
     fn is_live_deadline(&self, dl: Instant, slot_idx: usize, job_id: u64) -> bool {
@@ -762,7 +728,9 @@ impl PoolIndex {
         let ns = dl
             .map(|ts| instant_to_epoch_ns(epoch, ts))
             .unwrap_or(NO_DEADLINE_NS);
-        earliest_ns.store(ns, Ordering::Release);
+        if earliest_ns.load(Ordering::Relaxed) != ns {
+            earliest_ns.store(ns, Ordering::Release);
+        }
         dl
     }
 
@@ -770,6 +738,7 @@ impl PoolIndex {
         let Some(entry) = self.slots[slot_idx].take() else {
             return (false, false, false);
         };
+        let mut removed_dl = false;
         let (job_id, claim) = match entry {
             SlotEntry::Reserved { job_id, claim, .. } => (job_id, claim),
             SlotEntry::Active(slot) => {
@@ -779,6 +748,7 @@ impl PoolIndex {
                 }
                 if let Some(dl) = slot.published_dl {
                     self.deadlines.remove(&(dl, slot_idx, slot.job_id));
+                    removed_dl = true;
                 }
                 (slot.job_id, slot.claim)
             }
@@ -795,7 +765,9 @@ impl PoolIndex {
         self.free_slots.push(slot_idx);
         let granted = self.admit_next_waiters();
         let wake_leases = self.total_leases == 0 || self.admission.active_jobs == 0;
-        let _ = self.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
+        if removed_dl {
+            let _ = self.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
+        }
         (granted, wake_leases, true)
     }
 
@@ -833,6 +805,9 @@ struct PoolShared {
     pool_waiters: Padded<AtomicUsize>,
     /// Fast flag avoiding `compute.read()` when no compute executor is attached.
     has_compute: Padded<AtomicBool>,
+    /// Monotonic generation bumped after `compute`, `wake_hook`, and `preempt`
+    /// are all installed so workers cache `Option<Arc<ComputeExecutor>>`.
+    compute_gen: Padded<AtomicU64>,
     /// Mirror of `index.drain_count > 0` for fast checks inside `work_job`.
     draining: Padded<AtomicBool>,
     /// Unified CPU plane: optional lane-only [`ComputeExecutor`] whose shards
@@ -975,7 +950,6 @@ impl Job {
             _ => Arc::clone(plan.priorities_arc()),
         };
 
-        let scratch_reused = scratch.is_some();
         let (
             mut indegree,
             mut ready,
@@ -1050,12 +1024,7 @@ impl Job {
         state.clear();
         state.resize(n, TaskState::Pending);
 
-        if !scratch_reused {
-            for slot in &mut continuations {
-                *slot = None;
-            }
-            continuations.resize_with(n, || None);
-        } else if continuations.len() < n {
+        if continuations.len() < n {
             continuations.resize_with(n, || None);
         }
 
@@ -1241,7 +1210,8 @@ impl Runtime {
             list.clear();
         }
         let mut continuations = std::mem::take(&mut self.continuations);
-        for slot in &mut continuations {
+        let clear_len = self.state.len().min(continuations.len());
+        for slot in &mut continuations[..clear_len] {
             *slot = None;
         }
         let mut in_flight_external = std::mem::take(&mut self.in_flight_external);
@@ -1405,6 +1375,7 @@ impl DagRunner {
             earliest_deadline_ns: Padded(AtomicU64::new(NO_DEADLINE_NS)),
             pool_waiters: Padded(AtomicUsize::new(0)),
             has_compute: Padded(AtomicBool::new(false)),
+            compute_gen: Padded(AtomicU64::new(0)),
             draining: Padded(AtomicBool::new(false)),
             compute: RwLock::new(None),
             external_router: RwLock::new(None),
@@ -1451,10 +1422,18 @@ impl DagRunner {
                 }
             }
         }
+        let mut admission_resource_index = HashMap::with_capacity(admission.resources.len());
+        let mut admission_capacities = Vec::with_capacity(admission.resources.len());
+        for (idx, (name, &cap)) in admission.resources.iter().enumerate() {
+            admission_resource_index.insert(name.clone(), idx);
+            admission_capacities.push(cap);
+        }
         Ok(DagRunner {
             workers,
             mode,
             admission_config: admission,
+            admission_resource_index,
+            admission_capacities,
             shared,
             handles: Mutex::new(handles),
             compute_attachment: Mutex::new(None),
@@ -1542,6 +1521,9 @@ impl DagRunner {
             wake_hook_id,
             preempt_id,
         });
+        // Bump after hooks and preempt target are registered so workers reload
+        // only once the executor attachment is fully published.
+        self.shared.compute_gen.0.fetch_add(1, Ordering::Release);
     }
 
     /// Attach an [`ExternalRouter`] handling heterogeneous external DAG nodes.
@@ -1847,9 +1829,6 @@ impl DagRunner {
             }
             let live = self.live_workers();
             if live == 0 {
-                if *done {
-                    break;
-                }
                 drop(done);
                 self.retire_and_cancel_job(&job);
                 slot_guard.active = false;
@@ -1919,11 +1898,17 @@ impl DagRunner {
         if require_workers && self.live_workers() == 0 {
             return Err(RunError::WorkerDied { live: 0 });
         }
+        // Validate and allocate claim outside `shared.index` lock.
+        let claim = build_admission_claim(
+            &self.admission_resource_index,
+            &self.admission_capacities,
+            demand,
+        )?;
         let mut index = lock(&self.shared.index);
         if index.shutdown {
+            // Note: pool shutdown reuses `RunError::Poisoned` to keep the enum stable.
             return Err(RunError::Poisoned);
         }
-        let claim = index.admission.validate_and_build_claim(demand)?;
         if index
             .admission
             .can_admit_claim(&claim, index.is_draining(), index.shutdown)
@@ -2123,9 +2108,11 @@ impl DagRunner {
             }
             if let Some(dl) = removed_dl {
                 index.deadlines.remove(&(dl, slot_idx, job_id));
+                let _ = index.sync_earliest_deadline(
+                    self.shared.pool_epoch,
+                    &self.shared.earliest_deadline_ns,
+                );
             }
-            let _ = index
-                .sync_earliest_deadline(self.shared.pool_epoch, &self.shared.earliest_deadline_ns);
             if free_now {
                 let (g, l, _) = index.free_slot(slot_idx, &self.shared);
                 (g, l)
@@ -2278,6 +2265,7 @@ impl DagRunner {
         {
             let mut index = lock(&self.shared.index);
             if index.shutdown {
+                // Note: pool shutdown reuses `RunError::Poisoned` to keep the enum stable.
                 return Err(RunError::Poisoned);
             }
             index.drain_count = index.drain_count.saturating_add(1);
@@ -3204,6 +3192,8 @@ fn annotate_timings(plan: &CompiledPlan, timings: &mut [TaskTiming]) {
     let n = plan.tasks().len();
     let mut start: Vec<Option<Duration>> = vec![None; n];
     let mut ends = vec![Duration::ZERO; n];
+    let mut counts = vec![0usize; n];
+    let mut any_multi = false;
     for timing in timings.iter() {
         let idx = timing.id.index();
         if let Some(slot) = start.get_mut(idx) {
@@ -3212,11 +3202,17 @@ fn annotate_timings(plan: &CompiledPlan, timings: &mut [TaskTiming]) {
         if let Some(slot) = ends.get_mut(idx) {
             *slot = (*slot).max(timing.started_at.saturating_add(timing.duration));
         }
+        if let Some(c) = counts.get_mut(idx) {
+            *c += 1;
+            if *c > 1 {
+                any_multi = true;
+            }
+        }
     }
-    for timing in timings.iter_mut() {
+    let dep_wait = |id: TaskId, started_at: Duration| {
         let dep_end = plan
             .deps()
-            .get(timing.id.index())
+            .get(id.index())
             .into_iter()
             .flatten()
             .filter_map(|&dep| {
@@ -3227,7 +3223,35 @@ fn annotate_timings(plan: &CompiledPlan, timings: &mut [TaskTiming]) {
             })
             .max()
             .unwrap_or(Duration::ZERO);
-        timing.wait = timing.started_at.saturating_sub(dep_end);
+        started_at.saturating_sub(dep_end)
+    };
+    if !any_multi {
+        for timing in timings.iter_mut() {
+            timing.wait = dep_wait(timing.id, timing.started_at);
+        }
+        return;
+    }
+    let mut by_task: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ti, timing) in timings.iter_mut().enumerate() {
+        let idx = timing.id.index();
+        if counts.get(idx).copied().unwrap_or(0) > 1 {
+            by_task.entry(idx).or_default().push(ti);
+        } else {
+            timing.wait = dep_wait(timing.id, timing.started_at);
+        }
+    }
+    for indices in by_task.values_mut() {
+        indices.sort_unstable_by_key(|&ti| (timings[ti].started_at, ti));
+        let mut prev_end: Option<Duration> = None;
+        for &ti in indices.iter() {
+            let timing = &mut timings[ti];
+            timing.wait = match prev_end {
+                None => dep_wait(timing.id, timing.started_at),
+                Some(end) => timing.started_at.saturating_sub(end),
+            };
+            let this_end = timing.started_at.saturating_add(timing.duration);
+            prev_end = Some(prev_end.map_or(this_end, |prev| prev.max(this_end)));
+        }
     }
 }
 
@@ -3459,6 +3483,10 @@ fn poll_expired_deadlines<const PROFILED: bool>(shared: &Arc<PoolShared>) {
     if shared.draining.load(Ordering::Acquire) {
         return;
     }
+    poll_expired_deadlines_unchecked::<PROFILED>(shared);
+}
+
+fn poll_expired_deadlines_unchecked<const PROFILED: bool>(shared: &Arc<PoolShared>) {
     let earliest_ns = shared.earliest_deadline_ns.load(Ordering::Acquire);
     if earliest_ns == NO_DEADLINE_NS {
         return;
@@ -3547,47 +3575,55 @@ fn poll_expired_deadlines<const PROFILED: bool>(shared: &Arc<PoolShared>) {
 
 fn pool_worker<const PROFILED: bool>(worker: usize, shared: &Arc<PoolShared>) {
     let _live = LiveWorker(shared);
+    let mut cached_compute_gen = 0u64;
+    let mut cached_compute: Option<Arc<ComputeExecutor>> = None;
+    let mut busy_spins = 0u32;
     loop {
         if shared.pool_cancel.load(Ordering::Acquire) {
             return;
         }
-        poll_expired_deadlines::<PROFILED>(shared);
+        if busy_spins == 0 || (busy_spins & 63) == 0 {
+            poll_expired_deadlines::<PROFILED>(shared);
+        }
 
-        let compute = if shared.has_compute.load(Ordering::Acquire) {
+        let compute_gen = shared.compute_gen.0.load(Ordering::Acquire);
+        if compute_gen != cached_compute_gen {
+            cached_compute = read_compute(shared);
+            cached_compute_gen = compute_gen;
+        }
+        if let Some(compute) = cached_compute.as_deref() {
             let compute_started = pool_trace_now::<PROFILED>(shared);
-            let compute = read_compute(shared);
-            if let Some(compute) = compute.as_ref() {
-                let status = compute.try_help_one_status(worker);
-                let helped = status == HelpOutcome::Helped;
-                if PROFILED && compute_started.is_some() {
-                    let ended = Instant::now();
-                    push_pool_span::<PROFILED>(
-                        shared,
-                        worker,
-                        compute_started,
-                        ended,
-                        if helped {
-                            WorkerPhase::Compute
-                        } else {
-                            WorkerPhase::ComputeProbe
-                        },
-                    );
-                }
-                if helped {
-                    continue;
-                }
-                if status == HelpOutcome::Busy {
-                    if shared.pool_cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::hint::spin_loop();
-                    continue;
-                }
+            let status = compute.try_help_one_status(worker);
+            let helped = status == HelpOutcome::Helped;
+            if PROFILED && compute_started.is_some() {
+                let ended = Instant::now();
+                push_pool_span::<PROFILED>(
+                    shared,
+                    worker,
+                    compute_started,
+                    ended,
+                    if helped {
+                        WorkerPhase::Compute
+                    } else {
+                        WorkerPhase::ComputeProbe
+                    },
+                );
             }
-            compute
-        } else {
-            None
-        };
+            if helped {
+                busy_spins = 0;
+                continue;
+            }
+            if status == HelpOutcome::Busy {
+                if shared.pool_cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                busy_spins = busy_spins.wrapping_add(1);
+                std::hint::spin_loop();
+                continue;
+            }
+        }
+        busy_spins = 0;
+        let compute = cached_compute.as_ref();
 
         let leased = {
             let pre_lease_ts = if PROFILED { Some(Instant::now()) } else { None };
@@ -3851,6 +3887,7 @@ impl Drop for LiveWorker<'_> {
             .fetch_sub(1, Ordering::Release)
             .saturating_sub(1);
         if remaining == 0 {
+            let _index = lock(&self.0.index);
             self.0.admission_cv.notify_all();
         }
     }
@@ -4110,18 +4147,19 @@ fn sync_job_in_pool(
     }
 
     let mut index = lock(&shared.index);
-    let (slot_tier, mut slot_ready_seq, old_key, old_dl, inactive) =
+    let (slot_tier, mut slot_ready_seq, old_key, old_dl, inactive, was_sealed) =
         match index.slots.get_mut(job.slot).and_then(Option::as_mut) {
             Some(SlotEntry::Active(slot)) if slot.job_id == job.job_id => {
+                let was_sealed = slot.sealed;
                 if finishing {
                     let old_key = slot.ready_key.take();
                     let old_dl = slot.published_dl.take();
                     slot.sealed = true;
-                    (slot.tier, slot.ready_seq, old_key, old_dl, 1u8)
+                    (slot.tier, slot.ready_seq, old_key, old_dl, 1u8, was_sealed)
                 } else if slot.sealed || slot.retiring {
                     let old_key = slot.ready_key.take();
                     let old_dl = slot.published_dl.take();
-                    (slot.tier, slot.ready_seq, old_key, old_dl, 2u8)
+                    (slot.tier, slot.ready_seq, old_key, old_dl, 2u8, was_sealed)
                 } else {
                     (
                         slot.tier,
@@ -4129,6 +4167,7 @@ fn sync_job_in_pool(
                         slot.ready_key,
                         slot.published_dl,
                         0u8,
+                        was_sealed,
                     )
                 }
             }
@@ -4142,15 +4181,15 @@ fn sync_job_in_pool(
     if inactive != 0 {
         if let Some(key) = old_key {
             index.ready_jobs.remove(&key);
+            index.sync_top_score(&shared.top_score);
         }
         if let Some(dl) = old_dl {
             index.deadlines.remove(&(dl, job.slot, job.job_id));
+            let _ = index.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
         }
         rt.published_top = None;
         rt.published_dl = None;
-        index.sync_top_score(&shared.top_score);
-        let _ = index.sync_earliest_deadline(shared.pool_epoch, &shared.earliest_deadline_ns);
-        return (0, inactive == 1);
+        return (0, inactive == 1 && !was_sealed);
     }
 
     if top_changed {
@@ -4357,10 +4396,10 @@ fn complete_external_request<const PROFILED: bool>(
     slot_idx: usize,
     job_id: u64,
     result: ExternalResult,
-) {
+) -> bool {
     let Some(leased) = acquire_job_lease(shared, slot_idx, job_id, false) else {
         drop(result.outcome);
-        return;
+        return false;
     };
     let job = &leased.job;
     let woken_at = (PROFILED && job.options.collect_timings).then(Instant::now);
@@ -4383,7 +4422,7 @@ fn complete_external_request<const PROFILED: bool>(
                 let Some(entry) = take_external(&mut rt, request_id, generation) else {
                     drop(rt);
                     drop(outputs);
-                    return;
+                    return false;
                 };
                 let vguard = VirtualRunningGuard::new(job, shared, &mut rt);
                 (entry, vguard)
@@ -4396,7 +4435,7 @@ fn complete_external_request<const PROFILED: bool>(
             let actions = {
                 let mut rt = lock(&job.state);
                 let Some(entry) = take_external(&mut rt, request_id, generation) else {
-                    return;
+                    return false;
                 };
                 let id = entry.task;
                 push_external_span::<PROFILED>(
@@ -4433,6 +4472,7 @@ fn complete_external_request<const PROFILED: bool>(
                 );
                 finalize_job_locked(job, shared, true, &mut rt, unblocked, 0)
             };
+            let finish = actions.finish;
             execute_finalize_actions(
                 job,
                 shared,
@@ -4441,7 +4481,7 @@ fn complete_external_request<const PROFILED: bool>(
                 &release_named,
                 &mut garbage,
             );
-            return;
+            return finish;
         }
     };
 
@@ -4503,6 +4543,7 @@ fn complete_external_request<const PROFILED: bool>(
         finalize_job_locked(job, shared, true, &mut rt, ready_pushes, 0)
     };
 
+    let finish = actions.finish;
     execute_finalize_actions(
         job,
         shared,
@@ -4511,6 +4552,7 @@ fn complete_external_request<const PROFILED: bool>(
         &release_named,
         &mut garbage,
     );
+    finish
 }
 
 #[cold]
@@ -4867,7 +4909,7 @@ fn submit_external_task<const PROFILED: bool>(
                     rt.cancelled_while_submitting.swap_remove(pos);
                 }
             }
-            complete_external_request::<PROFILED>(
+            let completed_finish = complete_external_request::<PROFILED>(
                 shared,
                 slot_idx,
                 job_id,
@@ -4883,7 +4925,7 @@ fn submit_external_task<const PROFILED: bool>(
                     },
                 },
             );
-            finish_early
+            completed_finish || finish_early
         }
     }
 }
@@ -4909,7 +4951,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         if shared.pool_cancel.load(Ordering::Acquire) || shared.draining.load(Ordering::Acquire) {
             return false;
         }
-        poll_expired_deadlines::<PROFILED>(shared);
+        poll_expired_deadlines_unchecked::<PROFILED>(shared);
         if let Some(compute) = job.compute.as_deref()
             && compute.has_active_dispatch()
             && !job.cancel.load(Ordering::Acquire)
@@ -5067,8 +5109,10 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                 let write_res = produced.map(|values| {
                                     validate_and_write_outputs(&job.plan, &job.outputs, id, values)
                                 });
+                                let stale_cont;
                                 let actions = {
                                     let mut rt = lock(&job.state);
+                                    stale_cont = rt.continuations[id.index()].take();
                                     let unblocked = release_resources(&job.plan, &mut rt, id);
                                     collect_consumed_releases(
                                         &job.plan,
@@ -5131,6 +5175,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     )
                                 };
                                 let finish = actions.finish;
+                                drop(stale_cont);
                                 execute_finalize_actions(
                                     job,
                                     shared,
@@ -5146,8 +5191,10 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                 continue 'work;
                             }
                             Err(_) => {
+                                let stale_cont;
                                 let actions = {
                                     let mut rt = lock(&job.state);
+                                    stale_cont = rt.continuations[id.index()].take();
                                     let unblocked = release_resources(&job.plan, &mut rt, id);
                                     collect_consumed_releases(
                                         &job.plan,
@@ -5178,6 +5225,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                                     )
                                 };
                                 let finish = actions.finish;
+                                drop(stale_cont);
                                 execute_finalize_actions(
                                     job,
                                     shared,
@@ -5275,6 +5323,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
         } else {
             None
         };
+        let mut dropped_continuation: Option<TaskContinuation> = None;
         let mut rt = lock(&job.state);
         flusher.record::<PROFILED>(WorkerPhase::LockWait, lock_started);
         push_task_timing::<PROFILED>(&mut rt, worker, id, timing);
@@ -5322,6 +5371,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             DoneOutcome::Yield(continuation) => {
                 let unblocked = release_resources(&job.plan, &mut rt, id);
                 if rt.aborted {
+                    dropped_continuation = Some(continuation);
                     collect_consumed_releases(
                         &job.plan,
                         &mut rt,
@@ -5399,6 +5449,7 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             self_claims_for(job.compute.as_deref()),
         );
         drop(rt);
+        drop(dropped_continuation);
 
         let finish = actions.finish;
         execute_finalize_actions(
@@ -5598,106 +5649,57 @@ fn try_skip_serial(
     }
 }
 
+fn build_admission_claim(
+    resource_index: &HashMap<String, usize>,
+    capacities: &[u64],
+    demand: &BTreeMap<String, u64>,
+) -> Result<Vec<u64>, RunError> {
+    if demand.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut claim: Option<Vec<u64>> = None;
+    for (name, &requested) in demand {
+        let Some(&idx) = resource_index.get(name) else {
+            return Err(RunError::ResourceQuotaExceeded {
+                resource: name.clone(),
+                requested,
+                capacity: 0,
+            });
+        };
+        let capacity = capacities[idx];
+        if requested > capacity {
+            return Err(RunError::ResourceQuotaExceeded {
+                resource: name.clone(),
+                requested,
+                capacity,
+            });
+        }
+        if requested > 0 {
+            claim.get_or_insert_with(|| vec![0u64; capacities.len()])[idx] = requested;
+        }
+    }
+    Ok(claim.unwrap_or_default())
+}
+
 fn validate_and_write_outputs(
     plan: &CompiledPlan,
     outputs: &RwLock<OutputStore>,
     id: TaskId,
     values: TaskOutputs,
 ) -> Result<usize, TaskError> {
-    validate_task_outputs(
+    validate_and_record_outputs_ref(
         plan.layout(),
+        outputs,
         id,
+        !plan.has_dependents()[id.index()],
         &plan.declared_outputs()[id.index()],
         &plan.id_output_ids()[id.index()],
-        &values,
-    )?;
-    if values.is_empty() {
-        return Ok(0);
-    }
-    let leaf = !plan.has_dependents()[id.index()];
-    let default_counts = plan.default_consumer_counts();
-    let default_retained = plan.default_retained();
-    let named_counts = plan.named_consumer_counts();
-    let named_retained = plan.named_retained();
-    let layout = plan.layout();
-
-    let (default, named, by_id) = values.into_parts();
-    let mut released = 0usize;
-    let mut store_default: Option<TaskOutput> = None;
-    let mut store_slots: Vec<(OutputSlot, TaskOutput)> = Vec::new();
-
-    if let Some(value) = default {
-        if default_counts[id.index()] > 0 || leaf || default_retained[id.index()] {
-            store_default = Some(value);
-        } else {
-            released += 1;
-            drop(value);
-        }
-    }
-    for (output_id, value) in by_id {
-        match layout.slot_for_id(output_id) {
-            Some(slot) => {
-                let (needed, retained) = match slot {
-                    OutputSlot::Default(t) => {
-                        (default_counts[t.index()], default_retained[t.index()])
-                    }
-                    OutputSlot::Named(s) => (named_counts[s], named_retained[s]),
-                };
-                if needed > 0 || leaf || retained {
-                    store_slots.push((slot, value));
-                } else {
-                    released += 1;
-                    drop(value);
-                }
-            }
-            None => {
-                released += 1;
-                drop(value);
-            }
-        }
-    }
-    if let Some(named) = named {
-        for (name, value) in named {
-            let Some(slot) = layout.slot(id, &name) else {
-                released += 1;
-                drop(value);
-                continue;
-            };
-            let (needed, retained) = match slot {
-                OutputSlot::Default(t) => (default_counts[t.index()], default_retained[t.index()]),
-                OutputSlot::Named(s) => (named_counts[s], named_retained[s]),
-            };
-            if needed > 0 || leaf || retained {
-                store_slots.push((slot, value));
-            } else {
-                released += 1;
-                drop(value);
-            }
-        }
-    }
-
-    if store_default.is_some() || !store_slots.is_empty() {
-        let mut replaced: Vec<TaskOutput> = Vec::new();
-        {
-            let mut store = outputs.write().unwrap_or_else(recover_poisoned);
-            if let Some(value) = store_default
-                && let Some(prev) = store.defaults[id.index()].replace(value)
-            {
-                replaced.push(prev);
-            }
-            for (slot, value) in store_slots {
-                let prev = match slot {
-                    OutputSlot::Default(t) => store.defaults[t.index()].replace(value),
-                    OutputSlot::Named(s) => store.named[s].replace(value),
-                };
-                if let Some(prev) = prev {
-                    replaced.push(prev);
-                }
-            }
-        }
-        drop(replaced);
-    }
-    Ok(released)
+        plan.default_consumer_counts(),
+        plan.default_retained(),
+        plan.named_consumer_counts(),
+        plan.named_retained(),
+        values,
+    )
 }
 
 #[inline]

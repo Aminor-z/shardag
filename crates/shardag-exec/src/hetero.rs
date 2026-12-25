@@ -312,7 +312,9 @@ type DirectCancelFn = Box<dyn FnOnce() + Send>;
 
 struct ThreadedExternalState {
     next_seq: u64,
-    queue: VecDeque<(u64, Option<(ExternalSubmission, CompletionSink)>)>,
+    queue: VecDeque<u64>,
+    /// Live queued payloads indexed by `seq` so cancellation is O(1).
+    queued_entries: HashMap<u64, (ExternalSubmission, CompletionSink)>,
     /// Keyed by monotonic internal `seq` so colliding caller `request_id`s
     /// never overwrite active entries or leak `queued_count`.
     statuses: HashMap<u64, ReqStatus>,
@@ -349,6 +351,7 @@ impl ThreadedExternalBackend {
             Mutex::new(ThreadedExternalState {
                 next_seq: 1,
                 queue: VecDeque::with_capacity(queue_capacity.min(1024)),
+                queued_entries: HashMap::new(),
                 statuses: HashMap::new(),
                 live_ids: HashMap::new(),
                 direct_cancels: HashMap::new(),
@@ -534,7 +537,7 @@ impl ThreadedExternalBackend {
     {
         let request_id = next_external_request_id();
         let slot = Arc::new(DirectCallSlot {
-            result: Mutex::new(None),
+            result: Mutex::new(CallSlotState::Pending),
             cv: Condvar::new(),
         });
         let slot_job = Arc::clone(&slot);
@@ -613,7 +616,8 @@ impl ThreadedExternalBackend {
                 guard.direct_cancels.insert(seq, cancel_fn);
             }
             guard.queued_count += 1;
-            guard.queue.push_back((seq, Some((req, sink))));
+            guard.queued_entries.insert(seq, (req, sink));
+            guard.queue.push_back(seq);
         }
         drop(stale_tombstones);
         self.state.1.notify_one();
@@ -621,8 +625,14 @@ impl ThreadedExternalBackend {
     }
 }
 
+enum CallSlotState<R> {
+    Pending,
+    Ready(Result<R, TaskError>),
+    Taken,
+}
+
 struct DirectCallSlot<R> {
-    result: Mutex<Option<Result<R, TaskError>>>,
+    result: Mutex<CallSlotState<R>>,
     cv: Condvar,
 }
 
@@ -630,8 +640,8 @@ impl<R> DirectCallSlot<R> {
     fn complete(&self, res: Result<R, TaskError>) {
         let notify = {
             let mut guard = lock(&self.result);
-            if guard.is_none() {
-                *guard = Some(res);
+            if matches!(*guard, CallSlotState::Pending) {
+                *guard = CallSlotState::Ready(res);
                 true
             } else {
                 false
@@ -659,15 +669,34 @@ impl<R> ExternalCallHandle<R> {
 
     /// Poll for completion without blocking.
     pub fn try_recv(&self) -> Option<Result<R, TaskError>> {
-        lock(&self.slot.result).take()
+        let mut guard = lock(&self.slot.result);
+        match std::mem::replace(&mut *guard, CallSlotState::Pending) {
+            CallSlotState::Ready(res) => {
+                *guard = CallSlotState::Taken;
+                Some(res)
+            }
+            other => {
+                *guard = other;
+                None
+            }
+        }
     }
 
     /// Block until the request completes, is cancelled, or the backend shuts down.
     pub fn wait(self) -> Result<R, TaskError> {
         let mut guard = lock(&self.slot.result);
         loop {
-            if let Some(res) = guard.take() {
-                return res;
+            match std::mem::replace(&mut *guard, CallSlotState::Pending) {
+                CallSlotState::Ready(res) => {
+                    *guard = CallSlotState::Taken;
+                    return res;
+                }
+                CallSlotState::Taken => {
+                    *guard = CallSlotState::Taken;
+                    return Err(TaskError::new("external call result already consumed")
+                        .with_code("external_result_consumed"));
+                }
+                CallSlotState::Pending => {}
             }
             guard = self.slot.cv.wait(guard).unwrap_or_else(recover_poisoned);
         }
@@ -678,8 +707,17 @@ impl<R> ExternalCallHandle<R> {
         let deadline = Instant::now().checked_add(timeout);
         let mut guard = lock(&self.slot.result);
         loop {
-            if let Some(res) = guard.take() {
-                return res;
+            match std::mem::replace(&mut *guard, CallSlotState::Pending) {
+                CallSlotState::Ready(res) => {
+                    *guard = CallSlotState::Taken;
+                    return res;
+                }
+                CallSlotState::Taken => {
+                    *guard = CallSlotState::Taken;
+                    return Err(TaskError::new("external call result already consumed")
+                        .with_code("external_result_consumed"));
+                }
+                CallSlotState::Pending => {}
             }
             if let Some(deadline) = deadline {
                 let now = Instant::now();
@@ -722,9 +760,7 @@ fn cancel_threaded_request(state: &(Mutex<ThreadedExternalState>, Condvar), requ
                 ReqStatus::Queued => {
                     *status = ReqStatus::Cancelled;
                     guard.queued_count -= 1;
-                    if let Some((_, slot)) = guard.queue.iter_mut().find(|(s, _)| *s == seq) {
-                        dropped_entry = slot.take();
-                    }
+                    dropped_entry = guard.queued_entries.remove(&seq);
                 }
                 ReqStatus::Active => {
                     *status = ReqStatus::Cancelled;
@@ -750,7 +786,8 @@ where
             let picked = {
                 let mut guard = lock(&state.0);
                 loop {
-                    if let Some((seq, entry)) = guard.queue.pop_front() {
+                    if let Some(seq) = guard.queue.pop_front() {
+                        let entry = guard.queued_entries.remove(&seq);
                         match guard.statuses.get(&seq).copied() {
                             Some(ReqStatus::Queued) => {
                                 if let Some((req, sink)) = entry {
@@ -1315,11 +1352,13 @@ where
             return Vec::new();
         }
         let mut guard = lock(&self.state.0);
-        let was_full = guard.completions.len() + guard.in_flight >= guard.completion_capacity;
         let count = guard.completions.len().min(max);
         let drained = guard.completions.drain(..count).collect();
-        let wake_count = if was_full && !guard.shutdown {
-            count.min(guard.requests.len())
+        let free_slots = guard
+            .completion_capacity
+            .saturating_sub(guard.completions.len() + guard.in_flight);
+        let wake_count = if count > 0 && free_slots > 0 && !guard.shutdown {
+            free_slots.min(guard.requests.len())
         } else {
             0
         };
@@ -1398,12 +1437,14 @@ fn compact_cancelled_tombstones(
     dropped: &mut Vec<(ExternalSubmission, CompletionSink)>,
 ) {
     let mut kept = VecDeque::with_capacity(state.queued_count);
-    while let Some((seq, entry)) = state.queue.pop_front() {
-        if matches!(state.statuses.get(&seq), Some(ReqStatus::Queued)) && entry.is_some() {
-            kept.push_back((seq, entry));
+    while let Some(seq) = state.queue.pop_front() {
+        if matches!(state.statuses.get(&seq), Some(ReqStatus::Queued))
+            && state.queued_entries.contains_key(&seq)
+        {
+            kept.push_back(seq);
         } else {
             state.statuses.remove(&seq);
-            if let Some(entry) = entry {
+            if let Some(entry) = state.queued_entries.remove(&seq) {
                 dropped.push(entry);
             }
         }

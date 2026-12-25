@@ -323,9 +323,41 @@ fn dynamic_graphs_respect_activation_step_and_key_order_with_quota() {
 
     // Step 2: due order is step1/a, step1/b, step2/a; quota=1 activates step1/a, defers 2.
     dg.begin_step(2);
-    let act2 = dg.activate_due();
+    let act2 = dyn_graphs_activate(&mut dg);
     assert_eq!(act2[0].0.as_str(), "step1/a");
     assert_eq!(dg.deferred(), 4);
     assert_eq!(dg.pending_count(), 2);
     assert_eq!(dg.live_count(), 2);
+}
+
+fn dyn_graphs_activate(dg: &mut DynamicGraphs) -> Vec<(GraphKey, shardag_plan::GraphHandle)> {
+    dg.activate_due()
+}
+
+#[test]
+fn default_output_aliased_via_dep_outputs_and_id_deps_counts_one_consumer() {
+    let mut b = DagBuilder::new();
+    let prod = b.add_id_task("prod", &[], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 99u32))
+    });
+    let mut cons_reg = b.add_id_task("cons", &[prod.default], &[], &[], |reg| {
+        let out = reg.default;
+        move |_| Ok(TaskOutputs::new().with_id(out.id(), 1u32))
+    });
+    // Add the same producer's default output via named output dep too.
+    b.add_output_dependency(cons_reg.task, prod.task, shardag_graph::DEFAULT_OUTPUT);
+    let _ = cons_reg.outputs.len();
+    cons_reg.output_names.clear();
+    let compiled = CompiledDag::compile(&b.build().unwrap());
+    assert_eq!(
+        compiled.plan().default_consumer_counts()[prod.task.index()],
+        1
+    );
+    assert!(
+        compiled
+            .plan()
+            .liveness()
+            .is_sole_consumer(shardag_graph::OutputSlot::Default(prod.task), cons_reg.task)
+    );
 }

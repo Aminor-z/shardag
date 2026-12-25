@@ -232,6 +232,11 @@ trait BundleEntry: Send + Sync {
     fn task(&self) -> TaskId;
     fn shard_count(&self, ctx: &TaskContext) -> Result<u32, TaskError>;
     fn is_empty(&self, ctx: &TaskContext, index: u32) -> Result<bool, TaskError>;
+    fn shard_count_and_is_empty(
+        &self,
+        ctx: &TaskContext,
+        index: u32,
+    ) -> Result<(u32, bool), TaskError>;
 }
 
 struct TypedBundleEntry<T> {
@@ -253,6 +258,18 @@ where
     fn is_empty(&self, ctx: &TaskContext, index: u32) -> Result<bool, TaskError> {
         let source = ctx.get::<T>(self.handle.task())?;
         Ok(source.view(index).is_none_or(|view| view.is_empty()))
+    }
+
+    fn shard_count_and_is_empty(
+        &self,
+        ctx: &TaskContext,
+        index: u32,
+    ) -> Result<(u32, bool), TaskError> {
+        let source = ctx.get::<T>(self.handle.task())?;
+        Ok((
+            source.shard_count(),
+            source.view(index).is_none_or(|view| view.is_empty()),
+        ))
     }
 }
 
@@ -318,6 +335,18 @@ impl DataBundleView<'_> {
             }
         }
         Ok(true)
+    }
+
+    pub fn shard_count_and_is_empty(&self) -> Result<(u32, bool), TaskError> {
+        let mut count = 0;
+        let mut empty = true;
+        for entry in &self.bundle.entries {
+            let (entry_count, entry_empty) =
+                entry.shard_count_and_is_empty(self.ctx, self.index)?;
+            count = count.max(entry_count);
+            empty &= entry_empty;
+        }
+        Ok((count, empty))
     }
 }
 
@@ -618,8 +647,19 @@ impl DagRegistry {
             ShardColumns::partition(layout, entries)
                 .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
         };
-        let columns = Arc::new(columns);
-        self.register_data_task_with_deps(name, deps, move |_ctx| Ok((*columns).clone()))
+        let columns: crate::task::TaskOutput = Arc::new(columns);
+        let task = self.register_with_deps(name, deps, move |_ctx| {
+            Ok(TaskOutputs::single_raw(Arc::clone(&columns)))
+        })?;
+        self.data_names.insert(
+            self.qualified(name),
+            DataSlot {
+                task,
+                type_id: TypeId::of::<ShardColumns<T>>(),
+                type_name: type_name::<ShardColumns<T>>(),
+            },
+        );
+        Ok(DataHandle::new(task))
     }
 
     pub fn register_data_with_key<T, K, I>(
@@ -663,8 +703,19 @@ impl DagRegistry {
             ShardColumns::partition(layout, entries)
                 .map_err(|error| RegistryError::InvalidGraph(error.to_string()))?
         };
-        let columns = Arc::new(columns);
-        self.register_data_task_with_deps(name, deps, move |_ctx| Ok((*columns).clone()))
+        let columns: crate::task::TaskOutput = Arc::new(columns);
+        let task = self.register_with_deps(name, deps, move |_ctx| {
+            Ok(TaskOutputs::single_raw(Arc::clone(&columns)))
+        })?;
+        self.data_names.insert(
+            self.qualified(name),
+            DataSlot {
+                task,
+                type_id: TypeId::of::<ShardColumns<T>>(),
+                type_name: type_name::<ShardColumns<T>>(),
+            },
+        );
+        Ok(DataHandle::new(task))
     }
 
     pub fn register_input<T>(
@@ -1133,13 +1184,13 @@ impl DagRegistry {
             },
             move |ctx, shard| {
                 let view = skip_data.view(ctx, shard as u32);
-                let Ok(shard_count) = view.shard_count() else {
+                let Ok((shard_count, is_empty)) = view.shard_count_and_is_empty() else {
                     return false;
                 };
-                if shard == 0 && shard_count > slot_cap_u32 {
+                if shard_count > slot_cap_u32 {
                     return false;
                 }
-                view.is_empty().unwrap_or(false)
+                is_empty
             },
             Vec::new,
             |_ctx| false,
@@ -1197,7 +1248,7 @@ impl DagRegistry {
                 let Ok(source) = ctx.get::<D>(skip_data) else {
                     return false;
                 };
-                if shard == 0 && source.shard_count() > slot_cap_u32 {
+                if source.shard_count() > slot_cap_u32 {
                     return false;
                 }
                 source.view(shard as u32).is_none_or(|view| view.is_empty())
@@ -1411,16 +1462,32 @@ impl DagRegistry {
             task_count,
             move |ctx, range| body(ctx, range).map(output),
             move |ctx, tasks| {
+                enum Part<T> {
+                    Owned(Vec<T>),
+                    Shared(Arc<Vec<T>>),
+                }
                 let mut parts = Vec::with_capacity(tasks.len());
                 let mut total = 0usize;
                 for id in tasks {
-                    let part = ctx.get::<Vec<T>>(*id)?;
-                    total += part.len();
+                    let part = match ctx.take::<Vec<T>>(*id) {
+                        Ok(vec) => {
+                            total += vec.len();
+                            Part::Owned(vec)
+                        }
+                        Err(_) => {
+                            let shared = ctx.get::<Vec<T>>(*id)?;
+                            total += shared.len();
+                            Part::Shared(shared)
+                        }
+                    };
                     parts.push(part);
                 }
                 let mut merged = Vec::with_capacity(total);
                 for part in parts {
-                    merged.extend(part.iter().cloned());
+                    match part {
+                        Part::Owned(vec) => merged.extend(vec),
+                        Part::Shared(shared) => merged.extend(shared.iter().cloned()),
+                    }
                 }
                 Ok(output(merged))
             },

@@ -246,7 +246,10 @@ pub struct DagProfile {
 
 impl DagProfile {
     /// Build a profiler table for `dag`, retaining up to `sample_capacity` recent
-    /// samples per node.
+    /// samples per node (`0` is clamped to `1`).
+    ///
+    /// Note: percentiles use floor indexing `(len * p / 100).min(len - 1)`,
+    /// which differs slightly from the nearest-rank formula used in `parallel.rs`.
     pub fn new(dag: &CompiledDag, sample_capacity: usize) -> Self {
         let capacity = sample_capacity.max(1);
         let names = (0..dag.len())

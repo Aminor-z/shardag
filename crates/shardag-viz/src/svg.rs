@@ -25,7 +25,7 @@ use crate::parallel::{
 };
 use crate::svg_helpers::{
     LegendItem, SVG_DEFS, TIMELINE_STYLE_CSS, nice_tick_step, phase_color, short_label, svg_time,
-    write_legend_row, xml_escape,
+    write_legend_row, write_xml_escaped,
 };
 
 const EXTRA_DEVICE_CSS: &str = r#"<style>
@@ -187,9 +187,16 @@ pub fn render_run_svg(
 ) -> Option<String> {
     let timeline = DagTimeline::from_report_for_dag(report, dag)?;
     let job_id = report.job_id();
+    let has_tagged = compute_spans.iter().any(|span| span.job_id.is_some());
     let filtered_compute: Vec<ComputeSpan> = compute_spans
         .into_iter()
-        .filter(|span| span.job_id.is_none() || span.job_id == Some(job_id))
+        .filter(|span| {
+            if has_tagged {
+                span.job_id == Some(job_id)
+            } else {
+                true
+            }
+        })
         .collect();
     let mut options = SvgOptions::from_run(dag, report).with_compute_spans(filtered_compute);
     if let Some(title) = title {
@@ -401,8 +408,22 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     }
 
     let mut external_by_class: BTreeMap<DeviceClass, Vec<&ExternalSpan>> = BTreeMap::new();
+    let mut external_durations_by_class: BTreeMap<
+        DeviceClass,
+        Vec<(Duration, Duration, Duration, Duration)>,
+    > = BTreeMap::new();
+    let mut external_max_by_class: BTreeMap<DeviceClass, Duration> = BTreeMap::new();
     for span in &timeline.external_spans {
+        let durs = external_span_durations(span);
         external_by_class.entry(span.class).or_default().push(span);
+        external_durations_by_class
+            .entry(span.class)
+            .or_default()
+            .push(durs);
+        let max_entry = external_max_by_class
+            .entry(span.class)
+            .or_insert(Duration::ZERO);
+        *max_entry = (*max_entry).max(durs.3);
     }
     let external_classes: Vec<DeviceClass> = external_by_class.keys().copied().collect();
 
@@ -606,15 +627,48 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         }
     }
 
+    let mut wrapped_external_lines: Vec<String> = Vec::new();
+    if !external_stats.by_class.is_empty() {
+        for stat in &external_stats.by_class {
+            let avg_total = if stat.count == 0 {
+                Duration::ZERO
+            } else {
+                div_duration_u64(stat.total, stat.count as u64)
+            };
+            let max_total = external_max_by_class
+                .get(&stat.class)
+                .copied()
+                .unwrap_or(Duration::ZERO);
+            let pct_elapsed = format_pct(stat.total, max_elapsed);
+            let prefix = device_class_label(stat.class);
+            let entries = vec![
+                format!(
+                    "{} spans ({} ok / {} failed)",
+                    stat.count, stat.succeeded, stat.failed
+                ),
+                format!("queue {}", svg_time(stat.queue_wait)),
+                format!("service {}", svg_time(stat.device_service)),
+                format!("wake {}", svg_time(stat.wake_delay)),
+                format!(
+                    "sum {} (avg {}, max {}, {pct_elapsed:.1}% elapsed)",
+                    svg_time(stat.total),
+                    svg_time(avg_total),
+                    svg_time(max_total)
+                ),
+            ];
+            wrapped_external_lines.extend(wrap_phase_entries(&prefix, &entries, max_summary_chars));
+        }
+    }
+
     let trace_section_height = if timeline.worker_spans.is_empty() {
         0.0
     } else {
         26.0 + wrapped_worker_lines.len() as f64 * 13.0
     };
-    let external_summary_height = if external_stats.by_class.is_empty() {
+    let external_summary_height = if wrapped_external_lines.is_empty() {
         0.0
     } else {
-        26.0 + external_stats.by_class.len() as f64 * 13.0
+        26.0 + wrapped_external_lines.len() as f64 * 13.0
     };
     let height = external_bottom + 58.0 + external_summary_height + trace_section_height;
 
@@ -647,16 +701,13 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         |parent_id: TaskId, span_start: Duration| -> Option<&DagTimelineTask> {
             let attempts = tasks_by_id.get(&parent_id)?;
             let idx = attempts.partition_point(|t| t.start <= span_start);
-            if idx > 0 {
-                let candidate = attempts[idx - 1];
+            for prev in (0..idx).rev() {
+                let candidate = attempts[prev];
                 if candidate.start <= span_start && span_start <= candidate.end {
                     return Some(candidate);
                 }
             }
-            attempts
-                .first()
-                .copied()
-                .or_else(|| task_attempts.get(&parent_id).map(|(first, _)| *first))
+            attempts.last().copied()
         };
 
     // Critical-path matching using consecutive pairs so shortcut edges are not falsely highlighted.
@@ -714,11 +765,23 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             .collect()
     };
 
-    let has_worker_compute_phase: Vec<bool> = trace_stats
-        .per_worker
-        .iter()
-        .map(|w| !w.compute.is_zero())
-        .collect();
+    let explicit_compute_by_worker: Vec<Vec<(Duration, Duration)>> = {
+        let mut by_worker = vec![Vec::new(); workers];
+        for span in &timeline.worker_spans {
+            if span.phase == WorkerPhase::Compute && span.worker < workers && span.end > span.start
+            {
+                by_worker[span.worker].push((span.start, span.end));
+            }
+        }
+        by_worker.into_iter().map(merge_intervals).collect()
+    };
+    let overlaps_explicit_compute = |worker: usize, start: Duration, end: Duration| -> bool {
+        let Some(intervals) = explicit_compute_by_worker.get(worker) else {
+            return false;
+        };
+        let idx = intervals.partition_point(|&(_, iv_end)| iv_end <= start);
+        idx < intervals.len() && intervals[idx].0 < end
+    };
 
     let compute_occupied: Vec<Vec<(Duration, Duration)>> = {
         let mut by_worker = vec![Vec::new(); workers];
@@ -733,10 +796,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             });
             if let Some(worker) = worker
                 && worker < workers
-                && !has_worker_compute_phase
-                    .get(worker)
-                    .copied()
-                    .unwrap_or(false)
+                && !overlaps_explicit_compute(worker, span.start, span.end)
             {
                 by_worker[worker].push((span.start, span.end));
             }
@@ -818,12 +878,9 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         r#"<rect x="0" y="0" width="{width:.0}" height="{height:.0}" class="bg"/>"#
     )
     .expect("string write");
-    writeln!(
-        svg,
-        r#"<text x="{LEFT:.0}" y="26" class="title">{}</text>"#,
-        xml_escape(title)
-    )
-    .expect("string write");
+    write!(svg, r#"<text x="{LEFT:.0}" y="26" class="title">"#).expect("string write");
+    write_xml_escaped(&mut svg, title);
+    svg.push_str("</text>\n");
     writeln!(
         svg,
         r#"<text x="{LEFT:.0}" y="45" class="muted">elapsed {} · {} DAG workers · {} logical tasks / {} spans · {} compute shards · {} external spans · unaccounted {} spans / {} · {} dep edges</text>"#,
@@ -858,7 +915,12 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 top_imb.imbalance
             ));
         }
-        let total_capacity = mul_duration(max_elapsed, workers);
+        let cap_workers = if stats.workers > 0 {
+            stats.workers
+        } else {
+            workers
+        };
+        let total_capacity = mul_duration(max_elapsed, cap_workers);
         if !total_capacity.is_zero() {
             let lock_wait_total: Duration = trace_stats
                 .per_worker
@@ -878,15 +940,10 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 hints.push(format!("{} queue>svc", device_class_label(ext.class)));
             }
         }
-        let hint_suffix = if hints.is_empty() {
-            String::new()
-        } else {
-            xml_escape(&format!(" · hint: {}", hints.join(", ")))
-        };
-        let idle_pct = format_pct(stats.idle_time, stats.elapsed);
-        writeln!(
+        let idle_pct = format_pct(stats.idle_time, max_elapsed);
+        write!(
             svg,
-            r#"<text x="{LEFT:.0}" y="62" class="muted">util {:.1}% · conc {:.2} · speedup {:.2}x · idle {} ({idle_pct:.1}%) · crit {} ({:.1}%){hint_suffix}</text>"#,
+            r#"<text x="{LEFT:.0}" y="62" class="muted">util {:.1}% · conc {:.2} · speedup {:.2}x · idle {} ({idle_pct:.1}%) · crit {} ({:.1}%)"#,
             stats.worker_utilization * 100.0,
             stats.mean_concurrency,
             stats.max_speedup,
@@ -895,6 +952,16 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             stats.critical_path_utilization * 100.0,
         )
         .expect("string write");
+        if !hints.is_empty() {
+            svg.push_str(" · hint: ");
+            for (i, hint) in hints.iter().enumerate() {
+                if i > 0 {
+                    svg.push_str(", ");
+                }
+                write_xml_escaped(&mut svg, hint);
+            }
+        }
+        svg.push_str("</text>\n");
     }
 
     // Legend panel (dynamic height).
@@ -1093,14 +1160,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         }
     }
     for span in &timeline.worker_spans {
-        if span.phase != WorkerPhase::Compute
-            || span.worker >= workers
-            || span.end <= span.start
-            || !has_worker_compute_phase
-                .get(span.worker)
-                .copied()
-                .unwrap_or(false)
-        {
+        if span.phase != WorkerPhase::Compute || span.worker >= workers || span.end <= span.start {
             continue;
         }
         let y = top + span.worker as f64 * LANE + 1.0;
@@ -1151,17 +1211,19 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         } else {
             critical_edge_names.contains(&(source_name, target_name))
         };
-        writeln!(
+        write!(
             svg,
-            r#"<path d="M {sx:.1} {sy:.1} C {:.1} {sy:.1}, {:.1} {ty:.1}, {tx:.1} {ty:.1}" class="{}" marker-end="url(#dep-arrow{})"><title>{} → {}</title></path>"#,
+            r#"<path d="M {sx:.1} {sy:.1} C {:.1} {sy:.1}, {:.1} {ty:.1}, {tx:.1} {ty:.1}" class="{}" marker-end="url(#dep-arrow{})"><title>"#,
             sx + dx,
             tx - dx,
             if is_critical { "dep-critical" } else { "dep" },
             if is_critical { "-critical" } else { "" },
-            xml_escape(source_name),
-            xml_escape(target_name),
         )
         .expect("string write");
+        write_xml_escaped(&mut svg, source_name);
+        svg.push_str(" → ");
+        write_xml_escaped(&mut svg, target_name);
+        svg.push_str("</title></path>\n");
     }
 
     // Task bars.
@@ -1180,11 +1242,16 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         } else {
             critical_name_set.contains(name)
         };
+        write!(
+            svg,
+            r#"<rect x="{x1:.1}" y="{y:.1}" width="{bar_w:.1}" height="{BAR:.0}" rx="2" class="{}"><title>"#,
+            if is_critical { "critical" } else { "bar" },
+        )
+        .expect("string write");
+        write_xml_escaped(&mut svg, name);
         writeln!(
             svg,
-            r#"<rect x="{x1:.1}" y="{y:.1}" width="{bar_w:.1}" height="{BAR:.0}" rx="2" class="{}"><title>{}&#10;id={}&#10;worker {}&#10;attempt {}/{}&#10;start={} end={}&#10;duration={}</title></rect>"#,
-            if is_critical { "critical" } else { "bar" },
-            xml_escape(name),
+            "&#10;id={}&#10;worker {}&#10;attempt {}/{}&#10;start={} end={}&#10;duration={}</title></rect>",
             task.id,
             task.worker,
             task.attempt,
@@ -1208,14 +1275,15 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             } else {
                 short_label(name, max_chars)
             };
-            writeln!(
+            write!(
                 svg,
-                r#"<text x="{:.1}" y="{:.1}" class="bar-label">{}</text>"#,
+                r#"<text x="{:.1}" y="{:.1}" class="bar-label">"#,
                 x1 + 4.0,
                 y + 11.0,
-                xml_escape(&label_name)
             )
             .expect("string write");
+            write_xml_escaped(&mut svg, &label_name);
+            svg.push_str("</text>\n");
         }
     }
 
@@ -1285,10 +1353,15 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                         _ => "caller",
                     }
                 };
+                write!(
+                    svg,
+                    r#"<rect x="{x1:.1}" y="{bar_y:.1}" width="{bar_w:.1}" height="{COMPUTE_BAR_H:.0}" rx="2" class="{class}"><title>"#,
+                )
+                .expect("string write");
+                write_xml_escaped(&mut svg, parent);
                 writeln!(
                     svg,
-                    r#"<rect x="{x1:.1}" y="{bar_y:.1}" width="{bar_w:.1}" height="{COMPUTE_BAR_H:.0}" rx="2" class="{class}"><title>{}&#10;{label} · lane {} · shard {}&#10;start={} end={}&#10;duration={}</title></rect>"#,
-                    xml_escape(parent),
+                    "&#10;{label} · lane {} · shard {}&#10;start={} end={}&#10;duration={}</title></rect>",
                     span.lane,
                     span.shard,
                     svg_time(span.start),
@@ -1298,15 +1371,16 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 .expect("string write");
                 if bar_w > 60.0 {
                     let max_chars = ((bar_w - 8.0) / 5.8).floor().clamp(1.0, 28.0) as usize;
-                    let text =
-                        xml_escape(&short_label(&format!("{parent}#{}", span.shard), max_chars));
-                    writeln!(
+                    let text = short_label(&format!("{parent}#{}", span.shard), max_chars);
+                    write!(
                         svg,
-                        r#"<text x="{:.1}" y="{:.1}" class="bar-label">{text}</text>"#,
+                        r#"<text x="{:.1}" y="{:.1}" class="bar-label">"#,
                         x1 + 4.0,
-                        bar_y + 9.0
+                        bar_y + 9.0,
                     )
                     .expect("string write");
+                    write_xml_escaped(&mut svg, &text);
+                    svg.push_str("</text>\n");
                 } else if span.worker.is_none() && bar_w > 36.0 {
                     writeln!(
                         svg,
@@ -1337,17 +1411,17 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
             )
             .expect("string write");
             let class_label = device_class_label(class);
-            writeln!(
-                svg,
-                r#"<text x="16" y="{:.1}">{}</text>"#,
-                y + 16.0,
-                xml_escape(&class_label)
-            )
-            .expect("string write");
+            write!(svg, r#"<text x="16" y="{:.1}">"#, y + 16.0).expect("string write");
+            write_xml_escaped(&mut svg, &class_label);
+            svg.push_str("</text>\n");
 
             let Some(spans) = external_by_class.get(&class) else {
                 continue;
             };
+            let durations = external_durations_by_class
+                .get(&class)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             for (span_idx, span) in spans.iter().enumerate() {
                 let sub = subrows[span_idx];
                 let bar_y = if *subrow_count <= 1 {
@@ -1355,7 +1429,7 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 } else {
                     y + 4.0 + sub as f64 * EXT_SUB_STEP
                 };
-                let (queue_wait, device_service, wake_delay, total) = external_span_durations(span);
+                let (queue_wait, device_service, wake_delay, total) = durations[span_idx];
                 let task_label: Cow<'_, str> = match task_attempts
                     .get(&span.task)
                     .and_then(|(t, _)| t.name.as_deref())
@@ -1372,12 +1446,18 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 {
                     let qx1 = x_at(span.submitted_at).clamp(LEFT, LEFT + plot_width);
                     let qx2 = x_at(started).max(qx1 + 1.0).min(LEFT + plot_width);
+                    write!(
+                        svg,
+                        r#"<rect x="{qx1:.1}" y="{bar_y:.1}" width="{:.1}" height="{BAR:.0}" rx="2" class="ext-queue"><title>"#,
+                        (qx2 - qx1).max(1.0),
+                    )
+                    .expect("string write");
+                    write_xml_escaped(&mut svg, task_label);
+                    svg.push_str(" (");
+                    write_xml_escaped(&mut svg, &class_label);
                     writeln!(
                         svg,
-                        r#"<rect x="{qx1:.1}" y="{bar_y:.1}" width="{:.1}" height="{BAR:.0}" rx="2" class="ext-queue"><title>{} ({}) queue_wait&#10;submitted={} started={} wait={}</title></rect>"#,
-                        (qx2 - qx1).max(1.0),
-                        xml_escape(task_label),
-                        xml_escape(&class_label),
+                        ") queue_wait&#10;submitted={} started={} wait={}</title></rect>",
                         svg_time(span.submitted_at),
                         svg_time(started),
                         svg_time(queue_wait),
@@ -1397,11 +1477,17 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                 } else {
                     "ext-failed"
                 };
+                write!(
+                    svg,
+                    r#"<rect x="{sx1:.1}" y="{bar_y:.1}" width="{sw:.1}" height="{BAR:.0}" rx="2" class="{service_class}"><title>"#,
+                )
+                .expect("string write");
+                write_xml_escaped(&mut svg, task_label);
+                svg.push_str(" (");
+                write_xml_escaped(&mut svg, &class_label);
                 writeln!(
                     svg,
-                    r#"<rect x="{sx1:.1}" y="{bar_y:.1}" width="{sw:.1}" height="{BAR:.0}" rx="2" class="{service_class}"><title>{} ({}) [{status}]&#10;started={} completed={}&#10;queue={} service={} wake={} total={}</title></rect>"#,
-                    xml_escape(task_label),
-                    xml_escape(&class_label),
+                    ") [{status}]&#10;started={} completed={}&#10;queue={} service={} wake={} total={}</title></rect>",
                     svg_time(service_start),
                     svg_time(span.completed_at),
                     svg_time(queue_wait),
@@ -1422,26 +1508,33 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
                     } else {
                         format!("! {}", short_label(task_label, max_chars.saturating_sub(2)))
                     };
-                    writeln!(
+                    write!(
                         svg,
-                        r#"<text x="{:.1}" y="{:.1}" class="{text_class}">{}</text>"#,
+                        r#"<text x="{:.1}" y="{:.1}" class="{text_class}">"#,
                         sx1 + 4.0,
                         bar_y + 11.0,
-                        xml_escape(&inner)
                     )
                     .expect("string write");
+                    write_xml_escaped(&mut svg, &inner);
+                    svg.push_str("</text>\n");
                 }
 
                 // Wake delay segment (completed_at -> woken_at).
                 if span.woken_at > span.completed_at {
                     let wx1 = x_at(span.completed_at).clamp(LEFT, LEFT + plot_width);
                     let wx2 = x_at(span.woken_at).max(wx1 + 1.0).min(LEFT + plot_width);
+                    write!(
+                        svg,
+                        r#"<rect x="{wx1:.1}" y="{bar_y:.1}" width="{:.1}" height="{BAR:.0}" rx="1" class="ext-wake"><title>"#,
+                        (wx2 - wx1).max(1.0),
+                    )
+                    .expect("string write");
+                    write_xml_escaped(&mut svg, task_label);
+                    svg.push_str(" (");
+                    write_xml_escaped(&mut svg, &class_label);
                     writeln!(
                         svg,
-                        r#"<rect x="{wx1:.1}" y="{bar_y:.1}" width="{:.1}" height="{BAR:.0}" rx="1" class="ext-wake"><title>{} ({}) wake_delay&#10;completed={} woken={} delay={}</title></rect>"#,
-                        (wx2 - wx1).max(1.0),
-                        xml_escape(task_label),
-                        xml_escape(&class_label),
+                        ") wake_delay&#10;completed={} woken={} delay={}</title></rect>",
                         svg_time(span.completed_at),
                         svg_time(span.woken_at),
                         svg_time(wake_delay),
@@ -1453,45 +1546,17 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
     }
 
     let mut summary_cursor = external_bottom + 30.0;
-    if !external_stats.by_class.is_empty() {
+    if !wrapped_external_lines.is_empty() {
         writeln!(
             svg,
-            r#"<text x="16" y="{summary_cursor:.1}" class="section">External device totals</text>"#
+            r#"<text x="16" y="{summary_cursor:.1}" class="section">External device totals (cumulative across concurrent spans)</text>"#
         )
         .expect("string write");
-        for (index, stat) in external_stats.by_class.iter().enumerate() {
+        for (index, line) in wrapped_external_lines.iter().enumerate() {
             let y = summary_cursor + 13.0 + index as f64 * 13.0;
-            let avg_total = if stat.count == 0 {
-                Duration::ZERO
-            } else {
-                div_duration_u64(stat.total, stat.count as u64)
-            };
-            let max_total = external_by_class
-                .get(&stat.class)
-                .map(|spans| {
-                    spans
-                        .iter()
-                        .map(|s| external_span_durations(s).3)
-                        .max()
-                        .unwrap_or(Duration::ZERO)
-                })
-                .unwrap_or(Duration::ZERO);
-            let pct_elapsed = format_pct(stat.total, max_elapsed);
-            writeln!(
-                svg,
-                r#"<text x="16" y="{y:.1}" class="muted">{}  {} spans ({} ok / {} failed) · queue {} · service {} · wake {} · total {} (avg {}, max {}, {pct_elapsed:.1}% elapsed)</text>"#,
-                xml_escape(&device_class_label(stat.class)),
-                stat.count,
-                stat.succeeded,
-                stat.failed,
-                svg_time(stat.queue_wait),
-                svg_time(stat.device_service),
-                svg_time(stat.wake_delay),
-                svg_time(stat.total),
-                svg_time(avg_total),
-                svg_time(max_total),
-            )
-            .expect("string write");
+            write!(svg, r#"<text x="16" y="{y:.1}" class="muted">"#).expect("string write");
+            write_xml_escaped(&mut svg, line);
+            svg.push_str("</text>\n");
         }
         summary_cursor += external_summary_height;
     }
@@ -1504,12 +1569,9 @@ pub fn render_timeline_svg(timeline: &DagTimeline, options: &SvgOptions) -> Stri
         .expect("string write");
         for (index, line) in wrapped_worker_lines.iter().enumerate() {
             let y = summary_cursor + 13.0 + index as f64 * 13.0;
-            writeln!(
-                svg,
-                r#"<text x="16" y="{y:.1}" class="muted">{}</text>"#,
-                xml_escape(line)
-            )
-            .expect("string write");
+            write!(svg, r#"<text x="16" y="{y:.1}" class="muted">"#).expect("string write");
+            write_xml_escaped(&mut svg, line);
+            svg.push_str("</text>\n");
         }
     }
 

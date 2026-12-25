@@ -320,6 +320,10 @@ impl ShardClaimer {
     }
 
     /// Install a new layout and restart the claim sequence at a step boundary.
+    ///
+    /// Callers must synchronize `reset` against concurrent `claim` calls (for
+    /// example via a step barrier); calling both simultaneously can pair the
+    /// previous layout with shard index `0`.
     #[inline]
     pub fn reset(&self, spec: ShardLayout) {
         self.next.0.store(0, Ordering::Release);
@@ -433,50 +437,71 @@ impl<T> ShardColumns<T> {
         let iter = entries.into_iter();
         let (lower, _) = iter.size_hint();
         let mut counts = vec![0u32; shard_count_usize];
-        let mut records = Vec::with_capacity(lower);
-        let mut is_sorted = true;
+        let mut ordinals = Vec::with_capacity(lower);
+        let mut values = Vec::with_capacity(lower);
+        let mut buckets: Option<Vec<Vec<(u32, T)>>> = None;
         let mut prev_key: Option<(u32, u32)> = None;
+        let mut total_items = 0usize;
         for (slot, ordinal, value) in iter {
+            if total_items >= u32::MAX as usize {
+                return Err(ShardLayoutError::Overflow);
+            }
             let index = if slot >= total {
                 last_shard
             } else {
                 slot / shard_len
             };
-            let key = (index, ordinal);
-            if is_sorted && prev_key.is_some_and(|prev| key < prev) {
-                is_sorted = false;
-            }
-            prev_key = Some(key);
             counts[index as usize] = counts[index as usize]
                 .checked_add(1)
                 .ok_or(ShardLayoutError::Overflow)?;
-            records.push((index, ordinal, value));
-        }
-        if u32::try_from(records.len()).is_err() {
-            return Err(ShardLayoutError::Overflow);
+            total_items += 1;
+            if let Some(ref mut spill) = buckets {
+                spill[index as usize].push((ordinal, value));
+                continue;
+            }
+            let key = (index, ordinal);
+            if prev_key.is_some_and(|prev| key < prev) {
+                // First out-of-order item: spill already-sorted prefix into buckets.
+                let mut spill: Vec<Vec<(u32, T)>> =
+                    (0..shard_count_usize).map(|_| Vec::new()).collect();
+                let mut ord_drain = ordinals.drain(..);
+                let mut val_drain = values.drain(..);
+                for (shard_idx, &count) in counts.iter().enumerate() {
+                    let already = if shard_idx == index as usize {
+                        count - 1
+                    } else {
+                        count
+                    } as usize;
+                    if already > 0 {
+                        let bucket = &mut spill[shard_idx];
+                        bucket.reserve(already);
+                        for _ in 0..already {
+                            bucket.push((
+                                ord_drain.next().expect("ordinals match counts"),
+                                val_drain.next().expect("values match counts"),
+                            ));
+                        }
+                    }
+                }
+                drop(ord_drain);
+                drop(val_drain);
+                spill[index as usize].push((ordinal, value));
+                buckets = Some(spill);
+            } else {
+                prev_key = Some(key);
+                ordinals.push(ordinal);
+                values.push(value);
+            }
         }
 
         let mut offsets = vec![0u32; offsets_len];
         for (i, &count) in counts.iter().enumerate() {
             offsets[i + 1] = offsets[i] + count;
         }
-        let len = records.len();
-        let mut ordinals = Vec::with_capacity(len);
-        let mut values = Vec::with_capacity(len);
-        if is_sorted {
-            for (_, ordinal, value) in records {
-                ordinals.push(ordinal);
-                values.push(value);
-            }
-        } else {
+        if let Some(buckets) = buckets {
             // Bucket into shard slices in O(N + S), then sort only unordered shards.
-            let mut buckets: Vec<Vec<(u32, T)>> = counts
-                .iter()
-                .map(|&count| Vec::with_capacity(count as usize))
-                .collect();
-            for (index, ordinal, value) in records {
-                buckets[index as usize].push((ordinal, value));
-            }
+            ordinals.reserve(total_items);
+            values.reserve(total_items);
             for mut bucket in buckets {
                 if bucket.len() > 1 && !bucket.is_sorted_by_key(|(ordinal, _)| *ordinal) {
                     bucket.sort_by_key(|(ordinal, _)| *ordinal);

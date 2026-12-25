@@ -52,8 +52,7 @@ fn dynamic_graphs_matches_reference_model_across_seeded_sequences() {
         let mut ref_live: HashMap<String, (GraphHandle, Arc<CompiledDag>)> = HashMap::new();
         let mut ref_pending: BTreeMap<(u64, String), Arc<CompiledDag>> = BTreeMap::new();
         let mut ref_pending_keys: HashMap<String, u64> = HashMap::new();
-        let mut ref_deferred_counted: BTreeSet<(u64, String)> = BTreeSet::new();
-        let mut ref_deferred_checked_step: Option<u64> = None;
+        let mut ref_deferred_counted: BTreeSet<String> = BTreeSet::new();
         let mut ref_deferred = 0usize;
         let mut stale_handles: Vec<GraphHandle> = Vec::new();
 
@@ -65,7 +64,6 @@ fn dynamic_graphs_matches_reference_model_across_seeded_sequences() {
                     dg.begin_step(next);
                     if next > ref_step {
                         ref_deferred_counted.clear();
-                        ref_deferred_checked_step = None;
                     }
                     ref_step = next;
                     ref_at_boundary = true;
@@ -106,12 +104,6 @@ fn dynamic_graphs_matches_reference_model_across_seeded_sequences() {
                     } else {
                         assert_eq!(res, Ok(None));
                         ref_pending_keys.insert(key_str.clone(), act_step);
-                        if ref_deferred_checked_step == Some(ref_step)
-                            && act_step <= ref_step
-                            && ref_deferred_counted.insert((act_step, key_str.clone()))
-                        {
-                            ref_deferred += 1;
-                        }
                         ref_pending.insert((act_step, key_str), compiled);
                     }
                 }
@@ -138,21 +130,16 @@ fn dynamic_graphs_matches_reference_model_across_seeded_sequences() {
                                 break;
                             }
                             if ref_budget_rem == 0 {
-                                if ref_deferred_checked_step != Some(ref_step) {
-                                    ref_deferred_checked_step = Some(ref_step);
-                                    for k in ref_pending.keys() {
-                                        if k.0 > ref_step {
-                                            break;
-                                        }
-                                        if ref_deferred_counted.insert(k.clone()) {
-                                            ref_deferred += 1;
-                                        }
+                                for (_, k) in
+                                    ref_pending.keys().take_while(|(step, _)| *step <= ref_step)
+                                {
+                                    if ref_deferred_counted.insert(k.clone()) {
+                                        ref_deferred += 1;
                                     }
                                 }
                                 break;
                             }
-                            let ((step, k), c) = first.remove_entry();
-                            ref_deferred_counted.remove(&(step, k.clone()));
+                            let ((_, k), c) = first.remove_entry();
                             ref_pending_keys.remove(&k);
                             expected_keys.push((k, c));
                             ref_budget_rem -= 1;

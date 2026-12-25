@@ -661,6 +661,16 @@ impl TaskOutputs {
         Self::new().with(DEFAULT_OUTPUT, value)
     }
 
+    /// Wrap an already-allocated [`TaskOutput`] as the default output without re-boxing.
+    #[inline]
+    pub fn single_raw(value: TaskOutput) -> Self {
+        Self {
+            default: Some(value),
+            named: None,
+            by_id: Vec::new(),
+        }
+    }
+
     /// Insert or overwrite a named output.
     #[inline]
     pub fn with<T: Any + Send + Sync>(mut self, name: &str, value: T) -> Self {
@@ -1002,6 +1012,14 @@ impl OutputLayout {
             "output id {id} already owned by task {:?}",
             self.id_producers[index]
         );
+        for (other_idx, slot) in self.id_slots.iter().enumerate() {
+            if other_idx != index {
+                assert!(
+                    *slot != Some(OutputSlot::Default(task)),
+                    "task {task} default slot already bound to output id {other_idx}"
+                );
+            }
+        }
         self.id_slots[index] = Some(OutputSlot::Default(task));
         self.id_producers[index] = Some(task);
     }
@@ -1367,6 +1385,45 @@ pub fn validate_and_record_outputs(
     named_retained: &[bool],
     values: TaskOutputs,
 ) -> Result<usize, TaskError> {
+    validate_and_record_outputs_ref(
+        layout,
+        outputs.as_ref(),
+        task,
+        leaf,
+        declared_outputs,
+        declared_id_outputs,
+        default_consumer_counts,
+        default_retained,
+        named_consumer_counts,
+        named_retained,
+        values,
+    )
+}
+
+/// Ref-taking sibling of [`validate_and_record_outputs`] shared with `shardag-exec`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_and_record_outputs_ref(
+    layout: &OutputLayout,
+    outputs: &RwLock<OutputStore>,
+    task: TaskId,
+    leaf: bool,
+    declared_outputs: &[String],
+    declared_id_outputs: &[OutputId],
+    default_consumer_counts: &[u32],
+    default_retained: &[bool],
+    named_consumer_counts: &[u32],
+    named_retained: &[bool],
+    values: TaskOutputs,
+) -> Result<usize, TaskError> {
+    if default_consumer_counts.len() < layout.tasks()
+        || default_retained.len() < layout.tasks()
+        || named_consumer_counts.len() < layout.named_count()
+        || named_retained.len() < layout.named_count()
+    {
+        return Err(TaskError::new(
+            "liveness slices shorter than compiled output layout",
+        ));
+    }
     validate_task_outputs(layout, task, declared_outputs, declared_id_outputs, &values)?;
     if values.is_empty() {
         return Ok(0);

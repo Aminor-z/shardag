@@ -60,11 +60,37 @@ where
         &self.runner
     }
 
-    /// Execute one run using the graph-owned worker pool.
+    /// Execute one run using the graph-owned worker pool (enables `collect_timings`
+    /// on `Profiled` runners via [`crate::runner::RunOptions::with_env`]).
     #[inline]
     pub fn run(&self, input: I) -> Result<RunReport, RunError> {
         self.runner
             .run_compiled_with_env(&self.dag, Arc::new(input))
+    }
+
+    /// Execute one run with explicit [`crate::runner::RunOptions`] and `input`.
+    #[inline]
+    pub fn run_with_options(
+        &self,
+        input: I,
+        mut options: crate::runner::RunOptions,
+    ) -> Result<RunReport, RunError> {
+        options.env = Some(Arc::new(input));
+        self.runner.run_compiled_with(&self.dag, options)
+    }
+
+    /// Execute one run with a bounded `wait_timeout`.
+    #[inline]
+    pub fn run_with_timeout(
+        &self,
+        input: I,
+        timeout: std::time::Duration,
+    ) -> Result<RunReport, RunError> {
+        self.runner.run_compiled_with_timeout(
+            &self.dag,
+            crate::runner::RunOptions::with_env(Arc::new(input)),
+            timeout,
+        )
     }
 
     /// Execute one run on an externally owned runner (advanced use).
@@ -84,6 +110,20 @@ where
             task: output.task(),
         })
     }
+
+    /// Execute one run and extract a `!Clone` typed output by value.
+    #[inline]
+    pub fn run_output_owned<T>(
+        &self,
+        input: I,
+        output: Output<T>,
+    ) -> Result<Result<T, shardag_graph::TaskError>, RunError>
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        let mut report = self.run(input)?;
+        Ok(report.take_output_owned(output))
+    }
 }
 
 impl<I, E> CompiledGraph<I, E>
@@ -94,11 +134,22 @@ where
     /// Execute one run injecting [`GraphEnv`] (both `input` and `env`) into `RunOptions::env`.
     #[inline]
     pub fn run_with_env(&self, input: I, env: Arc<E>) -> Result<RunReport, RunError> {
+        self.run_with_env_on(&self.runner, input, env)
+    }
+
+    /// Execute one run with [`GraphEnv`] on an externally owned runner.
+    #[inline]
+    pub fn run_with_env_on(
+        &self,
+        runner: &DagRunner,
+        input: I,
+        env: Arc<E>,
+    ) -> Result<RunReport, RunError> {
         let combined = Arc::new(GraphEnv {
             input: Arc::new(input),
             env,
         });
-        self.runner.run_compiled_with_env(&self.dag, combined)
+        runner.run_compiled_with_env(&self.dag, combined)
     }
 
     /// Execute one run with [`GraphEnv`] and return a typed output directly

@@ -9,7 +9,7 @@ pub use parallel::{
     ComputeParentStats, DagParallelProfile, DagParallelSample, DagParallelSnapshot,
     DagParallelStats, DagTimeline, DagTimelineSegment, DagTimelineTask, DagWorkerStat,
     ExternalClassStats, ExternalTraceStats, WorkerTraceStats, WorkerTraceWorkerStat,
-    summarize_compute_trace,
+    summarize_compute_trace, summarize_compute_trace_for_job,
 };
 pub use profile::{DagGroupStats, DagNodeStats, DagProfile, DagProfileSnapshot};
 pub use svg::{SvgOptions, render_run_svg, render_timeline_svg};

@@ -376,9 +376,10 @@ impl ForkJoin {
         // （主线程随即永久等待）。`run_lock` 保证单飞，所以 load+store 安全。
         let mut epoch = shared.epoch.load(Ordering::Relaxed) + 1;
         if epoch >= MAX_EPOCH {
-            // `run_parts` 只有高 48 位放 epoch：先发布一次 `epoch=0, parts=0`
-            // 的空派发，让所有 worker 的 `seen` 归零（`parts=0` 时没有 worker
-            // 会解引用 `job`），再从 1 重新计数。文档化上限见 `MAX_EPOCH`。
+            // `run_parts` stores `epoch` in the top 48 bits; wrap back to 1
+            // after clearing `epoch`/`run_parts`/`done_epoch`. Practical
+            // reachability requires 2^48 dispatches while a worker never observes
+            // an intermediate epoch.
             shared.run_parts.store(0, Ordering::Release);
             shared.epoch.store(0, Ordering::Release);
             for slot in &shared.done_epoch {

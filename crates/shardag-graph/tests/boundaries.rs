@@ -14,14 +14,14 @@ fn ranged_scope_overlap_exhaustive_grid() {
         (0, 0, 0, 0, false),
         (5, 5, 0, 10, false),
         (0, 10, 5, 5, false),
-        (10, 5, 0, 10, true), // inverted bounds normalized to [5,10)
-        (0, 5, 5, 10, false), // adjacent half-open
-        (5, 10, 0, 5, false), // adjacent reversed
-        (0, 5, 4, 10, true),  // partial overlap
-        (0, 10, 3, 7, true),  // contained
-        (3, 7, 0, 10, true),  // containing
-        (2, 6, 2, 6, true),   // identical
-        (0, 1, 0, 1, true),   // unit point
+        (10, 5, 0, 10, false), // inverted range stays empty
+        (0, 5, 5, 10, false),  // adjacent half-open
+        (5, 10, 0, 5, false),  // adjacent reversed
+        (0, 5, 4, 10, true),   // partial overlap
+        (0, 10, 3, 7, true),   // contained
+        (3, 7, 0, 10, true),   // containing
+        (2, 6, 2, 6, true),    // identical
+        (0, 1, 0, 1, true),    // unit point
     ];
     for (sa, ea, sb, eb, expected) in cases {
         let a = RangedScope::new("buf", sa, ea);

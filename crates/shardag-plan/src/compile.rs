@@ -600,11 +600,6 @@ impl CompiledPlan {
                 layout.ensure_named(*producer, name);
             }
         }
-        for (producer, name, _) in &parts.output_tags {
-            if name != DEFAULT_OUTPUT {
-                layout.ensure_named(*producer, name);
-            }
-        }
         for (task, name) in parts
             .retained_outputs
             .iter()
@@ -678,10 +673,17 @@ impl CompiledPlan {
         for (task, ids) in parts.id_deps.iter().enumerate() {
             let consumer = TaskId::new(task);
             for &id in ids {
-                output_edges = output_edges.saturating_add(1);
                 let slot = layout
                     .slot_for_id(id)
                     .expect("layout allocated all dependency ids");
+                // Deduplicate DEFAULT_OUTPUT aliasing when the same task also
+                // references `(producer, DEFAULT_OUTPUT)` via `dep_outputs`.
+                if let OutputSlot::Default(producer) = slot
+                    && dep_default[task].contains(&producer)
+                {
+                    continue;
+                }
+                output_edges = output_edges.saturating_add(1);
                 match slot {
                     OutputSlot::Default(task) => {
                         let count = &mut default_consumer_counts[task.index()];

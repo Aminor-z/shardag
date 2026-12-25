@@ -138,6 +138,7 @@ pub(crate) fn write_xml_escaped(out: &mut String, text: &str) {
 }
 
 /// Escape XML special characters for safe embedding inside SVG text and attributes.
+#[cfg(test)]
 pub(crate) fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     write_xml_escaped(&mut out, text);

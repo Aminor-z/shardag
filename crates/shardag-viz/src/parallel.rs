@@ -9,7 +9,7 @@
 //! worker spans, and external spans are all empty), so callers can keep the
 //! "statistics disabled" state explicit.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use shardag_exec::{ComputeSpan, ExternalSpan, RunReport, TaskTiming, WorkerPhase, WorkerSpan};
@@ -37,12 +37,7 @@ pub fn summarize_compute_trace_for_job(
     spans: &[ComputeSpan],
     job_id: u64,
 ) -> Vec<ComputeParentStats> {
-    let filtered: Vec<ComputeSpan> = spans
-        .iter()
-        .filter(|span| span.job_id == Some(job_id))
-        .cloned()
-        .collect();
-    summarize_compute_trace(&filtered)
+    summarize_compute_trace_iter(spans.iter().filter(|span| span.job_id == Some(job_id)))
 }
 
 /// Aggregate compute-shard trace spans by parent task id, busiest first.
@@ -51,6 +46,12 @@ pub fn summarize_compute_trace_for_job(
 /// use [`summarize_compute_trace_for_job`] (passing `report.job_id()`) so runs
 /// sharing the same `parent` index are never merged together.
 pub fn summarize_compute_trace(spans: &[ComputeSpan]) -> Vec<ComputeParentStats> {
+    summarize_compute_trace_iter(spans.iter())
+}
+
+fn summarize_compute_trace_iter<'a>(
+    spans: impl Iterator<Item = &'a ComputeSpan>,
+) -> Vec<ComputeParentStats> {
     struct Acc {
         spans: usize,
         busy: Duration,
@@ -535,19 +536,43 @@ impl DagTimeline {
     /// wider gaps are classified from the surrounding phase and only genuinely
     /// unexplained scheduler holes remain `Unaccounted`.
     pub fn with_worker_spans(mut self, worker_spans: &[WorkerSpan]) -> Self {
-        let mut has_explicit_by_worker: HashSet<usize> = HashSet::new();
+        let mut explicit_by_worker: HashMap<usize, Vec<(Duration, Duration)>> = HashMap::new();
         for span in worker_spans {
             if span.phase == WorkerPhase::Task && span.end > span.start {
-                has_explicit_by_worker.insert(span.worker);
+                explicit_by_worker
+                    .entry(span.worker)
+                    .or_default()
+                    .push((span.start, span.end));
             }
         }
+        for intervals in explicit_by_worker.values_mut() {
+            intervals.sort_unstable_by_key(|&(start, end)| (start, end));
+            let mut merged: Vec<(Duration, Duration)> = Vec::with_capacity(intervals.len());
+            for (start, end) in intervals.drain(..) {
+                if let Some((_, last_end)) = merged.last_mut()
+                    && start <= *last_end
+                {
+                    *last_end = (*last_end).max(end);
+                } else {
+                    merged.push((start, end));
+                }
+            }
+            *intervals = merged;
+        }
+        let overlaps_explicit = |worker: usize, start: Duration, end: Duration| -> bool {
+            let Some(intervals) = explicit_by_worker.get(&worker) else {
+                return false;
+            };
+            let idx = intervals.partition_point(|&(_, iv_end)| iv_end <= start);
+            idx < intervals.len() && intervals[idx].0 < end
+        };
         let mut spans = Vec::with_capacity(worker_spans.len() + self.tasks.len());
         for span in worker_spans {
             self.elapsed = self.elapsed.max(span.end);
             spans.push(span.clone());
         }
         for task in &self.tasks {
-            if task.end <= task.start || has_explicit_by_worker.contains(&task.worker) {
+            if task.end <= task.start || overlaps_explicit(task.worker, task.start, task.end) {
                 continue;
             }
             spans.push(WorkerSpan {

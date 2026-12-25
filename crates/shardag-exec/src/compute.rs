@@ -1496,8 +1496,12 @@ fn worker(w: usize, sh: Arc<PoolShared>) {
         // Snapshot `publish_seq` BEFORE scanning lanes so a publish racing
         // between the scan and parking never gets missed.
         let seen_publish = sh.publish_seq.load(Ordering::Acquire);
+        let lane_count = sh.lanes.len();
+        let start_lane = if lane_count > 1 { w % lane_count } else { 0 };
         let mut worked = false;
-        for (index, lane) in sh.lanes.iter().enumerate() {
+        for offset in 0..lane_count {
+            let index = (start_lane + offset) % lane_count;
+            let lane = &sh.lanes[index];
             if lane.closed.load(Ordering::Acquire) {
                 continue;
             }

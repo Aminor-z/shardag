@@ -88,7 +88,7 @@ impl std::fmt::Display for DynamicError {
             DynamicError::InvalidLimit { max_graphs } => {
                 write!(
                     f,
-                    "dynamic graph limit {max_graphs} must be within 1..=u32::MAX"
+                    "dynamic graph limit / per-step quota {max_graphs} must be within 1..=u32::MAX"
                 )
             }
         }
@@ -119,9 +119,8 @@ pub struct DynamicGraphs {
     budget_step: Option<u64>,
     step_budget_remaining: usize,
     /// Pending entries with `activation_step <= self.step` already counted as
-    /// deferred for the current step (prevents double counting AND O(due^2) scans).
-    deferred_counted_keys: HashSet<(u64, GraphKey)>,
-    deferred_checked_step: Option<u64>,
+    /// deferred during `activate_due` for the current step.
+    deferred_counted_keys: HashSet<GraphKey>,
 }
 
 impl DynamicGraphs {
@@ -153,7 +152,6 @@ impl DynamicGraphs {
             budget_step: None,
             step_budget_remaining: max_registrations_per_step,
             deferred_counted_keys: HashSet::new(),
-            deferred_checked_step: None,
         })
     }
 
@@ -190,7 +188,6 @@ impl DynamicGraphs {
         assert!(step >= self.step, "step must be monotonic");
         if step > self.step {
             self.deferred_counted_keys.clear();
-            self.deferred_checked_step = None;
         }
         self.step = step;
         self.at_boundary = true;
@@ -239,14 +236,6 @@ impl DynamicGraphs {
             });
         }
         self.pending_keys.insert(key.clone());
-        if self.deferred_checked_step == Some(self.step)
-            && activation_step <= self.step
-            && self
-                .deferred_counted_keys
-                .insert((activation_step, key.clone()))
-        {
-            self.deferred += 1;
-        }
         self.pending.insert((activation_step, key), compiled);
         Ok(None)
     }
@@ -282,21 +271,18 @@ impl DynamicGraphs {
                 break;
             }
             if self.step_budget_remaining == 0 {
-                if self.deferred_checked_step != Some(self.step) {
-                    self.deferred_checked_step = Some(self.step);
-                    for key in self.pending.keys() {
-                        if key.0 > self.step {
-                            break;
-                        }
-                        if self.deferred_counted_keys.insert(key.clone()) {
-                            self.deferred += 1;
-                        }
+                for (_, key) in self
+                    .pending
+                    .keys()
+                    .take_while(|(step, _)| *step <= self.step)
+                {
+                    if self.deferred_counted_keys.insert(key.clone()) {
+                        self.deferred += 1;
                     }
                 }
                 break;
             }
-            let ((step, key), compiled) = first_entry.remove_entry();
-            self.deferred_counted_keys.remove(&(step, key.clone()));
+            let ((_, key), compiled) = first_entry.remove_entry();
             self.pending_keys.remove(&key);
             let (slot_id, generation) = if let Some(id) = self.free.pop() {
                 let slot = &mut self.slots[id as usize];
@@ -308,7 +294,7 @@ impl DynamicGraphs {
                 (id, generation)
             } else {
                 let index = u32::try_from(self.slots.len())
-                    .expect("dynamic graph GraphId space exhausted (u32::MAX slots)");
+                    .expect("dynamic graph GraphId space exhausted (u32::MAX + 1 slots)");
                 self.slots.push(Slot {
                     key: Some(key.clone()),
                     generation: 1,

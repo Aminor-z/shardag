@@ -148,6 +148,8 @@ impl EventStore {
         producer: TaskId,
         value: TaskOutput,
     ) -> Option<TaskOutput> {
+        // Tradeoff: single lookup hashes once on hit (avoiding String allocs);
+        // first-time insert hashes twice because HashMap::entry requires owned keys.
         let lookup: &dyn EventKeyRef = &(event, key);
         if let Some(by_producer) = self.values.get_mut(lookup) {
             by_producer.insert(producer, value)
@@ -326,6 +328,7 @@ pub struct EventBus {
     step: u64,
     symbols: HashMap<Arc<str>, SymbolHandle>,
     keys: Vec<KeyEntry>,
+    live_ids: std::collections::BTreeSet<u32>,
     free: Vec<u32>,
     new_this_step: usize,
     deferred: usize,
@@ -354,6 +357,7 @@ impl EventBus {
             step: 0,
             symbols: HashMap::new(),
             keys: Vec::new(),
+            live_ids: std::collections::BTreeSet::new(),
             free: Vec::new(),
             new_this_step: 0,
             deferred: 0,
@@ -381,7 +385,7 @@ impl EventBus {
     /// Number of currently live keys.
     #[inline]
     pub fn live_keys(&self) -> usize {
-        self.keys.len() - self.free.len()
+        self.live_ids.len()
     }
 
     /// Number of keys newly interned during the current step.
@@ -431,20 +435,25 @@ impl EventBus {
         if ttl == u64::MAX {
             return;
         }
-        for id in 0..self.keys.len() {
-            let entry = &mut self.keys[id];
-            if !entry.live {
-                continue;
+        let mut expired = Vec::new();
+        for &id in &self.live_ids {
+            let entry = &self.keys[id as usize];
+            if entry.live && step.saturating_sub(entry.last_used_step) > ttl {
+                expired.push(id);
             }
-            if step.saturating_sub(entry.last_used_step) > ttl {
-                entry.live = false;
-                entry.generation = entry.generation.wrapping_add(1).max(1);
-                if let Some(name) = entry.name.take() {
-                    self.symbols.remove(&name);
-                }
-                self.free.push(id as u32);
-                self.reaped += 1;
+        }
+        for id in expired {
+            self.live_ids.remove(&id);
+            let entry = &mut self.keys[id as usize];
+            entry.live = false;
+            if let Some(name) = entry.name.take() {
+                self.symbols.remove(&name);
             }
+            if entry.generation != u32::MAX {
+                entry.generation += 1;
+                self.free.push(id);
+            }
+            self.reaped += 1;
         }
     }
 
@@ -481,6 +490,7 @@ impl EventBus {
             (id, 1)
         };
         let handle = SymbolHandle { id, generation };
+        self.live_ids.insert(id);
         self.symbols.insert(name, handle);
         self.new_this_step += 1;
         Ok(handle)

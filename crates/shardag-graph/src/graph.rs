@@ -107,12 +107,9 @@ pub struct RangedScope {
 }
 
 impl RangedScope {
+    /// Construct a half-open range `[start, end)`. Ranges with `start >= end`
+    /// remain empty and never overlap any other scope.
     pub fn new(key: impl Into<String>, start: u32, end: u32) -> Self {
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
         Self {
             key: key.into(),
             start,
@@ -655,6 +652,7 @@ pub struct DagBuilder {
     id_outputs: Vec<Vec<OutputId>>,
     id_deps: Vec<Vec<OutputId>>,
     id_input_handles: Vec<(TaskId, OutputHandle)>,
+    retained_id_handles: Vec<OutputHandle>,
     retained_ids: BTreeSet<OutputId>,
     task_keys: Vec<String>,
     task_phases: Vec<Option<TaskPhase>>,
@@ -1180,6 +1178,7 @@ impl DagBuilder {
     }
 
     pub fn retain_id_output(&mut self, handle: OutputHandle) {
+        self.retained_id_handles.push(handle);
         self.retained_ids.insert(handle.id());
     }
 
@@ -1404,6 +1403,7 @@ impl DagBuilder {
             id_outputs,
             id_deps,
             id_input_handles,
+            retained_id_handles,
             retained_ids,
             task_keys,
             task_phases,
@@ -1472,6 +1472,21 @@ impl DagBuilder {
                     task,
                     dependency: producer,
                 });
+            }
+            if oid.index() >= id_names.len() {
+                return Err(GraphError::MissingOutputId { id: oid });
+            }
+            let owned =
+                id_defaults[producer.index()] == oid || id_outputs[producer.index()].contains(&oid);
+            if !owned {
+                return Err(GraphError::MissingOutputId { id: oid });
+            }
+        }
+        for handle in retained_id_handles {
+            let producer = handle.producer();
+            let oid = handle.id();
+            if producer.index() >= n {
+                return Err(GraphError::MissingTask { task: producer });
             }
             if oid.index() >= id_names.len() {
                 return Err(GraphError::MissingOutputId { id: oid });
@@ -1705,11 +1720,8 @@ impl DagBuilder {
                 for pair in users.windows(2) {
                     let (before, after) = (pair[0], pair[1]);
                     if before != after {
-                        dep_gen = dep_gen.wrapping_add(1).max(1);
-                        let mark = dep_gen;
-                        for &d in &deps[after.index()] {
-                            dep_stamp[d.index()] = mark;
-                        }
+                        let mark =
+                            stamp_existing(&deps[after.index()], &mut dep_stamp, &mut dep_gen);
                         if dep_stamp[before.index()] != mark {
                             deps[after.index()].push(before);
                         }
@@ -1951,6 +1963,7 @@ impl DagBuilder {
                     }
                     if !candidates.is_empty() {
                         candidates.sort_unstable();
+                        candidates.dedup();
                         let mark = stamp_existing(&deps[task_idx], &mut dep_stamp, &mut dep_gen);
                         for &(_, dependency) in &candidates {
                             if dependency != task && dep_stamp[dependency.index()] != mark {
@@ -1966,17 +1979,6 @@ impl DagBuilder {
         // Validate structure & acyclicity once before conflict checks so reachability
         // queries can use topological positions to check at most one direction.
         let topo_order = validate_with_topo(n, &deps, &mut dep_stamp, &mut dep_gen)?;
-        for (task_idx, reqs) in dep_outputs.iter().enumerate() {
-            let task = TaskId::new(task_idx);
-            for (producer, _) in reqs {
-                if producer.index() >= n {
-                    return Err(GraphError::MissingDependency {
-                        task,
-                        dependency: *producer,
-                    });
-                }
-            }
-        }
 
         let has_plain_writes = writes.iter().any(|w| !w.is_empty());
         let has_ranged_writes = range_writes.iter().any(|s| !s.is_empty());
@@ -2293,7 +2295,8 @@ impl<'a> Reachability<'a> {
 
     fn ensure_bitset(&mut self, deps: &[Vec<TaskId>]) {
         let n = self.topo_order.len();
-        if self.ancestors.is_some() || !(32..=8192).contains(&n) || self.queries < 32 {
+        let threshold = n.clamp(32, 256);
+        if self.ancestors.is_some() || !(32..=8192).contains(&n) || self.queries < threshold {
             return;
         }
         let words = self.words;

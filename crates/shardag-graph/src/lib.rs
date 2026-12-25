@@ -33,5 +33,6 @@ pub use task::{
     OutputStore, OwnedReq, PruneReason, ResourceId, ResourceLock, ScopeName, SkipPolicy,
     TaskContext, TaskContinuation, TaskError, TaskId, TaskOutput, TaskOutputParts, TaskOutputs,
     TaskRegistration, TaskResult, TypedOutput, local_dispatch_active, named_output, output,
-    set_local_dispatch_active, validate_and_record_outputs, validate_task_outputs,
+    set_local_dispatch_active, validate_and_record_outputs, validate_and_record_outputs_ref,
+    validate_task_outputs,
 };

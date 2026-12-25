@@ -375,6 +375,44 @@ impl RunReport {
         self.get_id(output.id())
     }
 
+    /// Moving form of [`Self::get_id`].
+    #[inline]
+    pub fn take_id<T: Any + Send + Sync + Clone>(&mut self, id: OutputId) -> Option<T> {
+        let slot = self.layout.slot_for_id(id)?;
+        self.take_slot(slot)
+    }
+
+    /// Moving form of [`Self::get_typed`].
+    #[inline]
+    pub fn take_typed<T: Any + Send + Sync + Clone>(
+        &mut self,
+        output: TypedOutput<T>,
+    ) -> Option<T> {
+        self.take_id(output.id())
+    }
+
+    /// Remove a resolved [`OutputKey`] by value without requiring `Clone`.
+    pub fn take_key_owned<T: Any + Send + Sync>(&mut self, key: OutputKey) -> Result<T, TaskError> {
+        self.take_slot_owned(key.slot(), || "resolved task output".to_string())
+    }
+
+    /// Remove an [`OutputId`] by value without requiring `Clone`.
+    pub fn take_id_owned<T: Any + Send + Sync>(&mut self, id: OutputId) -> Result<T, TaskError> {
+        let slot = self
+            .layout
+            .slot_for_id(id)
+            .ok_or_else(|| TaskError::new(format!("unknown output id {id}")))?;
+        self.take_slot_owned(slot, || format!("output id {id}"))
+    }
+
+    /// Remove a strongly-typed [`TypedOutput`] by value without requiring `Clone`.
+    pub fn take_typed_owned<T: Any + Send + Sync>(
+        &mut self,
+        output: TypedOutput<T>,
+    ) -> Result<T, TaskError> {
+        self.take_id_owned(output.id())
+    }
+
     #[inline]
     fn get_slot<T: Any + Send + Sync>(&self, slot: OutputSlot) -> Option<Arc<T>> {
         self.outputs
@@ -393,25 +431,45 @@ impl RunReport {
             .is_some_and(|slot| self.outputs.get(slot).is_some())
     }
 
-    /// Per-task timings (populated only in `Profiled` mode with `collect_timings`).
+    #[inline]
+    pub fn contains_key(&self, key: OutputKey) -> bool {
+        self.outputs.get(key.slot()).is_some()
+    }
+
+    #[inline]
+    pub fn contains_id(&self, id: OutputId) -> bool {
+        self.layout
+            .slot_for_id(id)
+            .is_some_and(|slot| self.outputs.get(slot).is_some())
+    }
+
+    #[inline]
+    pub fn contains_typed<T>(&self, output: TypedOutput<T>) -> bool {
+        self.contains_id(output.id())
+    }
+
+    /// Per-task timings (populated only in `Profiled` mode with `collect_timings == true`).
     #[inline]
     pub fn timings(&self) -> &[TaskTiming] {
         &self.timings
     }
 
-    /// Observed worker scheduler phase spans (populated only when traced).
+    /// Observed worker scheduler phase spans (populated only when traced with
+    /// `collect_worker_trace == true`).
     #[inline]
     pub fn worker_spans(&self) -> &[WorkerSpan] {
         &self.worker_spans
     }
 
-    /// Observed external device/IO node spans (populated only in `Profiled` mode).
+    /// Observed external device/IO node spans (populated only in `Profiled`
+    /// mode with `collect_timings == true`).
     #[inline]
     pub fn external_spans(&self) -> &[ExternalSpan] {
         &self.external_spans
     }
 
-    /// Longest duration-weighted dependency chain.
+    /// Longest duration-weighted dependency chain (populated only in `Profiled`
+    /// mode with `collect_timings == true`).
     pub fn critical_path(&self) -> &[TaskId] {
         &self.critical_path
     }
