@@ -293,11 +293,13 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
     let low_saw_preempt = Arc::new(AtomicBool::new(false));
     let low_started = Arc::new(AtomicBool::new(false));
     let high_ready = Arc::new(AtomicBool::new(false));
+    let high_b_ran = Arc::new(AtomicBool::new(false));
     let low_checked = Arc::new(AtomicBool::new(false));
     let low_id = solo_b.add("low", {
         let saw = Arc::clone(&low_saw_preempt);
         let st = Arc::clone(&low_started);
         let hr = Arc::clone(&high_ready);
+        let hbr = Arc::clone(&high_b_ran);
         let lc = Arc::clone(&low_checked);
         move |ctx| {
             st.store(true, Ordering::Release);
@@ -305,12 +307,13 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
             while !hr.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::yield_now();
             }
-            // Wait briefly for `high_b` (prio 200) to sit in `ready_jobs` while
-            // worker 1 holds `high_a` (prio 200).
-            std::thread::sleep(Duration::from_millis(10));
             if ctx.preempt_reason().is_some() {
                 saw.store(true, Ordering::Release);
             }
+            assert!(
+                !hbr.load(Ordering::Acquire),
+                "high_b must still be queued in ready_jobs while low checks preempt_reason"
+            );
             lc.store(true, Ordering::Release);
             Ok(output(1u32))
         }
@@ -337,13 +340,19 @@ fn runner_signals_live_higher_priority_with_single_worker_and_clears_after_done(
             Ok(output(2u32))
         }
     });
-    // `high_b` has prio 200 and no dependency on `high_a`, so it sits directly
-    // in `ready_jobs` (publishing `(tier, 200, solo_job_id)`) while worker 0 is
-    // inside `low` (prio 1) and worker 1 is inside `high_a`.
-    let high_b = solo_b.add_with_deps("high_b", &[unlock], |_| Ok(output(3u32)));
+    // `high_a` (prio 201) runs before `high_b` (prio 200), so `high_b` sits
+    // strictly in `ready_jobs` (publishing `(tier, 200, solo_job_id)`) while
+    // worker 0 is inside `low` (prio 1) and worker 1 holds `high_a`.
+    let high_b = solo_b.add_with_deps("high_b", &[unlock], {
+        let hbr = Arc::clone(&high_b_ran);
+        move |_| {
+            hbr.store(true, Ordering::Release);
+            Ok(output(3u32))
+        }
+    });
     solo_b.set_priority(low_id, 1);
     solo_b.set_priority(unlock, 1);
-    solo_b.set_priority(high_a, 200);
+    solo_b.set_priority(high_a, 201);
     solo_b.set_priority(high_b, 200);
     let solo = CompiledDag::compile(&solo_b.build().unwrap());
     solo_runner.run_compiled(&solo).unwrap();

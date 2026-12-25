@@ -5214,12 +5214,11 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
     let mut garbage: Vec<TaskOutput> = Vec::new();
 
     let mut busy_spins = 0u32;
-    let mut help_deadline_tick = 0u32;
     'work: loop {
         if shared.pool_cancel.load(Ordering::Acquire) || shared.draining.load(Ordering::Acquire) {
             return false;
         }
-        if (help_deadline_tick & 63) == 0 {
+        if busy_spins == 0 {
             poll_expired_deadlines_unchecked::<PROFILED>(shared);
         }
         if let Some(compute) = job.compute.as_deref()
@@ -5231,7 +5230,6 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             match status {
                 HelpOutcome::Helped => {
                     busy_spins = 0;
-                    help_deadline_tick = 0;
                     flusher.record::<PROFILED>(WorkerPhase::Compute, phase_started);
                     continue;
                 }
@@ -5240,7 +5238,6 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
                         flusher.record::<PROFILED>(WorkerPhase::Scheduler, phase_started);
                     }
                     busy_spins = busy_spins.wrapping_add(1);
-                    help_deadline_tick = help_deadline_tick.wrapping_add(1);
                     if (busy_spins & 15) != 0 {
                         std::hint::spin_loop();
                         continue 'work;
@@ -5252,7 +5249,6 @@ fn work_job<const PROFILED: bool>(worker: usize, job: &Arc<Job>, shared: &Arc<Po
             }
         }
         busy_spins = 0;
-        help_deadline_tick = 0;
 
         let (id, task_prio, mut claimed, continuation, dispatch_ts) = {
             let lock_started = trace_now::<PROFILED>(job);
