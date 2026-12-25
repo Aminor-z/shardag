@@ -373,16 +373,42 @@ mod tests {
 
     #[test]
     fn svg_time_formats_all_scales() {
-        assert_eq!(svg_time(Duration::ZERO), "0ms");
-        assert_eq!(svg_time(Duration::from_nanos(500)), "500ns");
-        assert_eq!(svg_time(Duration::from_nanos(1_500)), "1.500µs");
-        assert_eq!(svg_time(Duration::from_micros(2_345)), "2.345ms");
-        assert_eq!(svg_time(Duration::from_millis(1_500)), "1.500s");
-        assert_eq!(svg_time(Duration::from_secs(65)), "1m 5s");
-        assert_eq!(svg_time(Duration::from_millis(65_250)), "1m 5.250s");
-        assert_eq!(svg_time(Duration::from_nanos(59_999_500_000)), "1m 0s");
+        let cases = [
+            (Duration::ZERO, "0ms"),
+            (Duration::from_nanos(1), "1ns"),
+            (Duration::from_nanos(500), "500ns"),
+            (Duration::from_nanos(999), "999ns"),
+            (Duration::from_nanos(1_000), "1.000µs"),
+            (Duration::from_nanos(1_500), "1.500µs"),
+            (Duration::from_nanos(999_499), "999.499µs"),
+            (Duration::from_nanos(999_500), "1.000ms"),
+            (Duration::from_micros(2_345), "2.345ms"),
+            (Duration::from_nanos(999_999_499), "999.999ms"),
+            (Duration::from_nanos(999_999_500), "1.000s"),
+            (Duration::from_millis(1_500), "1.500s"),
+            (Duration::from_nanos(59_999_499_999), "59.999s"),
+            (Duration::from_nanos(59_999_500_000), "1m 0s"),
+            (Duration::from_secs(60), "1m 0s"),
+            (Duration::from_secs(65), "1m 5s"),
+            (Duration::from_millis(65_250), "1m 5.250s"),
+        ];
+        for (dur, expected) in cases {
+            assert_eq!(svg_time(dur), expected, "svg_time({dur:?})");
+        }
+        assert!(!svg_time(Duration::MAX).is_empty());
+
+        assert_eq!(short_label("foo", 0), "");
         assert_eq!(short_label("foo/", 5), "foo");
-        assert_eq!(xml_escape("a\x00b\x07c&d"), "abc&amp;d");
+        assert_eq!(short_label("a/b/c///", 5), "c");
+        assert_eq!(short_label("你好世界", 2), "你…");
+
+        // All illegal XML 1.0 C0 control chars dropped; tab/LF/CR preserved.
+        let mut raw = String::new();
+        for b in 0x00u8..=0x1f {
+            raw.push(b as char);
+        }
+        raw.push_str("<>&\"'");
+        assert_eq!(xml_escape(&raw), "\t\n\r&lt;&gt;&amp;&quot;&apos;");
     }
 
     #[test]

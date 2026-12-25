@@ -5974,3 +5974,186 @@ fn mix64(mut value: u64) -> u64 {
     value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     value ^ (value >> 33)
 }
+
+#[cfg(test)]
+mod admission_model_tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    /// Independent brute-force conservative backfilling specification.
+    fn ref_can_admit_pos(
+        admission: &AdmissionState,
+        pos: usize,
+        draining: bool,
+        shutdown: bool,
+    ) -> bool {
+        if shutdown || draining || admission.active_jobs >= admission.max_concurrent_jobs {
+            return false;
+        }
+        let claim = &admission.pending[pos].claim;
+        if !admission.claim_fits(claim) {
+            return false;
+        }
+        if pos == 0 {
+            return true;
+        }
+        if admission.capacities.is_empty() {
+            return false;
+        }
+        let mut contested = vec![false; admission.capacities.len()];
+        for i in 0..pos {
+            let earlier = &admission.pending[i].claim;
+            if earlier.is_empty() {
+                return false;
+            }
+            let blocked = (0..admission.capacities.len()).any(|r| {
+                earlier[r] > 0
+                    && (contested[r]
+                        || admission.used[r].saturating_add(earlier[r]) > admission.capacities[r])
+            });
+            if !blocked {
+                return false;
+            }
+            for r in 0..admission.capacities.len() {
+                if earlier[r] > 0 {
+                    contested[r] = true;
+                }
+            }
+        }
+        claim
+            .iter()
+            .enumerate()
+            .all(|(r, &req)| req == 0 || !contested[r])
+    }
+
+    fn make_claim(rng: &mut Rng, caps: &[u64]) -> Vec<u64> {
+        if caps.is_empty() || rng.range(5) == 0 {
+            return Vec::new();
+        }
+        caps.iter()
+            .map(|&cap| {
+                if rng.range(3) == 0 {
+                    0
+                } else {
+                    rng.range(cap as usize + 1) as u64
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn admit_next_waiters_and_can_admit_claim_match_brute_force_model() {
+        let mut rng = Rng(0x5eed_1234_abcd_ef01);
+        for trial in 0..1000 {
+            let dims = match trial % 5 {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                3 => 16,
+                _ => 20, // exercises heap-allocated `contested` path (> 16)
+            };
+            let max_concurrent = 1 + rng.range(6);
+            let mut cfg = AdmissionConfig::new(max_concurrent);
+            for d in 0..dims {
+                cfg = cfg.with_resource(format!("r{d}"), 1 + rng.range(6) as u64);
+            }
+            let mut pool = PoolIndex::new(&cfg);
+            let mut ref_pool = PoolIndex::new(&cfg);
+
+            // Seed some active resource usage.
+            let initial_active = rng.range(max_concurrent + 1);
+            for _ in 0..initial_active {
+                let claim = make_claim(&mut rng, &pool.admission.capacities);
+                if pool.admission.claim_fits(&claim) {
+                    pool.alloc_slot(claim.clone());
+                    ref_pool.alloc_slot(claim);
+                }
+            }
+
+            // Seed pending waiters.
+            let pending_len = rng.range(12);
+            for id in 1..=pending_len as u64 {
+                let claim = make_claim(&mut rng, &pool.admission.capacities);
+                pool.admission.pending.push_back(PendingWaiter {
+                    id,
+                    claim: claim.clone(),
+                });
+                ref_pool
+                    .admission
+                    .pending
+                    .push_back(PendingWaiter { id, claim });
+            }
+
+            let draining = rng.range(10) == 0;
+            let shutdown = rng.range(10) == 0;
+            if draining {
+                pool.drain_count = 1;
+                ref_pool.drain_count = 1;
+            }
+            pool.shutdown = shutdown;
+            ref_pool.shutdown = shutdown;
+
+            // 1. Check `can_admit_claim` for a fresh arriving claim.
+            let probe = make_claim(&mut rng, &pool.admission.capacities);
+            let actual_can = pool.admission.can_admit_claim(&probe, draining, shutdown);
+            let pos = ref_pool.admission.pending.len();
+            ref_pool.admission.pending.push_back(PendingWaiter {
+                id: 9999,
+                claim: probe,
+            });
+            let expected_can = ref_can_admit_pos(&ref_pool.admission, pos, draining, shutdown);
+            ref_pool.admission.pending.pop_back();
+            assert_eq!(actual_can, expected_can, "trial {trial} can_admit_claim");
+
+            // 2. Compare `admit_next_waiters` against brute-force reference loop.
+            let actual_granted = pool.admit_next_waiters();
+            let mut ref_granted = false;
+            let mut rpos = 0;
+            while rpos < ref_pool.admission.pending.len() {
+                if ref_can_admit_pos(&ref_pool.admission, rpos, draining, shutdown) {
+                    let w = ref_pool.admission.pending.remove(rpos).unwrap();
+                    let (slot, job_id) = ref_pool.alloc_slot(w.claim);
+                    ref_pool.admission.granted.insert(w.id, (slot, job_id));
+                    ref_granted = true;
+                } else {
+                    rpos += 1;
+                }
+            }
+
+            assert_eq!(actual_granted, ref_granted, "trial {trial} granted flag");
+            let mut actual_ids: Vec<u64> = pool.admission.granted.keys().copied().collect();
+            let mut expected_ids: Vec<u64> = ref_pool.admission.granted.keys().copied().collect();
+            actual_ids.sort_unstable();
+            expected_ids.sort_unstable();
+            assert_eq!(actual_ids, expected_ids, "trial {trial} granted ids");
+            assert_eq!(
+                pool.admission.used, ref_pool.admission.used,
+                "trial {trial} resource usage"
+            );
+            assert_eq!(
+                pool.admission.active_jobs, ref_pool.admission.active_jobs,
+                "trial {trial} active jobs"
+            );
+            for d in 0..dims {
+                assert!(pool.admission.used[d] <= pool.admission.capacities[d]);
+            }
+            assert!(pool.admission.active_jobs <= pool.admission.max_concurrent_jobs);
+        }
+    }
+}

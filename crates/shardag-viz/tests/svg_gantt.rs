@@ -549,3 +549,52 @@ fn svg_hint_suffix_escapes_task_names_and_handles_large_mean_counts() {
         "raw XML chars must not appear"
     );
 }
+
+#[test]
+fn mixed_worker_compute_phases_and_overlapping_critical_edge_render_accurately() {
+    // Worker 0 has explicit WorkerPhase::Compute; worker 1 does NOT and falls back to ComputeSpan.
+    let timings = vec![
+        timing(TaskId::new(0), 0, 0, 10),
+        timing(TaskId::new(1), 1, 5, 15), // overlaps task 0
+    ];
+    let worker_spans = vec![WorkerSpan {
+        worker: 0,
+        phase: WorkerPhase::Compute,
+        start: Duration::from_millis(1),
+        end: Duration::from_millis(4),
+    }];
+    let compute_spans = vec![
+        ComputeSpan {
+            job_id: None,
+            parent: Some(0),
+            lane: 0,
+            shard: 0,
+            worker: Some(0),
+            start: Duration::from_millis(1),
+            end: Duration::from_millis(4),
+        },
+        ComputeSpan {
+            job_id: None,
+            parent: Some(1),
+            lane: 0,
+            shard: 1,
+            worker: Some(1),
+            start: Duration::from_millis(6),
+            end: Duration::from_millis(9),
+        },
+    ];
+    let timeline = DagTimeline::from_timings(&timings, Duration::from_millis(15))
+        .expect("timeline")
+        .with_worker_spans(&worker_spans);
+    let options = SvgOptions::new()
+        .with_compute_spans(compute_spans)
+        .with_dependencies(vec![(TaskId::new(0), TaskId::new(1))])
+        .with_critical_path_ids(vec![TaskId::new(0), TaskId::new(1)]);
+    let svg = render_timeline_svg(&timeline, &options);
+    assert!(svg.contains("worker 0 compute"));
+    assert!(svg.contains("worker 1 borrowed by compute"));
+    assert!(
+        svg.contains(r#"class="dep-critical""#),
+        "critical edge must remain visible even when target.start < source.end"
+    );
+}
